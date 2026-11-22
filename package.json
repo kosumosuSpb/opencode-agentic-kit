@@ -15,7 +15,7 @@
   },
   "scripts": {
     "test": "node --test tests_ts/*.test.ts",
-    "test:integration": "python3 -m unittest tests.test_foundation_runtime -v",
+    "test:integration": "python3 -m unittest discover -s tests_integration -p 'test_*.py' -v",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "biome check src tests_ts tests/fixtures/foundation-runtime"
   },

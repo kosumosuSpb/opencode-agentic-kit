@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { Plugin } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
-
+import { ApprovalService } from "../../../src/core/approval.ts";
 import { WorkflowError } from "../../../src/core/errors.ts";
 import { discoverProject } from "../../../src/core/project.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
+import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 
 const requestSchema = {
@@ -17,6 +18,8 @@ const requestSchema = {
     version: { type: "integer" },
     mode: { type: "string" },
     captureErrors: { type: "boolean" },
+    replace: { type: "boolean" },
+    delayMs: { type: "integer" },
   },
   required: ["projectRoot", "stateRoot"],
   additionalProperties: false,
@@ -35,6 +38,10 @@ const FoundationTestRpc = Rpc.define({
     setSchemaVersion: rpcMethod,
     corruptActiveTask: rpcMethod,
     crash: rpcMethod,
+    approve: rpcMethod,
+    approvalStatus: rpcMethod,
+    crashApproval: rpcMethod,
+    corruptApprovalHash: rpcMethod,
   },
   events: {},
 });
@@ -47,6 +54,8 @@ interface Request {
   version?: number;
   mode?: string;
   captureErrors?: boolean;
+  replace?: boolean;
+  delayMs?: number;
 }
 
 function parseRequest(value: unknown): Request {
@@ -65,6 +74,12 @@ function parseRequest(value: unknown): Request {
   }
   if (input.captureErrors !== undefined && typeof input.captureErrors !== "boolean") {
     throw new TypeError("captureErrors must be a boolean");
+  }
+  if (input.replace !== undefined && typeof input.replace !== "boolean") {
+    throw new TypeError("replace must be a boolean");
+  }
+  if (input.delayMs !== undefined && typeof input.delayMs !== "number") {
+    throw new TypeError("delayMs must be a number");
   }
   return input as unknown as Request;
 }
@@ -93,12 +108,12 @@ async function capture(input: Request, callback: () => unknown): Promise<unknown
 
 async function useStore(
   input: Request,
-  callback: (store: SqliteStore, project: Awaited<ReturnType<typeof discoverProject>>) => unknown,
+  callback: (store: SqliteStore, project: Awaited<ReturnType<typeof discoverProject>>) => unknown | Promise<unknown>,
 ) {
   const project = await discoverProject(input.projectRoot);
   const store = await SqliteStore.open(project.id, { stateRoot: input.stateRoot });
   try {
-    return callback(store, project);
+    return await callback(store, project);
   } finally {
     store.close();
   }
@@ -221,6 +236,72 @@ export default Plugin.define({
           store.close();
           process.kill(process.pid, "SIGKILL");
         }
+        return {};
+      }),
+      approve: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, async (store, project) => {
+              const tasks = new TaskService(project, store);
+              const files = new ApprovalFiles(project.root, {
+                afterPublish(index) {
+                  if (index === 0 && raw.delayMs && raw.delayMs > 0) {
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, raw.delayMs);
+                  }
+                },
+              });
+              const outcome = await new ApprovalService(tasks, store, files).approve({ replace: raw.replace });
+              return {
+                kind: outcome.kind,
+                revisionId: outcome.revision.id,
+                sequence: outcome.revision.sequence,
+              };
+            }),
+          ),
+      ),
+      approvalStatus: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, (store, project) => {
+              const approval = new ApprovalService(
+                new TaskService(project, store),
+                store,
+                new ApprovalFiles(project.root),
+              );
+              return {
+                baseline: approval.validateCurrent(),
+                history: approval.history().map(({ id, sequence, status, previousRevisionId }) => ({
+                  id,
+                  sequence,
+                  status,
+                  previousRevisionId,
+                })),
+              };
+            }),
+          ),
+      ),
+      corruptApprovalHash: withRequest(
+        async (raw) =>
+          await useStore(raw, (store, project) => {
+            const taskId = new TaskService(project, store).getActive().id;
+            store.execute(
+              "UPDATE approval_revisions SET spec_sha256 = ? WHERE task_id = ? AND status = 'current'",
+              "0".repeat(64),
+              taskId,
+            );
+            return {};
+          }),
+      ),
+      crashApproval: withRequest(async (raw) => {
+        const project = await discoverProject(raw.projectRoot);
+        const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
+        const tasks = new TaskService(project, store);
+        const files = new ApprovalFiles(project.root, {
+          afterPublish(index) {
+            if (index === 0) process.kill(process.pid, "SIGKILL");
+          },
+        });
+        await new ApprovalService(tasks, store, files).approve({ replace: raw.replace });
         return {};
       }),
     });

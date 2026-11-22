@@ -193,6 +193,12 @@ class FoundationRuntimeTests(unittest.TestCase):
             **values,
         }
 
+    def write_drafts(self, task_id: str, spec: str, plan: str) -> None:
+        drafts = self.project / ".agentic" / "tasks" / task_id / "drafts"
+        drafts.mkdir(parents=True, exist_ok=True)
+        (drafts / "spec.md").write_text(spec, encoding="utf-8")
+        (drafts / "plan.md").write_text(plan, encoding="utf-8")
+
     def test_storage_pragmas_persistence_atomicity_and_async_rejection(self) -> None:
         info = self.server.rpc("storageInfo", self.request())
         self.assertEqual(info["pragmas"], {
@@ -207,6 +213,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             "transaction", self.request(action="async", taskId="async", captureErrors=True)
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (2,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -267,6 +275,150 @@ class FoundationRuntimeTests(unittest.TestCase):
             finally:
                 restarted.close()
 
+    def test_approval_revisions_integrity_replacement_and_task_isolation(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="approval-a"))
+        self.write_drafts("approval-a", "# Spec A\n\n- AC1: works\n", "# Plan A\n")
+        first = self.server.rpc("approve", self.request())
+        same = self.server.rpc("approve", self.request())
+        self.assertEqual(first["kind"], "created")
+        self.assertEqual(same, {**first, "kind": "existing"})
+
+        self.write_drafts("approval-a", "# Spec B\n", "# Plan B\n")
+        required = self.server.rpc("approve", self.request(captureErrors=True))
+        self.assertEqual(required["error"]["code"], "APPROVAL_REPLACE_REQUIRED")
+        replaced = self.server.rpc("approve", self.request(replace=True))
+        self.assertEqual(replaced["kind"], "replaced")
+        status = self.server.rpc("approvalStatus", self.request())
+        self.assertEqual(status["baseline"]["revisionId"], replaced["revisionId"])
+        self.assertEqual(
+            [entry["status"] for entry in status["history"]],
+            ["superseded", "current"],
+        )
+
+        approved_spec = self.project / "specs" / "tasks" / "approval-a" / "approved.md"
+        approved_spec.write_text("external edit", encoding="utf-8")
+        changed = self.server.rpc("approvalStatus", self.request(captureErrors=True))
+        self.assertEqual(changed["error"]["code"], "APPROVAL_BASELINE_CHANGED")
+        approved_spec.write_text(
+            "# Spec B\n\n**Статус:** APPROVED — утверждено человеком\n",
+            encoding="utf-8",
+        )
+
+        self.server.rpc("createTask", self.request(taskId="approval-b"))
+        self.write_drafts("approval-b", "# Spec task B\n", "# Plan task B\n")
+        task_b = self.server.rpc("approve", self.request())
+        self.assertEqual(task_b["kind"], "created")
+        self.server.rpc("useTask", self.request(taskId="approval-a"))
+        self.assertEqual(
+            self.server.rpc("approvalStatus", self.request())["baseline"]["revisionId"],
+            replaced["revisionId"],
+        )
+
+        other = self.base / "approval-other-project"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", other], check=True)
+        other_request = {"projectRoot": str(other), "stateRoot": str(self.state)}
+        self.server.rpc("createTask", {**other_request, "taskId": "approval-a"})
+        other_drafts = other / ".agentic/tasks/approval-a/drafts"
+        other_drafts.mkdir(parents=True)
+        (other_drafts / "spec.md").write_text("# Other project spec\n", encoding="utf-8")
+        (other_drafts / "plan.md").write_text("# Other project plan\n", encoding="utf-8")
+        other_approval = self.server.rpc("approve", other_request)
+        self.assertEqual(other_approval["kind"], "created")
+        self.assertNotEqual(other_approval["revisionId"], replaced["revisionId"])
+        self.assertEqual(
+            self.server.rpc("approvalStatus", self.request())["baseline"]["revisionId"],
+            replaced["revisionId"],
+        )
+        self.server.rpc("corruptApprovalHash", self.request())
+        corrupted = self.server.rpc("approvalStatus", self.request(captureErrors=True))
+        self.assertEqual(corrupted["error"]["code"], "APPROVAL_REVISION_CORRUPT")
+
+    def test_concurrent_approval_has_one_writer_and_one_revision(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="concurrent-approval"))
+        self.write_drafts("concurrent-approval", "# Concurrent spec\n", "# Concurrent plan\n")
+        second = OpenCodeServer(self.project)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(
+                    self.server.rpc,
+                    "approve",
+                    self.request(delayMs=800),
+                )
+                deadline = time.monotonic() + 5
+                database = database_path(self.state, self.project)
+                while time.monotonic() < deadline:
+                    try:
+                        with sqlite3.connect(database) as connection:
+                            pending = connection.execute(
+                                "SELECT COUNT(*) FROM approval_revisions WHERE status = 'pending'"
+                            ).fetchone()[0]
+                        if pending:
+                            break
+                    except sqlite3.OperationalError:
+                        pass
+                    time.sleep(0.02)
+                else:
+                    self.fail("pending approval was not observed")
+                competing = pool.submit(
+                    second.rpc,
+                    "approve",
+                    self.request(captureErrors=True),
+                )
+                self.assertEqual(first.result()["kind"], "created")
+                self.assertEqual(competing.result()["error"]["code"], "APPROVAL_IN_PROGRESS")
+            self.assertEqual(len(self.server.rpc("approvalStatus", self.request())["history"]), 1)
+        finally:
+            second.close()
+
+    def test_crashed_publication_is_detected_and_recovered_for_create_and_replace(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="crash-approval"))
+        self.write_drafts("crash-approval", "# Spec A\n", "# Plan A\n")
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashApproval", self.request())
+        finally:
+            crashing.close()
+        second = OpenCodeServer(self.project)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                recoveries = [
+                    pool.submit(server.rpc, "approve", self.request(captureErrors=True))
+                    for server in (self.server, second)
+                ]
+            outcomes = [future.result() for future in recoveries]
+            self.assertEqual(sum(result.get("kind") == "created" for result in outcomes), 1)
+            self.assertTrue(all(
+                result.get("kind") in {"created", "existing"}
+                or result.get("error", {}).get("code") == "APPROVAL_IN_PROGRESS"
+                for result in outcomes
+            ), outcomes)
+        finally:
+            second.close()
+        status = self.server.rpc("approvalStatus", self.request())
+        self.assertEqual(len(status["history"]), 1)
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT COUNT(*) FROM approval_revisions WHERE status = 'pending'"
+                ).fetchone(),
+                (0,),
+            )
+
+        self.write_drafts("crash-approval", "# Spec B\n", "# Plan B\n")
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashApproval", self.request(replace=True))
+        finally:
+            crashing.close()
+        replaced = self.server.rpc("approve", self.request(replace=True))
+        self.assertEqual(replaced["kind"], "replaced")
+        status = self.server.rpc("approvalStatus", self.request())
+        self.assertEqual(len(status["history"]), 2)
+        self.assertEqual(status["baseline"]["revisionId"], replaced["revisionId"])
+
     def test_unknown_schema_corruption_project_mismatch_and_legacy_are_explicit(self) -> None:
         self.server.rpc("storageInfo", self.request())
         self.server.rpc("setSchemaVersion", self.request(version=99))
@@ -309,6 +461,50 @@ class FoundationRuntimeTests(unittest.TestCase):
         status = self.server.rpc("storageInfo", self.request(stateRoot=str(legacy_state)))["status"]
         self.assertEqual(status, {"activeTask": None, "tasks": []})
         self.assertTrue(legacy.exists())
+
+        foundation_a_state = self.base / "foundation-a-state"
+        foundation_a_db = database_path(foundation_a_state, self.project)
+        foundation_a_db.parent.mkdir(parents=True)
+        with sqlite3.connect(foundation_a_db) as database:
+            database.executescript(
+                """
+                CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE tasks (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, completed_at TEXT);
+                CREATE TABLE active_task (
+                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                  task_id TEXT NOT NULL REFERENCES tasks(id)
+                );
+                PRAGMA user_version = 1;
+                """
+            )
+            database.execute(
+                "INSERT INTO metadata(key, value) VALUES ('format', ?)",
+                ("opencode-agentic-kit.workflow.v0.9",),
+            )
+            database.execute(
+                "INSERT INTO metadata(key, value) VALUES ('project_id', ?)",
+                (project_id(self.project),),
+            )
+            database.execute(
+                "INSERT INTO tasks(id, created_at, completed_at) VALUES (?, ?, NULL)",
+                ("foundation-a", "2026-11-22T00:00:00.000Z"),
+            )
+            database.execute(
+                "INSERT INTO active_task(singleton, task_id) VALUES (1, 'foundation-a')"
+            )
+        migrated = self.server.rpc(
+            "storageInfo", self.request(stateRoot=str(foundation_a_state))
+        )
+        self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
+        with sqlite3.connect(foundation_a_db) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(
+                database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'approval_revisions'"
+                ).fetchone(),
+                ("approval_revisions",),
+            )
 
     def test_orphan_active_task_fails_closed(self) -> None:
         self.server.rpc("storageInfo", self.request())
@@ -361,6 +557,10 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
 
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
+        version = subprocess.run(
+            [str(OPENCODE), "--version"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(version, "opencode v2.3.2")
         self.assertEqual(
             self.server.rpc("storageInfo", self.request())["status"],
             {"activeTask": None, "tasks": []},
@@ -419,7 +619,143 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertIn("ACTIVE TASK: alpha", serialized)
             self.assertIn("activeTask", serialized)
 
+            drafts = self.project / ".agentic" / "tasks" / "alpha" / "drafts"
+            drafts.mkdir(parents=True, exist_ok=True)
+
+            def approve_with_human_reply(
+                text: str,
+                decision: str = "once",
+                before_reply=None,
+                expect_failure: bool = False,
+            ) -> None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    command = pool.submit(
+                        production.request,
+                        "session.command",
+                        "--param",
+                        f"sessionID={session_id}",
+                        "--data",
+                        json.dumps({"name": "approve", "text": text}),
+                    )
+                    deadline = time.monotonic() + 10
+                    permission = None
+                    while time.monotonic() < deadline:
+                        pending = production.request(
+                            "session.permission.list",
+                            "--param",
+                            f"sessionID={session_id}",
+                        )
+                        entries = pending.get("data", pending)
+                        permission = next(
+                            (entry for entry in entries if entry.get("action") == "agentic.approve"),
+                            None,
+                        )
+                        if permission is not None:
+                            break
+                        if command.done():
+                            command.result()
+                            self.fail("/approve completed without explicit human permission")
+                        time.sleep(0.05)
+                    self.assertIsNotNone(permission, "approval permission was not requested")
+                    if before_reply is not None:
+                        before_reply()
+                    production.request(
+                        "session.permission.reply",
+                        "--param",
+                        f"sessionID={session_id}",
+                        "--param",
+                        f"requestID={permission['id']}",
+                        "--data",
+                        json.dumps({"decision": decision}),
+                    )
+                    try:
+                        command.result(timeout=10)
+                    except subprocess.CalledProcessError:
+                        if decision != "reject" and not expect_failure:
+                            raise
+                    else:
+                        if expect_failure:
+                            self.fail("/approve unexpectedly succeeded")
+
+            def assert_denied_without_prompt() -> None:
+                created = production.request(
+                    "session.create", "--data",
+                    json.dumps({"location": {"directory": str(self.project)}}),
+                )
+                denied_session = created.get("data", created)
+                denied_id = denied_session["id"]
+                production.request(
+                    "session.update",
+                    "--param",
+                    f"sessionID={denied_id}",
+                    "--data",
+                    json.dumps({
+                        "permissions": [
+                            {"action": "agentic.approve", "resource": "*", "effect": "deny"}
+                        ]
+                    }),
+                )
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    command = pool.submit(
+                        production.request,
+                        "session.command",
+                        "--param",
+                        f"sessionID={denied_id}",
+                        "--data",
+                        json.dumps({"name": "approve", "text": ""}),
+                    )
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline and not command.done():
+                        pending = production.request(
+                            "session.permission.list", "--param", f"sessionID={denied_id}"
+                        )
+                        entries = pending.get("data", pending)
+                        self.assertFalse(any(
+                            entry.get("action") == "agentic.approve" for entry in entries
+                        ), "explicit deny must not become ask")
+                        time.sleep(0.05)
+                    self.assertTrue(command.done(), "explicit deny did not terminate /approve")
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        command.result()
+
+            (drafts / "spec.md").write_text("# Native spec A\n", encoding="utf-8")
+            (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
+            approve_with_human_reply("", "reject")
             command_state = production.state_home / "opencode-agentic-kit" / "v0.9"
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                self.assertEqual(
+                    database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(),
+                    (0,),
+                )
+            self.assertFalse((self.project / "specs/tasks/alpha/approved.md").exists())
+            self.assertFalse((self.project / "plans/tasks/alpha/approved.md").exists())
+            assert_denied_without_prompt()
+            approve_with_human_reply(
+                "",
+                before_reply=lambda: (drafts / "plan.md").write_text(
+                    "# Native plan changed after confirmation\n", encoding="utf-8"
+                ),
+                expect_failure=True,
+            )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                self.assertEqual(
+                    database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(),
+                    (0,),
+                )
+            (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
+            approve_with_human_reply("")
+            (drafts / "spec.md").write_text("# Native spec B\n", encoding="utf-8")
+            (drafts / "plan.md").write_text("# Native plan B\n", encoding="utf-8")
+            approve_with_human_reply("--replace")
+
+            messages = production.request(
+                "session.inbox.list", "--param", f"sessionID={session_id}"
+            )
+            serialized = json.dumps(messages, ensure_ascii=False)
+            self.assertIn("APPROVAL CREATED", serialized)
+            self.assertIn("APPROVAL REPLACED", serialized)
+            self.assertTrue((self.project / "specs/tasks/alpha/approved.md").is_file())
+
             with sqlite3.connect(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute("SELECT id FROM tasks ORDER BY id").fetchall(),
@@ -428,6 +764,13 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.assertEqual(
                     database.execute("SELECT task_id FROM active_task").fetchone(),
                     ("alpha",),
+                )
+                self.assertEqual(
+                    database.execute(
+                        "SELECT status FROM approval_revisions WHERE task_id = 'alpha' "
+                        "ORDER BY sequence"
+                    ).fetchall(),
+                    [("superseded",), ("current",)],
                 )
         finally:
             production.close()

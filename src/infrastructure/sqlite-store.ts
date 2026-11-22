@@ -1,7 +1,7 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { chmod } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-
+import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../core/approval.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import {
@@ -11,7 +11,7 @@ import {
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -21,6 +21,21 @@ interface SqlTask {
   completedAt: string | null;
 }
 
+interface SqlApprovalRevision {
+  id: string;
+  taskId: string;
+  sequence: number;
+  specContent: string;
+  planContent: string;
+  specSha256: string;
+  planSha256: string;
+  approvedAt: string;
+  ownerId: string;
+  ownerPid: number;
+  previousRevisionId: string | null;
+  status: ApprovalRevision["status"];
+}
+
 function thenable(value: unknown): value is PromiseLike<unknown> {
   return (
     ((typeof value === "object" && value !== null) || typeof value === "function") &&
@@ -28,7 +43,7 @@ function thenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-export class SqliteStore implements TaskRepository {
+export class SqliteStore implements TaskRepository, ApprovalRepository {
   readonly path: string;
   readonly projectId: string;
   #database: Database;
@@ -107,6 +122,12 @@ export class SqliteStore implements TaskRepository {
       this.#createSchema();
       return;
     }
+    if (version === 1) {
+      this.#createApprovalSchema();
+      this.#database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.#validateExistingSchema();
+      return;
+    }
     if (version !== SCHEMA_VERSION) {
       throw new WorkflowError("UNKNOWN_SCHEMA_VERSION", `Unsupported workflow schema version: ${version}`, {
         expected: SCHEMA_VERSION,
@@ -132,6 +153,7 @@ export class SqliteStore implements TaskRepository {
         task_id TEXT NOT NULL REFERENCES tasks(id)
       );
     `);
+    this.#createApprovalSchema();
     this.execute("INSERT INTO metadata(key, value) VALUES ('format', ?)", FORMAT);
     this.execute("INSERT INTO metadata(key, value) VALUES ('project_id', ?)", this.projectId);
     this.#database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -166,6 +188,37 @@ export class SqliteStore implements TaskRepository {
     }
     this.#database.query("SELECT id, created_at, completed_at FROM tasks LIMIT 1").all();
     this.#database.query("SELECT singleton, task_id FROM active_task LIMIT 1").all();
+    this.#database
+      .query(`
+        SELECT id, task_id, sequence, spec_content, plan_content, spec_sha256, plan_sha256,
+          approved_at, owner_id, owner_pid, previous_revision_id, status
+        FROM approval_revisions LIMIT 1
+      `)
+      .all();
+  }
+
+  #createApprovalSchema(): void {
+    this.#database.exec(`
+      CREATE TABLE approval_revisions (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        spec_content TEXT NOT NULL,
+        plan_content TEXT NOT NULL,
+        spec_sha256 TEXT NOT NULL CHECK (length(spec_sha256) = 64),
+        plan_sha256 TEXT NOT NULL CHECK (length(plan_sha256) = 64),
+        approved_at TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL CHECK (owner_pid > 0),
+        previous_revision_id TEXT REFERENCES approval_revisions(id),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'current', 'superseded', 'aborted')),
+        UNIQUE (task_id, sequence)
+      );
+      CREATE UNIQUE INDEX approval_one_pending_per_task
+        ON approval_revisions(task_id) WHERE status = 'pending';
+      CREATE UNIQUE INDEX approval_one_current_per_task
+        ON approval_revisions(task_id) WHERE status = 'current';
+    `);
   }
 
   transaction<T>(callback: () => T): T {
@@ -243,6 +296,177 @@ export class SqliteStore implements TaskRepository {
       this.#activate(id);
       return task;
     });
+  }
+
+  currentApproval(taskId: string): ApprovalRevision | undefined {
+    return this.#approvalByStatus(taskId, "current");
+  }
+
+  pendingApproval(taskId: string): ApprovalRevision | undefined {
+    return this.#approvalByStatus(taskId, "pending");
+  }
+
+  approvalRevision(taskId: string, revisionId: string): ApprovalRevision | undefined {
+    const revision = this.#approvalById(revisionId);
+    return revision?.taskId === taskId ? revision : undefined;
+  }
+
+  beginApproval(draft: ApprovalDraft): { kind: "existing" | "pending"; revision: ApprovalRevision } {
+    return this.transaction(() => {
+      const active = this.#activeOpenTask();
+      if (active?.id !== draft.taskId) {
+        throw new WorkflowError("APPROVAL_TASK_CHANGED", "The active task changed during approval", {
+          expected: draft.taskId,
+          actual: active?.id ?? null,
+        });
+      }
+      if (this.pendingApproval(draft.taskId)) {
+        throw new WorkflowError("APPROVAL_IN_PROGRESS", "Another approval is already in progress", {
+          taskId: draft.taskId,
+        });
+      }
+      const current = this.currentApproval(draft.taskId);
+      if (
+        current?.specSha256 === draft.specSha256 &&
+        current.planSha256 === draft.planSha256 &&
+        current.specContent === draft.specContent &&
+        current.planContent === draft.planContent
+      ) {
+        return { kind: "existing", revision: current };
+      }
+      if (current && !draft.replace) {
+        throw new WorkflowError(
+          "APPROVAL_REPLACE_REQUIRED",
+          "Approved content changed; repeat the explicit human action with --replace",
+          { taskId: draft.taskId, currentRevisionId: current.id },
+        );
+      }
+      if (!current && draft.replace) {
+        throw new WorkflowError("NO_APPROVAL_TO_REPLACE", "The active task has no approval to replace", {
+          taskId: draft.taskId,
+        });
+      }
+      const sequence =
+        (this.#database
+          .query<{ sequence: number }, [string]>(
+            "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM approval_revisions WHERE task_id = ?",
+          )
+          .get(draft.taskId)?.sequence ?? 0) + 1;
+      this.execute(
+        `
+        INSERT INTO approval_revisions(
+          id, task_id, sequence, spec_content, plan_content, spec_sha256, plan_sha256,
+          approved_at, owner_id, owner_pid, previous_revision_id, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+        `,
+        draft.id,
+        draft.taskId,
+        sequence,
+        draft.specContent,
+        draft.planContent,
+        draft.specSha256,
+        draft.planSha256,
+        draft.approvedAt,
+        draft.ownerId,
+        draft.ownerPid,
+        current?.id ?? null,
+      );
+      const revision = this.#approvalById(draft.id);
+      if (!revision) throw new WorkflowError("TRANSACTION_FAILED", "Pending approval was not persisted");
+      return { kind: "pending", revision };
+    });
+  }
+
+  finalizeApproval(taskId: string, revisionId: string): ApprovalRevision {
+    return this.transaction(() => {
+      const active = this.#activeOpenTask();
+      if (active?.id !== taskId) {
+        throw new WorkflowError("APPROVAL_TASK_CHANGED", "The active task changed during approval", {
+          expected: taskId,
+          actual: active?.id ?? null,
+        });
+      }
+      const pending = this.#approvalById(revisionId);
+      if (!pending || pending.taskId !== taskId || pending.status !== "pending") {
+        throw new WorkflowError("APPROVAL_OPERATION_LOST", "Pending approval operation is unavailable", {
+          taskId,
+          revisionId,
+        });
+      }
+      const current = this.currentApproval(taskId);
+      if ((current?.id ?? null) !== pending.previousRevisionId) {
+        throw new WorkflowError("APPROVAL_OPERATION_LOST", "Current approval changed during publication", {
+          taskId,
+          revisionId,
+        });
+      }
+      if (current) this.execute("UPDATE approval_revisions SET status = 'superseded' WHERE id = ?", current.id);
+      this.execute("UPDATE approval_revisions SET status = 'current' WHERE id = ? AND status = 'pending'", revisionId);
+      const revision = this.#approvalById(revisionId);
+      if (revision?.status !== "current") {
+        throw new WorkflowError("TRANSACTION_FAILED", "Approval revision was not finalized");
+      }
+      return revision;
+    });
+  }
+
+  abortApproval(taskId: string, revisionId: string): void {
+    this.transaction(() => {
+      this.execute(
+        "UPDATE approval_revisions SET status = 'aborted' WHERE id = ? AND task_id = ? AND status = 'pending'",
+        revisionId,
+        taskId,
+      );
+    });
+  }
+
+  approvalHistory(taskId: string): ApprovalRevision[] {
+    this.#assertOpen();
+    return this.#database
+      .query<SqlApprovalRevision, [string]>(`
+        SELECT id, task_id AS taskId, sequence, spec_content AS specContent,
+          plan_content AS planContent, spec_sha256 AS specSha256, plan_sha256 AS planSha256,
+          approved_at AS approvedAt, owner_id AS ownerId, owner_pid AS ownerPid,
+          previous_revision_id AS previousRevisionId, status
+        FROM approval_revisions
+        WHERE task_id = ? AND status IN ('current', 'superseded')
+        ORDER BY sequence
+      `)
+      .all(taskId)
+      .map((row) => ({ ...row }));
+  }
+
+  #activeOpenTask(): TaskRecord | undefined {
+    const task = this.active();
+    return task?.completedAt === null ? task : undefined;
+  }
+
+  #approvalByStatus(taskId: string, status: ApprovalRevision["status"]): ApprovalRevision | undefined {
+    this.#assertOpen();
+    const row = this.#database
+      .query<SqlApprovalRevision, [string, string]>(`
+        SELECT id, task_id AS taskId, sequence, spec_content AS specContent,
+          plan_content AS planContent, spec_sha256 AS specSha256, plan_sha256 AS planSha256,
+          approved_at AS approvedAt, owner_id AS ownerId, owner_pid AS ownerPid,
+          previous_revision_id AS previousRevisionId, status
+        FROM approval_revisions WHERE task_id = ? AND status = ?
+      `)
+      .get(taskId, status);
+    return row === null ? undefined : { ...row };
+  }
+
+  #approvalById(id: string): ApprovalRevision | undefined {
+    this.#assertOpen();
+    const row = this.#database
+      .query<SqlApprovalRevision, [string]>(`
+        SELECT id, task_id AS taskId, sequence, spec_content AS specContent,
+          plan_content AS planContent, spec_sha256 AS specSha256, plan_sha256 AS planSha256,
+          approved_at AS approvedAt, owner_id AS ownerId, owner_pid AS ownerPid,
+          previous_revision_id AS previousRevisionId, status
+        FROM approval_revisions WHERE id = ?
+      `)
+      .get(id);
+    return row === null ? undefined : { ...row };
   }
 
   #task(id: string): TaskRecord | undefined {
