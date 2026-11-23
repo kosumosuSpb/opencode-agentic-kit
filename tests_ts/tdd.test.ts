@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { WorkflowError } from "../src/core/errors.ts";
 import {
@@ -15,6 +18,73 @@ import {
 import { parseTddCommand } from "../src/core/tdd-command.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../src/infrastructure/python-test-command.ts";
+
+interface LinuxProcessState {
+  state: string;
+  startTime: string;
+}
+
+async function linuxProcessState(pid: number): Promise<LinuxProcessState | undefined> {
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+    const commandEnd = stat.lastIndexOf(")");
+    if (commandEnd < 0) throw new Error(`Invalid /proc stat for PID ${pid}`);
+    const fields = stat
+      .slice(commandEnd + 2)
+      .trim()
+      .split(/\s+/u);
+    const startTime = fields[19];
+    if (startTime === undefined) throw new Error(`Missing process start time for PID ${pid}`);
+    return { state: fields[0] ?? "", startTime };
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && (error.code === "ENOENT" || error.code === "ESRCH")) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+async function waitForLinuxExecutionEnd(
+  pid: number,
+  expectedStartTime: string,
+  timeoutMs: number,
+): Promise<"absent" | "zombie" | "reused"> {
+  const deadline = performance.now() + timeoutMs;
+  let lastState = "unknown";
+  do {
+    const current = await linuxProcessState(pid);
+    if (current === undefined) return "absent";
+    if (current.startTime !== expectedStartTime) return "reused";
+    if (current.state === "Z") return "zombie";
+    lastState = current.state;
+    await delay(10);
+  } while (performance.now() < deadline);
+  throw new Error(`PROCESS_STILL_RUNNING: PID ${pid}, state ${lastState}`);
+}
+
+async function waitForRecordedPid(path: string, timeoutMs: number): Promise<number> {
+  const deadline = performance.now() + timeoutMs;
+  do {
+    try {
+      const pid = Number((await readFile(path, "utf8")).trim());
+      if (Number.isSafeInteger(pid) && pid > 0) return pid;
+    } catch (error: unknown) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+    await delay(10);
+  } while (performance.now() < deadline);
+  throw new Error(`PID file was not written: ${path}`);
+}
+
+async function killOriginalProcess(pid: number, expectedStartTime: string): Promise<void> {
+  const current = await linuxProcessState(pid);
+  if (current === undefined || current.state === "Z" || current.startTime !== expectedStartTime) return;
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error: unknown) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+  }
+}
 
 class MemoryTddRepository implements TddRepository {
   readonly operations: TddOperation[] = [];
@@ -425,23 +495,36 @@ test("ProcessExecutor SIGKILLs a group child that ignores SIGTERM after the lead
   await writeFile(leaderScript, `#!/bin/sh\n'${childScript}' &\necho $! > '${pidFile}'\ntrap 'exit 0' TERM\nwait\n`);
   await chmod(childScript, 0o700);
   await chmod(leaderScript, 0o700);
-  let survivorPid: number | undefined;
+  let originalProcess: { pid: number; startTime: string } | undefined;
   try {
-    const result = await new ProcessExecutor({ killGraceMs: 40 }).execute([leaderScript], {
+    const execution = new ProcessExecutor({ killGraceMs: 40 }).execute([leaderScript], {
       cwd: root,
-      timeoutMs: 80,
+      timeoutMs: 250,
     });
-    const recordedPid = Number((await readFile(pidFile, "utf8")).trim());
-    survivorPid = recordedPid;
+    const recordedPid = await waitForRecordedPid(pidFile, 1_000);
+    const initial = await linuxProcessState(recordedPid);
+    assert(initial, "child process disappeared before its Linux identity was captured");
+    originalProcess = { pid: recordedPid, startTime: initial.startTime };
+    const result = await execution;
     assert.equal(result.termination, "timeout");
     assert.equal(result.exitCode, null);
-    assert.throws(() => process.kill(recordedPid, 0), { code: "ESRCH" });
+    assert.match(await waitForLinuxExecutionEnd(recordedPid, initial.startTime, 1_000), /^(?:absent|zombie|reused)$/u);
   } finally {
-    if (survivorPid !== undefined) {
-      try {
-        process.kill(survivorPid, "SIGKILL");
-      } catch {}
-    }
+    if (originalProcess !== undefined) await killOriginalProcess(originalProcess.pid, originalProcess.startTime);
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Linux execution-end check rejects a still-live process", async () => {
+  const child = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
+  assert(child.pid);
+  const initial = await linuxProcessState(child.pid);
+  assert(initial, "live child has no /proc identity");
+  const closed = once(child, "close");
+  try {
+    await assert.rejects(waitForLinuxExecutionEnd(child.pid, initial.startTime, 40), /PROCESS_STILL_RUNNING/u);
+  } finally {
+    await killOriginalProcess(child.pid, initial.startTime);
+    await closed;
   }
 });
