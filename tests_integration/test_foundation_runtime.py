@@ -216,7 +216,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -421,6 +421,27 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(len(status["history"]), 2)
         self.assertEqual(status["baseline"]["revisionId"], replaced["revisionId"])
 
+    def test_crashed_quality_owner_is_recovered_before_retry(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="crash-quality"))
+        self.write_drafts("crash-quality", "# Quality spec\n", "# Quality plan\n")
+        self.server.rpc("approve", self.request())
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashQualityReservation", self.request())
+        finally:
+            crashing.close()
+
+        recovered = self.server.rpc("recoverQualityReservation", self.request())
+        self.assertEqual(recovered["status"], "passed")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT status, failure FROM quality_runs WHERE id = 'crashed-quality-run'"
+                ).fetchone(),
+                ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
+            )
+
     def test_unknown_schema_corruption_project_mismatch_and_legacy_are_explicit(self) -> None:
         self.server.rpc("storageInfo", self.request())
         self.server.rpc("setSchemaVersion", self.request(version=99))
@@ -499,7 +520,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -514,6 +535,13 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ).fetchone(),
                 ("tdd_operations",),
             )
+            self.assertEqual(
+                database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'quality_runs'"
+                ).fetchone(),
+                ("quality_runs",),
+            )
 
         foundation_b_state = self.base / "foundation-b-state"
         self.server.rpc(
@@ -522,18 +550,36 @@ class FoundationRuntimeTests(unittest.TestCase):
         foundation_b_db = database_path(foundation_b_state, self.project)
         with sqlite3.connect(foundation_b_db) as database:
             database.execute("DROP TABLE tdd_operations")
+            database.execute("DROP TABLE quality_runs")
             database.execute("PRAGMA user_version = 2")
         self.server.rpc(
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite3.connect(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
                     "AND name = 'tdd_operations'"
                 ).fetchone(),
                 ("tdd_operations",),
+            )
+
+        quality_state = self.base / "quality-migration-state"
+        self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
+        quality_db = database_path(quality_state, self.project)
+        with sqlite3.connect(quality_db) as database:
+            database.execute("DROP TABLE quality_runs")
+            database.execute("PRAGMA user_version = 3")
+        self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
+        with sqlite3.connect(quality_db) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(
+                database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'quality_runs'"
+                ).fetchone(),
+                ("quality_runs",),
             )
 
     def test_orphan_active_task_fails_closed(self) -> None:
@@ -1119,6 +1165,37 @@ class FoundationRuntimeTests(unittest.TestCase):
                 }),
             )
 
+            shutil.rmtree(self.project / ".venv")
+            subprocess.run(
+                [sys.executable, "-m", "venv", str(self.project / ".venv")],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            for module, version in (
+                ("ruff", "ruff 1.0.0"),
+                ("mypy", "mypy 1.0.0"),
+                ("pytest", "pytest 1.0.0"),
+            ):
+                (self.project / f"{module}.py").write_text(
+                    "import sys\n"
+                    f"if '--version' in sys.argv: print({version!r})\n",
+                    encoding="utf-8",
+                )
+            quality_source = self.project / "quality_sample.py"
+            quality_tests = self.project / "tests" / "test_quality_sample.py"
+            quality_tests.parent.mkdir(exist_ok=True)
+            quality_source.write_text("VALUE = 1\n", encoding="utf-8")
+            quality_tests.write_text("def test_value():\n    assert True\n", encoding="utf-8")
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "fast"}),
+            )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "ready", "text": "fast"}),
+            )
+
             messages = production.request(
                 "session.inbox.list", "--param", f"sessionID={session_id}"
             )
@@ -1126,6 +1203,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertIn("APPROVAL CREATED", serialized)
             self.assertIn("APPROVAL REPLACED", serialized)
             self.assertIn("TDD EVIDENCE RECORDED: native-command RED FEATURE", serialized)
+            self.assertIn("QUALITY GATE FAST: PASS", serialized)
+            self.assertIn("FAST READY: CURRENT", serialized)
             self.assertTrue((self.project / "specs/tasks/alpha/approved.md").is_file())
 
             with sqlite3.connect(database_path(command_state, self.project)) as database:
@@ -1143,6 +1222,82 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "ORDER BY sequence"
                     ).fetchall(),
                     [("superseded",), ("current",)],
+                )
+                quality = database.execute(
+                    "SELECT status, commands_json, wheel_json FROM quality_runs ORDER BY sequence"
+                ).fetchall()
+                self.assertEqual(len(quality), 1)
+                self.assertEqual(quality[0][0], "passed")
+                self.assertEqual(len(json.loads(quality[0][1])), 8)
+                self.assertEqual(json.loads(quality[0][2])["status"], "not_run")
+                database.execute(
+                    "UPDATE quality_runs SET commands_json = '[]' "
+                    "WHERE sequence = (SELECT MAX(sequence) FROM quality_runs)"
+                )
+                database.commit()
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "fast"}),
+                )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "fast"}),
+            )
+
+            quality_source.write_text("VALUE = 2\n", encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "fast"}),
+                )
+
+            race_marker = self.project / ".agentic" / "quality-race-started"
+            (self.project / "ruff.py").write_text(
+                "import os\n"
+                "import sys\n"
+                "import time\n"
+                f"marker = {str(race_marker)!r}\n"
+                "if '--version' in sys.argv:\n"
+                "    try:\n"
+                "        os.mkdir(marker)\n"
+                "    except FileExistsError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        time.sleep(2)\n"
+                "    print('ruff 1.0.0')\n",
+                encoding="utf-8",
+            )
+            second_created = production.request(
+                "session.create", "--data",
+                json.dumps({"location": {"directory": str(self.project)}}),
+            )
+            second_session = second_created.get("data", second_created)["id"]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                older = pool.submit(
+                    production.request,
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "gate", "text": "fast"}),
+                    timeout=15,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not race_marker.exists():
+                    time.sleep(0.02)
+                self.assertTrue(race_marker.exists(), "older FAST run did not start")
+                production.request(
+                    "session.command", "--param", f"sessionID={second_session}",
+                    "--data", json.dumps({"name": "gate", "text": "fast"}),
+                )
+                with self.assertRaises(subprocess.CalledProcessError):
+                    older.result(timeout=15)
+
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                self.assertEqual(
+                    database.execute(
+                        "SELECT status FROM quality_runs ORDER BY sequence DESC LIMIT 2"
+                    ).fetchall(),
+                    [("passed",), ("aborted",)],
                 )
         finally:
             production.close()

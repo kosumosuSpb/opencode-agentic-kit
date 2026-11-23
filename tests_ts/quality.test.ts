@@ -1,0 +1,249 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { WorkflowError } from "../src/core/errors.ts";
+import {
+  type QualityContext,
+  type QualityProfile,
+  type QualityRepository,
+  type QualityRun,
+  QualityService,
+} from "../src/core/quality.ts";
+import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "../src/core/tdd.ts";
+
+const CONTEXT: QualityContext = {
+  taskId: "quality-a",
+  approvalRevisionId: "revision-1",
+  specSha256: "a".repeat(64),
+  planSha256: "b".repeat(64),
+};
+
+class MemoryQualityRepository implements QualityRepository {
+  readonly runs: QualityRun[] = [];
+
+  reserve(run: QualityRun): void {
+    this.runs.push(structuredClone(run));
+  }
+
+  finish(run: QualityRun): void {
+    const index = this.runs.findIndex(({ id }) => id === run.id);
+    if (index < 0) throw new WorkflowError("QUALITY_RESERVATION_LOST", "lost");
+    this.runs[index] = structuredClone(run);
+  }
+
+  latest(projectId: string, level: "fast"): QualityRun | undefined {
+    return this.runs.findLast((run) => run.projectId === projectId && run.level === level);
+  }
+}
+
+class FakeExecutor implements ProcessExecutorContract {
+  readonly commands: string[][] = [];
+  failAt = -1;
+  termination: ProcessExecution["termination"] = "exit";
+
+  async execute(command: readonly string[], _options: ProcessExecutionOptions): Promise<ProcessExecution> {
+    const index = this.commands.push([...command]) - 1;
+    return {
+      command: [...command],
+      exitCode: index === this.failAt ? 1 : this.termination === "exit" ? 0 : null,
+      signal: null,
+      stdout: "",
+      stderr: index === this.failAt ? "failed" : "",
+      outputSha256: String(index).padStart(64, "0"),
+      outputExcerpt: index === this.failAt ? "failed" : "",
+      termination: this.termination,
+      durationMs: 1,
+    };
+  }
+}
+
+const profile: QualityProfile = {
+  async prepareFast() {
+    return {
+      sources: ["src/example.py"],
+      tests: ["tests/test_example.py"],
+      commands: [
+        { kind: "tool", tool: "python", command: ["python", "--version"] },
+        { kind: "tool", tool: "ruff", command: ["python", "-m", "ruff", "--version"] },
+        { kind: "tool", tool: "mypy", command: ["python", "-m", "mypy", "--version"] },
+        { kind: "tool", tool: "pytest", command: ["python", "-m", "pytest", "--version"] },
+        { kind: "check", tool: "ruff-check", command: ["python", "-m", "ruff", "check"] },
+        { kind: "check", tool: "ruff-format", command: ["python", "-m", "ruff", "format", "--check"] },
+        { kind: "check", tool: "mypy", command: ["python", "-m", "mypy"] },
+        { kind: "check", tool: "pytest", command: ["python", "-m", "pytest"] },
+      ],
+    };
+  },
+  assertFastPlan(plan) {
+    assert.equal(plan.commands.length, 8);
+  },
+  assertFastEvidence() {},
+};
+
+function fixture(selectedProfile: QualityProfile = profile) {
+  const repository = new MemoryQualityRepository();
+  const executor = new FakeExecutor();
+  let context = structuredClone(CONTEXT);
+  let fingerprint = "c".repeat(64);
+  let id = 0;
+  const service = new QualityService({
+    project: { id: "0123456789abcdef0123", root: "/work/project" },
+    repository,
+    profile: selectedProfile,
+    executor,
+    activeContext: () => structuredClone(context),
+    fingerprint: async () => fingerprint,
+    runId: () => `run-${++id}`,
+    now: () => "2026-11-23T10:00:00.000Z",
+    ownerId: "owner",
+    ownerPid: 42,
+  });
+  return {
+    service,
+    repository,
+    executor,
+    setContext(value: QualityContext) {
+      context = structuredClone(value);
+    },
+    setFingerprint(value: string) {
+      fingerprint = value;
+    },
+  };
+}
+
+test("FAST rejects an empty profile plan without invoking the executor", async () => {
+  const f = fixture({
+    async prepareFast() {
+      return { sources: ["app.py"], tests: ["test_app.py"], commands: [] };
+    },
+    assertFastPlan() {},
+    assertFastEvidence() {},
+  });
+
+  await assert.rejects(
+    f.service.runFast(),
+    (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_QUALITY_PLAN",
+  );
+  assert.equal(f.executor.commands.length, 0);
+  assert.equal(f.repository.runs.at(-1)?.status, "failed");
+});
+
+test("ready FAST rejects an empty or contradictory persisted command journal", async () => {
+  const f = fixture();
+  await f.service.runFast();
+  const persisted = f.repository.runs.at(-1);
+  assert.ok(persisted);
+  persisted.commands = [];
+  await assert.rejects(
+    f.service.readyFast(),
+    (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_FAST_RECEIPT",
+  );
+
+  persisted.commands = [
+    {
+      kind: "tool",
+      tool: "python",
+      command: ["python", "--version"],
+      exitCode: 1,
+      signal: null,
+      termination: "exit",
+      outputSha256: "0".repeat(64),
+      outputExcerpt: "failed",
+      durationMs: 1,
+    },
+  ];
+  await assert.rejects(
+    f.service.readyFast(),
+    (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_FAST_RECEIPT",
+  );
+});
+
+test("FAST runs versions and checks in the required order and publishes not_run wheel state", async () => {
+  const f = fixture();
+  const receipt = await f.service.runFast();
+  assert.deepEqual(
+    f.executor.commands.map((command) => command.slice(-2).join(" ")),
+    [
+      "python --version",
+      "ruff --version",
+      "mypy --version",
+      "pytest --version",
+      "ruff check",
+      "format --check",
+      "-m mypy",
+      "-m pytest",
+    ],
+  );
+  assert.equal(receipt.status, "passed");
+  assert.deepEqual(receipt.wheel, {
+    applicable: null,
+    status: "not_run",
+    reason: "FAST does not run wheel verification",
+  });
+  assert.equal((await f.service.readyFast()).id, receipt.id);
+});
+
+test("every failed tool or check is journaled and cannot publish a successful receipt", async () => {
+  for (let index = 0; index < 8; index += 1) {
+    const f = fixture();
+    f.executor.failAt = index;
+    await assert.rejects(
+      f.service.runFast(),
+      (error: unknown) =>
+        error instanceof WorkflowError && error.code === (index < 4 ? "MISSING_QUALITY_TOOL" : "QUALITY_CHECK_FAILED"),
+    );
+    assert.equal(f.repository.runs.at(-1)?.status, "failed");
+    assert.equal(f.repository.runs.at(-1)?.commands.length, index + 1);
+    await assert.rejects(f.service.readyFast(), /did not pass/u);
+  }
+});
+
+test("timeout and cancellation remain failed audit runs", async () => {
+  for (const [termination, code] of [
+    ["timeout", "QUALITY_COMMAND_TIMEOUT"],
+    ["cancelled", "QUALITY_COMMAND_CANCELLED"],
+  ] as const) {
+    const f = fixture();
+    f.executor.termination = termination;
+    await assert.rejects(
+      f.service.runFast(),
+      (error: unknown) => error instanceof WorkflowError && error.code === code,
+    );
+    assert.equal(f.repository.runs.at(-1)?.status, "failed");
+  }
+});
+
+test("task, approval, or fingerprint changes during FAST prevent PASS", async () => {
+  for (const mutation of ["task", "approval", "fingerprint"] as const) {
+    const f = fixture();
+    const originalExecute = f.executor.execute.bind(f.executor);
+    f.executor.execute = async (command, options) => {
+      const result = await originalExecute(command, options);
+      if (f.executor.commands.length === 8) {
+        if (mutation === "task") f.setContext({ ...CONTEXT, taskId: "quality-b" });
+        if (mutation === "approval") f.setContext({ ...CONTEXT, approvalRevisionId: "revision-2" });
+        if (mutation === "fingerprint") f.setFingerprint("d".repeat(64));
+      }
+      return result;
+    };
+    await assert.rejects(
+      f.service.runFast(),
+      (error: unknown) => error instanceof WorkflowError && error.code === `QUALITY_${mutation.toUpperCase()}_CHANGED`,
+    );
+    assert.equal(f.repository.runs.at(-1)?.status, "failed");
+  }
+});
+
+test("repeated runs own isolated journals and stale receipts are rejected", async () => {
+  const f = fixture();
+  const first = await f.service.runFast();
+  const second = await f.service.runFast();
+  assert.notEqual(first.id, second.id);
+  assert.equal(first.commands.length, 8);
+  assert.equal(second.commands.length, 8);
+  f.setFingerprint("e".repeat(64));
+  await assert.rejects(
+    f.service.readyFast(),
+    (error: unknown) => error instanceof WorkflowError && error.code === "STALE_FAST_RECEIPT",
+  );
+});

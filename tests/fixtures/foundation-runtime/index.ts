@@ -6,6 +6,7 @@ import { ApprovalService } from "../../../src/core/approval.ts";
 import { WorkflowError } from "../../../src/core/errors.ts";
 import { fingerprint } from "../../../src/core/fingerprint.ts";
 import { discoverProject } from "../../../src/core/project.ts";
+import type { QualityRun } from "../../../src/core/quality.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
 import { TDDService } from "../../../src/core/tdd.ts";
 import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
@@ -56,6 +57,8 @@ const FoundationTestRpc = Rpc.define({
     recordTdd: rpcMethod,
     tddHistory: rpcMethod,
     crashTddReservation: rpcMethod,
+    crashQualityReservation: rpcMethod,
+    recoverQualityReservation: rpcMethod,
   },
   events: {},
 });
@@ -145,6 +148,32 @@ async function useStore(
   } finally {
     store.close();
   }
+}
+
+function qualityRun(store: SqliteStore, id: string, status: QualityRun["status"] = "pending"): QualityRun {
+  const task = store.tasks.active();
+  if (!task) throw new WorkflowError("NO_ACTIVE_TASK", "Create or select a task first");
+  const approval = store.approvals.currentApproval(task.id);
+  if (!approval) throw new WorkflowError("NO_APPROVAL", "The active task has no approved baseline");
+  return {
+    id,
+    projectId: store.projectId,
+    taskId: task.id,
+    approvalRevisionId: approval.id,
+    specSha256: approval.specSha256,
+    planSha256: approval.planSha256,
+    level: "fast",
+    ownerId: randomUUID(),
+    ownerPid: process.pid,
+    status,
+    fingerprint: "f".repeat(64),
+    startedAt: "2026-11-23T00:00:00.000Z",
+    completedAt: status === "pending" ? null : "2026-11-23T00:00:01.000Z",
+    commands: [],
+    sources: ["sample.py"],
+    tests: ["tests/test_sample.py"],
+    wheel: { applicable: null, status: "not_run", reason: "FAST does not run wheel verification" },
+  };
 }
 
 export default Plugin.define({
@@ -416,6 +445,39 @@ export default Plugin.define({
         process.kill(process.pid, "SIGKILL");
         return {};
       }),
+      crashQualityReservation: withRequest(async (raw) => {
+        const project = await discoverProject(raw.projectRoot);
+        const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
+        store.quality.reserve(qualityRun(store, "crashed-quality-run"));
+        process.kill(process.pid, "SIGKILL");
+        return {};
+      }),
+      recoverQualityReservation: withRequest(
+        async (raw) =>
+          await useStore(raw, (store) => {
+            const pending = qualityRun(store, randomUUID());
+            store.quality.reserve(pending);
+            store.quality.finish({
+              ...pending,
+              status: "passed",
+              completedAt: "2026-11-23T00:00:01.000Z",
+              commands: [
+                {
+                  kind: "check",
+                  tool: "probe",
+                  command: ["probe"],
+                  exitCode: 0,
+                  signal: null,
+                  termination: "exit",
+                  outputSha256: "0".repeat(64),
+                  outputExcerpt: "",
+                  durationMs: 0,
+                },
+              ],
+            });
+            return store.quality.latest(store.projectId, "fast");
+          }),
+      ),
     });
     return async () => {
       await registration.dispose();

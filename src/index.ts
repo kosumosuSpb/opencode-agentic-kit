@@ -3,11 +3,13 @@ import { type ApprovalDraft, type ApprovalOutcome, ApprovalService } from "./cor
 import { describeError } from "./core/errors.ts";
 import { fingerprint } from "./core/fingerprint.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
+import { type QualityRun, QualityService } from "./core/quality.ts";
 import { TaskService, type TaskStatus } from "./core/tasks.ts";
 import { TDDService } from "./core/tdd.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
+import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
 
@@ -33,6 +35,43 @@ function renderApproval(outcome: ApprovalOutcome): string {
     `spec_sha256: ${outcome.revision.specSha256}`,
     `plan_sha256: ${outcome.revision.planSha256}`,
   ].join("\n");
+}
+
+function renderQuality(run: QualityRun, ready = false): string {
+  return [
+    ready ? "FAST READY: CURRENT" : "QUALITY GATE FAST: PASS",
+    `run: ${run.id}`,
+    `task: ${run.taskId}`,
+    `approval_revision: ${run.approvalRevisionId}`,
+    `fingerprint: ${run.fingerprint}`,
+    `commands: ${run.commands.length}`,
+    "wheel: not_run",
+  ].join("\n");
+}
+
+function qualityService(project: ProjectIdentity, store: SqliteStore): QualityService {
+  const tasks = new TaskService(project, store.tasks);
+  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
+  return new QualityService({
+    project,
+    repository: store.quality,
+    profile: new PythonQualityProfile(project.root, {
+      trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
+      trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
+    }),
+    executor: new ProcessExecutor(),
+    activeContext: () => {
+      const task = tasks.getActiveContext();
+      const baseline = approval.validateCurrent();
+      return {
+        taskId: task.taskId,
+        approvalRevisionId: baseline.revisionId,
+        specSha256: baseline.specSha256,
+        planSha256: baseline.planSha256,
+      };
+    },
+    fingerprint: async () => await fingerprint(project.root),
+  });
 }
 
 async function showResult(ctx: Plugin.Context, sessionID: string, result: string): Promise<void> {
@@ -163,6 +202,38 @@ export default Plugin.define({
                 `output_sha256: ${evidence.result?.outputSha256}`,
               ].join("\n"),
             );
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            store.close();
+          }
+        },
+      });
+      editor.add({
+        name: "gate",
+        description: "Run a native Quality Gate: /gate fast",
+        execute: async ({ sessionID, prompt }) => {
+          if (String(prompt?.text ?? "").trim() !== "fast") throw new Error("GATE_USAGE: /gate fast");
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          try {
+            await showResult(ctx, sessionID, renderQuality(await qualityService(project, store).runFast()));
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            store.close();
+          }
+        },
+      });
+      editor.add({
+        name: "ready",
+        description: "Check current native Quality evidence: /ready fast",
+        execute: async ({ sessionID, prompt }) => {
+          if (String(prompt?.text ?? "").trim() !== "fast") throw new Error("READY_USAGE: /ready fast");
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          try {
+            await showResult(ctx, sessionID, renderQuality(await qualityService(project, store).readyFast(), true));
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {
