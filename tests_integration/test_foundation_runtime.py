@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -214,7 +216,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -497,13 +499,41 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
                     "AND name = 'approval_revisions'"
                 ).fetchone(),
                 ("approval_revisions",),
+            )
+            self.assertEqual(
+                database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'tdd_operations'"
+                ).fetchone(),
+                ("tdd_operations",),
+            )
+
+        foundation_b_state = self.base / "foundation-b-state"
+        self.server.rpc(
+            "storageInfo", self.request(stateRoot=str(foundation_b_state))
+        )
+        foundation_b_db = database_path(foundation_b_state, self.project)
+        with sqlite3.connect(foundation_b_db) as database:
+            database.execute("DROP TABLE tdd_operations")
+            database.execute("PRAGMA user_version = 2")
+        self.server.rpc(
+            "storageInfo", self.request(stateRoot=str(foundation_b_state))
+        )
+        with sqlite3.connect(foundation_b_db) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(
+                database.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'tdd_operations'"
+                ).fetchone(),
+                ("tdd_operations",),
             )
 
     def test_orphan_active_task_fails_closed(self) -> None:
@@ -513,6 +543,333 @@ class FoundationRuntimeTests(unittest.TestCase):
         result = self.server.rpc("storageInfo", self.request(captureErrors=True))
 
         self.assertEqual(result["error"]["code"], "INVALID_STATE")
+
+    def _prepare_tdd(self, task_id: str = "native-tdd") -> None:
+        self.server.rpc("createTask", self.request(taskId=task_id))
+        self.write_drafts(task_id, "# TDD spec\n", "# TDD plan\n")
+        self.server.rpc("approve", self.request())
+        backend = self.project / ".venv" / "bin"
+        backend.mkdir(parents=True)
+        self._write_test_backend(1)
+
+    def _write_test_backend(
+        self, exit_code: int, *, delay: float = 0, child_pid: Path | None = None
+    ) -> None:
+        python = self.project / ".venv" / "bin" / "python"
+        lines = ["#!/bin/sh"]
+        if child_pid is not None:
+            stubborn = python.with_name("stubborn-child")
+            stubborn.write_text(
+                "#!/bin/sh\ntrap '' TERM\nexec 1>&- 2>&-\n"
+                "while :; do /bin/sleep 1; done\n",
+                encoding="utf-8",
+            )
+            stubborn.chmod(0o700)
+            lines.extend([f"'{stubborn}' &", f"echo $! > '{child_pid}'", "trap 'exit 0' TERM", "wait"])
+        elif delay:
+            lines.append(f"/bin/sleep {delay}")
+        lines.extend([f"echo test-exit-{exit_code}", f"exit {exit_code}"])
+        python.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        python.chmod(0o700)
+
+    def test_tdd_concurrency_recovery_and_approval_revision_binding(self) -> None:
+        self._prepare_tdd()
+        self._write_test_backend(1, delay=0.4)
+        second = OpenCodeServer(self.project)
+        try:
+            request = self.request(
+                cycleId="duplicate", stage="red", scope="feature",
+                expectedFailure="expected assertion failure", captureErrors=True,
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = [
+                    future.result() for future in (
+                        pool.submit(self.server.rpc, "recordTdd", request),
+                        pool.submit(second.rpc, "recordTdd", request),
+                    )
+                ]
+            self.assertEqual(sum(item.get("status") == "completed" for item in results), 1)
+            self.assertEqual(
+                sum(item.get("error", {}).get("code") in {
+                    "TDD_IN_PROGRESS", "TDD_SCOPE_DUPLICATE"
+                } for item in results),
+                1,
+                results,
+            )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                independent = [
+                    pool.submit(
+                        server.rpc,
+                        "recordTdd",
+                        self.request(
+                            cycleId=cycle, stage="red", scope="feature",
+                            expectedFailure="independent failure",
+                        ),
+                    )
+                    for server, cycle in ((self.server, "cycle-a"), (second, "cycle-b"))
+                ]
+            self.assertTrue(all(future.result()["status"] == "completed" for future in independent))
+        finally:
+            second.close()
+
+        self._write_test_backend(1)
+        self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="duplicate", stage="red", scope="regression",
+                expectedFailure="regression suite contains expected failure",
+            ),
+        )
+        self._write_test_backend(0)
+        for stage, scope in (
+            ("green", "feature"),
+            ("green", "regression"),
+            ("refactor", "feature"),
+        ):
+            self.server.rpc(
+                "recordTdd",
+                self.request(cycleId="duplicate", stage=stage, scope=scope),
+            )
+        invalid_transition = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="duplicate", stage="green", scope="feature",
+                captureErrors=True,
+            ),
+        )
+        self.assertEqual(invalid_transition["error"]["code"], "TDD_SCOPE_DUPLICATE")
+
+        self._write_test_backend(1)
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc(
+                    "crashTddReservation",
+                    self.request(cycleId="recovered", stage="red", scope="feature"),
+                )
+        finally:
+            crashing.close()
+        recovered = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="recovered", stage="red", scope="feature",
+                expectedFailure="failure after owner crash",
+            ),
+        )
+        self.assertEqual(recovered["status"], "completed")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            recovered_rows = database.execute(
+                "SELECT status FROM tdd_operations WHERE cycle_id = 'recovered' ORDER BY sequence"
+            ).fetchall()
+            old_revision = database.execute(
+                "SELECT approval_revision_id FROM tdd_operations ORDER BY sequence LIMIT 1"
+            ).fetchone()[0]
+            evidence = database.execute(
+                "SELECT project_id, task_id, approval_revision_id, command_json, exit_code, "
+                "output_sha256, output_excerpt, fingerprint_before, fingerprint_after, completed_at "
+                "FROM tdd_operations WHERE status = 'completed' ORDER BY sequence LIMIT 1"
+            ).fetchone()
+        self.assertEqual(recovered_rows, [("aborted",), ("completed",)])
+        self.assertEqual(evidence[0], project_id(self.project))
+        self.assertEqual(evidence[1], "native-tdd")
+        self.assertEqual(evidence[2], old_revision)
+        self.assertEqual(json.loads(evidence[3])[-2:], ["-m", "pytest"])
+        self.assertEqual(evidence[4], 1)
+        self.assertRegex(evidence[5], r"^[0-9a-f]{64}$")
+        self.assertIn("test-exit-1", evidence[6])
+        self.assertRegex(evidence[7], r"^[0-9a-f]{64}$")
+        self.assertRegex(evidence[8], r"^[0-9a-f]{64}$")
+        self.assertIsNotNone(evidence[9])
+
+        self._write_test_backend(1, delay=0.3)
+        self.write_drafts("native-tdd", "# TDD spec v2\n", "# TDD plan v2\n")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            recording = pool.submit(
+                self.server.rpc,
+                "recordTdd",
+                self.request(
+                    cycleId="approval-switch", stage="red", scope="feature",
+                    expectedFailure="expected failure", captureErrors=True,
+                ),
+            )
+            self._wait_for_tdd_reservation("approval-switch")
+            replacement = self.server.rpc("approve", self.request(replace=True))
+            switched = recording.result()
+        self.assertEqual(switched["error"]["code"], "TDD_APPROVAL_CHANGED")
+        self.assertNotEqual(replacement["revisionId"], old_revision)
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT COUNT(*) FROM tdd_operations WHERE approval_revision_id = ?",
+                    (replacement["revisionId"],),
+                ).fetchone(),
+                (0,),
+            )
+            self.assertGreater(
+                database.execute(
+                    "SELECT COUNT(*) FROM tdd_operations WHERE approval_revision_id = ?",
+                    (old_revision,),
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_tdd_timeout_cancellation_task_switch_and_process_tree_cleanup(self) -> None:
+        self._prepare_tdd("interruptions")
+        child_pid = self.base / "tdd-child.pid"
+        self._write_test_backend(0, child_pid=child_pid)
+        timed_out = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="timeout", stage="red", scope="feature",
+                expectedFailure="test should fail", timeoutMs=80, captureErrors=True,
+            ),
+        )
+        self.assertEqual(timed_out["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
+        pid = int(child_pid.read_text(encoding="utf-8"))
+        survived = True
+        try:
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    survived = False
+                    break
+                time.sleep(0.02)
+        finally:
+            if survived:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    survived = False
+        if survived:
+            self.fail("timed out SIGTERM-resistant child survived process-group escalation")
+
+        child_pid.unlink()
+        cancelled = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="cancelled", stage="red", scope="feature",
+                expectedFailure="test should fail", mode="cancel", captureErrors=True,
+            ),
+        )
+        self.assertEqual(cancelled["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
+
+        self._write_test_backend(1, delay=0.3)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            recording = pool.submit(
+                self.server.rpc,
+                "recordTdd",
+                self.request(
+                    cycleId="task-switch", stage="red", scope="feature",
+                    expectedFailure="expected failure", captureErrors=True,
+                ),
+            )
+            self._wait_for_tdd_reservation("task-switch")
+            self.server.rpc("createTask", self.request(taskId="other-task"))
+            switched = recording.result()
+        self.assertEqual(switched["error"]["code"], "TDD_TASK_CHANGED")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT status FROM tdd_operations WHERE cycle_id = 'task-switch'"
+                ).fetchone(),
+                ("aborted",),
+            )
+
+    def test_tdd_rejects_real_unittest_runner_errors_and_fake_uv(self) -> None:
+        self._prepare_tdd("runner-errors")
+        python = self.project / ".venv" / "bin" / "python"
+        python.unlink()
+        python.symlink_to(Path(sys.executable).resolve())
+        test_file = self.project / "test_broken.py"
+        test_file.write_text(
+            "import module_that_does_not_exist_for_agentic_test\n",
+            encoding="utf-8",
+        )
+        command = [
+            "python", "-m", "unittest", "discover", "-s", ".", "-p", "test_broken.py"
+        ]
+        rejected = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="import-error", stage="red", scope="feature",
+                expectedFailure="assertion mismatch", command=command,
+                captureErrors=True,
+            ),
+        )
+        self.assertEqual(rejected["error"]["code"], "TDD_RED_RUNNER_ERROR")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            aborted = database.execute(
+                "SELECT status, exit_code, termination, output_excerpt "
+                "FROM tdd_operations WHERE cycle_id = 'import-error'"
+            ).fetchone()
+        self.assertEqual(aborted[:3], ("aborted", 1, "exit"))
+        self.assertIn("ModuleNotFoundError", aborted[3])
+
+        test_file.write_text(
+            "import unittest\n\n"
+            "class ExpectedFailure(unittest.TestCase):\n"
+            "    def test_value(self):\n"
+            "        self.assertEqual(1, 2)\n",
+            encoding="utf-8",
+        )
+        confirmed = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="assertion-failure", stage="red", scope="feature",
+                expectedFailure="1 differs from 2", command=command,
+            ),
+        )
+        self.assertEqual(confirmed["status"], "completed")
+
+        fake_uv = self.project / "tools" / "uv"
+        fake_uv.parent.mkdir()
+        fake_uv.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_uv.chmod(0o700)
+        denied = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="fake-uv", stage="red", scope="feature",
+                expectedFailure="must never execute",
+                command=[str(fake_uv), "run", "--locked", "pytest"],
+                captureErrors=True,
+            ),
+        )
+        self.assertEqual(denied["error"]["code"], "TDD_COMMAND_DENIED")
+        with sqlite3.connect(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT COUNT(*) FROM tdd_operations WHERE cycle_id = 'fake-uv'"
+                ).fetchone(),
+                (0,),
+            )
+            database.execute(
+                "UPDATE tdd_operations SET termination = 'timeout' "
+                "WHERE cycle_id = 'assertion-failure' AND status = 'completed'"
+            )
+        corrupt = self.server.rpc(
+            "tddHistory", self.request(captureErrors=True)
+        )
+        self.assertEqual(corrupt["error"]["code"], "INVALID_TDD_EVIDENCE")
+
+    def _wait_for_tdd_reservation(self, cycle_id: str) -> None:
+        deadline = time.monotonic() + 5
+        database_path_value = database_path(self.state, self.project)
+        while time.monotonic() < deadline:
+            try:
+                with sqlite3.connect(database_path_value) as database:
+                    status = database.execute(
+                        "SELECT status FROM tdd_operations WHERE cycle_id = ? ORDER BY sequence DESC",
+                        (cycle_id,),
+                    ).fetchone()
+                if status == ("pending",):
+                    return
+            except sqlite3.OperationalError:
+                pass
+            time.sleep(0.02)
+        self.fail(f"pending TDD reservation was not observed for {cycle_id}")
 
     def test_state_path_rejects_symlinks_and_unexpected_file_types(self) -> None:
         traversal = self.server.rpc(
@@ -748,12 +1105,27 @@ class FoundationRuntimeTests(unittest.TestCase):
             (drafts / "plan.md").write_text("# Native plan B\n", encoding="utf-8")
             approve_with_human_reply("--replace")
 
+            backend = self.project / ".venv" / "bin"
+            backend.mkdir(parents=True)
+            python = backend / "python"
+            python.write_text("#!/bin/sh\necho expected-native-red\nexit 1\n", encoding="utf-8")
+            python.chmod(0o700)
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({
+                    "name": "tdd",
+                    "text": "--cycle native-command --stage red --scope feature "
+                            "--expect 'missing implementation' -- python -m pytest",
+                }),
+            )
+
             messages = production.request(
                 "session.inbox.list", "--param", f"sessionID={session_id}"
             )
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("APPROVAL CREATED", serialized)
             self.assertIn("APPROVAL REPLACED", serialized)
+            self.assertIn("TDD EVIDENCE RECORDED: native-command RED FEATURE", serialized)
             self.assertTrue((self.project / "specs/tasks/alpha/approved.md").is_file())
 
             with sqlite3.connect(database_path(command_state, self.project)) as database:

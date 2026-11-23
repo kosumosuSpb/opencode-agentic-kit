@@ -5,13 +5,20 @@ import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../cor
 import { WorkflowError } from "../core/errors.ts";
 import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import {
+  assertTddOperationIntegrity,
+  type ProcessExecution,
+  type TddOperation,
+  type TddRepository,
+  type TddStage,
+} from "../core/tdd.ts";
+import {
   assertSafeDatabaseFile,
   ensureSafeStateDirectory,
   type StatePathOptions,
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -36,6 +43,33 @@ interface SqlApprovalRevision {
   status: ApprovalRevision["status"];
 }
 
+interface SqlTddOperation {
+  sequence: number;
+  id: string;
+  projectId: string;
+  taskId: string;
+  approvalRevisionId: string;
+  cycleId: string;
+  stage: TddOperation["stage"];
+  scope: TddOperation["scope"];
+  expectedFailure: string | null;
+  commandJson: string;
+  ownerId: string;
+  ownerPid: number;
+  status: TddOperation["status"];
+  fingerprintBefore: string;
+  fingerprintAfter: string | null;
+  startedAt: string;
+  completedAt: string | null;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  outputSha256: string | null;
+  outputExcerpt: string | null;
+  termination: ProcessExecution["termination"] | null;
+  durationMs: number | null;
+  failure: string | null;
+}
+
 function thenable(value: unknown): value is PromiseLike<unknown> {
   return (
     ((typeof value === "object" && value !== null) || typeof value === "function") &&
@@ -43,7 +77,7 @@ function thenable(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-export class SqliteStore implements TaskRepository, ApprovalRepository {
+export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepository {
   readonly path: string;
   readonly projectId: string;
   #database: Database;
@@ -124,6 +158,13 @@ export class SqliteStore implements TaskRepository, ApprovalRepository {
     }
     if (version === 1) {
       this.#createApprovalSchema();
+      this.#createTddSchema();
+      this.#database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.#validateExistingSchema();
+      return;
+    }
+    if (version === 2) {
+      this.#createTddSchema();
       this.#database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -154,6 +195,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository {
       );
     `);
     this.#createApprovalSchema();
+    this.#createTddSchema();
     this.execute("INSERT INTO metadata(key, value) VALUES ('format', ?)", FORMAT);
     this.execute("INSERT INTO metadata(key, value) VALUES ('project_id', ?)", this.projectId);
     this.#database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -195,6 +237,15 @@ export class SqliteStore implements TaskRepository, ApprovalRepository {
         FROM approval_revisions LIMIT 1
       `)
       .all();
+    this.#database
+      .query(`
+        SELECT id, project_id, task_id, approval_revision_id, cycle_id, stage, scope,
+          expected_failure, command_json, owner_id, owner_pid, status, fingerprint_before,
+          fingerprint_after, started_at, completed_at, exit_code, signal, output_sha256,
+          output_excerpt, termination, duration_ms, failure
+        FROM tdd_operations LIMIT 1
+      `)
+      .all();
   }
 
   #createApprovalSchema(): void {
@@ -218,6 +269,43 @@ export class SqliteStore implements TaskRepository, ApprovalRepository {
         ON approval_revisions(task_id) WHERE status = 'pending';
       CREATE UNIQUE INDEX approval_one_current_per_task
         ON approval_revisions(task_id) WHERE status = 'current';
+    `);
+  }
+
+  #createTddSchema(): void {
+    this.#database.exec(`
+      CREATE TABLE tdd_operations (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        approval_revision_id TEXT NOT NULL REFERENCES approval_revisions(id),
+        cycle_id TEXT NOT NULL,
+        stage TEXT NOT NULL CHECK (stage IN ('red', 'green', 'refactor')),
+        scope TEXT NOT NULL CHECK (scope IN ('feature', 'regression')),
+        expected_failure TEXT,
+        command_json TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL CHECK (owner_pid > 0),
+        status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'aborted')),
+        fingerprint_before TEXT NOT NULL,
+        fingerprint_after TEXT,
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        exit_code INTEGER,
+        signal TEXT,
+        output_sha256 TEXT CHECK (output_sha256 IS NULL OR length(output_sha256) = 64),
+        output_excerpt TEXT,
+        termination TEXT CHECK (termination IS NULL OR termination IN ('exit', 'timeout', 'cancelled', 'signal', 'spawn-error')),
+        duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+        failure TEXT
+      );
+      CREATE UNIQUE INDEX tdd_one_pending_per_cycle
+        ON tdd_operations(task_id, approval_revision_id, cycle_id) WHERE status = 'pending';
+      CREATE UNIQUE INDEX tdd_completed_stage_scope
+        ON tdd_operations(task_id, approval_revision_id, cycle_id, stage, scope) WHERE status = 'completed';
+      CREATE INDEX tdd_operations_history
+        ON tdd_operations(task_id, approval_revision_id, cycle_id, sequence);
     `);
   }
 
@@ -434,6 +522,232 @@ export class SqliteStore implements TaskRepository, ApprovalRepository {
       `)
       .all(taskId)
       .map((row) => ({ ...row }));
+  }
+
+  reserve(
+    operation: TddOperation,
+    ownerAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error: unknown) {
+        return !(error instanceof Error && "code" in error && error.code === "ESRCH");
+      }
+    },
+  ): void {
+    this.transaction(() => {
+      this.#assertTddContext(operation);
+      const pending = this.#database
+        .query<SqlTddOperation, [string, string, string]>(`${this.#tddSelect()}
+          WHERE task_id = ? AND approval_revision_id = ? AND cycle_id = ? AND status = 'pending'
+        `)
+        .get(operation.taskId, operation.approvalRevisionId, operation.cycleId);
+      if (pending) {
+        if (pending.ownerId === operation.ownerId || ownerAlive(pending.ownerPid)) {
+          throw new WorkflowError("TDD_IN_PROGRESS", "Another process owns this TDD cycle", {
+            cycleId: operation.cycleId,
+          });
+        }
+        this.execute(
+          "UPDATE tdd_operations SET status = 'aborted', completed_at = ?, failure = ? WHERE id = ? AND status = 'pending'",
+          operation.startedAt,
+          "TDD_OWNER_EXITED: recovered stale reservation",
+          pending.id,
+        );
+      }
+      const completed = this.#completedCycle(operation);
+      this.#validateTddTransition(completed, operation);
+      this.execute(
+        `
+        INSERT INTO tdd_operations(
+          id, project_id, task_id, approval_revision_id, cycle_id, stage, scope,
+          expected_failure, command_json, owner_id, owner_pid, status,
+          fingerprint_before, started_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        `,
+        operation.id,
+        operation.projectId,
+        operation.taskId,
+        operation.approvalRevisionId,
+        operation.cycleId,
+        operation.stage,
+        operation.scope,
+        operation.expectedFailure,
+        JSON.stringify(operation.command),
+        operation.ownerId,
+        operation.ownerPid,
+        operation.fingerprintBefore,
+        operation.startedAt,
+      );
+    });
+  }
+
+  complete(id: string, result: ProcessExecution, fingerprintAfter: string, completedAt: string): void {
+    this.transaction(() => {
+      const operation = this.#tddById(id);
+      if (operation?.status !== "pending") {
+        throw new WorkflowError("TDD_RESERVATION_LOST", "TDD reservation is no longer pending", { operationId: id });
+      }
+      this.#assertTddContext(this.#mapTdd(operation));
+      this.execute(
+        `
+        UPDATE tdd_operations SET status = 'completed', fingerprint_after = ?, completed_at = ?,
+          exit_code = ?, signal = ?, output_sha256 = ?, output_excerpt = ?, termination = ?, duration_ms = ?
+        WHERE id = ? AND status = 'pending'
+        `,
+        fingerprintAfter,
+        completedAt,
+        result.exitCode,
+        result.signal,
+        result.outputSha256,
+        result.outputExcerpt,
+        result.termination,
+        result.durationMs,
+        id,
+      );
+    });
+  }
+
+  abort(id: string, reason: string, completedAt: string, result?: ProcessExecution, fingerprintAfter?: string): void {
+    this.transaction(() => {
+      this.execute(
+        `UPDATE tdd_operations SET status = 'aborted', completed_at = ?, failure = ?,
+          fingerprint_after = ?, exit_code = ?, signal = ?, output_sha256 = ?, output_excerpt = ?,
+          termination = ?, duration_ms = ? WHERE id = ? AND status = 'pending'`,
+        completedAt,
+        reason,
+        fingerprintAfter ?? null,
+        result?.exitCode ?? null,
+        result?.signal ?? null,
+        result?.outputSha256 ?? null,
+        result?.outputExcerpt ?? null,
+        result?.termination ?? null,
+        result?.durationMs ?? null,
+        id,
+      );
+    });
+  }
+
+  history(taskId: string, approvalRevisionId: string): TddOperation[] {
+    this.#assertOpen();
+    return this.#database
+      .query<SqlTddOperation, [string, string]>(`${this.#tddSelect()}
+        WHERE task_id = ? AND approval_revision_id = ? ORDER BY sequence
+      `)
+      .all(taskId, approvalRevisionId)
+      .map((row) => this.#mapTdd(row));
+  }
+
+  #assertTddContext(operation: Pick<TddOperation, "projectId" | "taskId" | "approvalRevisionId">): void {
+    if (operation.projectId !== this.projectId) {
+      throw new WorkflowError("TDD_PROJECT_CHANGED", "TDD operation belongs to another project");
+    }
+    const active = this.#activeOpenTask();
+    if (active?.id !== operation.taskId) {
+      throw new WorkflowError("TDD_TASK_CHANGED", "The active task changed while recording TDD evidence", {
+        expected: operation.taskId,
+        actual: active?.id ?? null,
+      });
+    }
+    const approval = this.currentApproval(operation.taskId);
+    if (approval?.id !== operation.approvalRevisionId) {
+      throw new WorkflowError("TDD_APPROVAL_CHANGED", "The current Approval Revision changed", {
+        expected: operation.approvalRevisionId,
+        actual: approval?.id ?? null,
+      });
+    }
+  }
+
+  #completedCycle(operation: Pick<TddOperation, "taskId" | "approvalRevisionId" | "cycleId">): SqlTddOperation[] {
+    return this.#database
+      .query<SqlTddOperation, [string, string, string]>(`${this.#tddSelect()}
+        WHERE task_id = ? AND approval_revision_id = ? AND cycle_id = ? AND status = 'completed'
+        ORDER BY sequence
+      `)
+      .all(operation.taskId, operation.approvalRevisionId, operation.cycleId);
+  }
+
+  #validateTddTransition(completed: SqlTddOperation[], operation: Pick<TddOperation, "stage" | "scope">): void {
+    if (completed.some((item) => item.stage === operation.stage && item.scope === operation.scope)) {
+      throw new WorkflowError("TDD_SCOPE_DUPLICATE", `${operation.stage}/${operation.scope} is already recorded`);
+    }
+    if (completed.length === 0) {
+      if (operation.stage !== "red")
+        throw new WorkflowError("TDD_ORDER", `${operation.stage} requires RED feature evidence`);
+      return;
+    }
+    const current = completed.at(-1)?.stage;
+    if (current === undefined) throw new WorkflowError("INVALID_STATE", "TDD cycle has no current stage");
+    const currentIndex = (["red", "green", "refactor"] as TddStage[]).indexOf(current);
+    const targetIndex = (["red", "green", "refactor"] as TddStage[]).indexOf(operation.stage);
+    const scopes = new Set(completed.filter((item) => item.stage === current).map((item) => item.scope));
+    if (targetIndex === currentIndex) return;
+    if (targetIndex === currentIndex + 1 && scopes.has("feature")) return;
+    throw new WorkflowError("TDD_ORDER", `Cannot record ${operation.stage}/${operation.scope} after ${current}`);
+  }
+
+  #tddById(id: string): SqlTddOperation | undefined {
+    const row = this.#database.query<SqlTddOperation, [string]>(`${this.#tddSelect()} WHERE id = ?`).get(id);
+    return row === null ? undefined : row;
+  }
+
+  #tddSelect(): string {
+    return `SELECT sequence, id, project_id AS projectId, task_id AS taskId,
+      approval_revision_id AS approvalRevisionId, cycle_id AS cycleId, stage, scope,
+      expected_failure AS expectedFailure, command_json AS commandJson, owner_id AS ownerId,
+      owner_pid AS ownerPid, status, fingerprint_before AS fingerprintBefore,
+      fingerprint_after AS fingerprintAfter, started_at AS startedAt, completed_at AS completedAt,
+      exit_code AS exitCode, signal, output_sha256 AS outputSha256,
+      output_excerpt AS outputExcerpt, termination, duration_ms AS durationMs, failure
+      FROM tdd_operations`;
+  }
+
+  #mapTdd(row: SqlTddOperation): TddOperation {
+    let command: string[];
+    try {
+      const parsed: unknown = JSON.parse(row.commandJson);
+      if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string"))
+        throw new Error("invalid command");
+      command = parsed;
+    } catch (error) {
+      throw new WorkflowError("INVALID_STATE", "Stored TDD command is corrupt", { operationId: row.id }, error);
+    }
+    const result =
+      row.termination === null || row.outputSha256 === null
+        ? undefined
+        : {
+            command,
+            exitCode: row.exitCode,
+            signal: row.signal,
+            stdout: "",
+            stderr: "",
+            outputSha256: row.outputSha256,
+            outputExcerpt: row.outputExcerpt ?? "",
+            termination: row.termination,
+            durationMs: row.durationMs ?? 0,
+          };
+    const operation: TddOperation = {
+      id: row.id,
+      projectId: row.projectId,
+      taskId: row.taskId,
+      approvalRevisionId: row.approvalRevisionId,
+      cycleId: row.cycleId,
+      stage: row.stage,
+      scope: row.scope,
+      expectedFailure: row.expectedFailure,
+      command,
+      ownerId: row.ownerId,
+      ownerPid: row.ownerPid,
+      status: row.status,
+      fingerprintBefore: row.fingerprintBefore,
+      fingerprintAfter: row.fingerprintAfter,
+      startedAt: row.startedAt,
+      completedAt: row.completedAt,
+      ...(result === undefined ? {} : { result }),
+      ...(row.failure === null ? {} : { failure: row.failure }),
+    };
+    assertTddOperationIntegrity(operation);
+    return operation;
   }
 
   #activeOpenTask(): TaskRecord | undefined {

@@ -1,11 +1,16 @@
 import { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { Plugin } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
 import { ApprovalService } from "../../../src/core/approval.ts";
 import { WorkflowError } from "../../../src/core/errors.ts";
+import { fingerprint } from "../../../src/core/fingerprint.ts";
 import { discoverProject } from "../../../src/core/project.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
+import { TDDService } from "../../../src/core/tdd.ts";
 import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
+import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
+import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 
 const requestSchema = {
@@ -20,6 +25,12 @@ const requestSchema = {
     captureErrors: { type: "boolean" },
     replace: { type: "boolean" },
     delayMs: { type: "integer" },
+    cycleId: { type: "string" },
+    stage: { type: "string" },
+    scope: { type: "string" },
+    expectedFailure: { type: "string" },
+    command: { type: "array", items: { type: "string" } },
+    timeoutMs: { type: "integer" },
   },
   required: ["projectRoot", "stateRoot"],
   additionalProperties: false,
@@ -42,6 +53,9 @@ const FoundationTestRpc = Rpc.define({
     approvalStatus: rpcMethod,
     crashApproval: rpcMethod,
     corruptApprovalHash: rpcMethod,
+    recordTdd: rpcMethod,
+    tddHistory: rpcMethod,
+    crashTddReservation: rpcMethod,
   },
   events: {},
 });
@@ -56,6 +70,12 @@ interface Request {
   captureErrors?: boolean;
   replace?: boolean;
   delayMs?: number;
+  cycleId?: string;
+  stage?: "red" | "green" | "refactor";
+  scope?: "feature" | "regression";
+  expectedFailure?: string;
+  command?: string[];
+  timeoutMs?: number;
 }
 
 function parseRequest(value: unknown): Request {
@@ -80,6 +100,14 @@ function parseRequest(value: unknown): Request {
   }
   if (input.delayMs !== undefined && typeof input.delayMs !== "number") {
     throw new TypeError("delayMs must be a number");
+  }
+  if (input.timeoutMs !== undefined && typeof input.timeoutMs !== "number")
+    throw new TypeError("timeoutMs must be a number");
+  if (
+    input.command !== undefined &&
+    (!Array.isArray(input.command) || !input.command.every((item) => typeof item === "string"))
+  ) {
+    throw new TypeError("command must be a string array");
   }
   return input as unknown as Request;
 }
@@ -302,6 +330,90 @@ export default Plugin.define({
           },
         });
         await new ApprovalService(tasks, store, files).approve({ replace: raw.replace });
+        return {};
+      }),
+      recordTdd: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, async (store, project) => {
+              const tasks = new TaskService(project, store);
+              const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
+              const profile = new PythonTestCommandProfile(project.root);
+              const service = new TDDService({
+                project,
+                repository: store,
+                executor: new ProcessExecutor({ killGraceMs: 20 }),
+                resolveCommand: async (command) => await profile.resolve(command),
+                activeContext: () => {
+                  const taskId = tasks.getActiveContext().taskId;
+                  if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
+                  const baseline = approval.validateCurrent();
+                  return { taskId, approvalRevisionId: baseline.revisionId };
+                },
+                fingerprint: async () => await fingerprint(project.root),
+              });
+              const controller = raw.mode === "cancel" ? new AbortController() : undefined;
+              if (controller) setTimeout(() => controller.abort(), 30);
+              const recorded = await service.record({
+                cycleId: String(raw.cycleId),
+                stage: raw.stage ?? "red",
+                scope: raw.scope ?? "feature",
+                command: raw.command ?? ["python", "-m", "pytest"],
+                ...(raw.expectedFailure === undefined ? {} : { expectedFailure: raw.expectedFailure }),
+                ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
+                ...(controller === undefined ? {} : { signal: controller.signal }),
+              });
+              return {
+                id: recorded.id,
+                status: recorded.status,
+                exitCode: recorded.result?.exitCode,
+                termination: recorded.result?.termination,
+              };
+            }),
+          ),
+      ),
+      tddHistory: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, (store, project) => {
+              const tasks = new TaskService(project, store);
+              const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root)).validateCurrent();
+              return store.history(approval.taskId, approval.revisionId).map((item) => ({
+                id: item.id,
+                cycleId: item.cycleId,
+                stage: item.stage,
+                scope: item.scope,
+                status: item.status,
+                approvalRevisionId: item.approvalRevisionId,
+                termination: item.result?.termination,
+              }));
+            }),
+          ),
+      ),
+      crashTddReservation: withRequest(async (raw) => {
+        const project = await discoverProject(raw.projectRoot);
+        const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
+        const tasks = new TaskService(project, store);
+        const baseline = new ApprovalService(tasks, store, new ApprovalFiles(project.root)).validateCurrent();
+        store.reserve({
+          id: randomUUID(),
+          projectId: project.id,
+          taskId: baseline.taskId,
+          approvalRevisionId: baseline.revisionId,
+          cycleId: String(raw.cycleId),
+          stage: raw.stage ?? "red",
+          scope: raw.scope ?? "feature",
+          expectedFailure: raw.expectedFailure ?? "expected failure",
+          command: raw.command ?? ["python", "-m", "pytest"],
+          ownerId: randomUUID(),
+          ownerPid: process.pid,
+          status: "pending",
+          fingerprintBefore: await fingerprint(project.root),
+          fingerprintAfter: null,
+          startedAt: new Date().toISOString(),
+          completedAt: null,
+        });
+        process.kill(process.pid, "SIGKILL");
         return {};
       }),
     });

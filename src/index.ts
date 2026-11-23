@@ -1,9 +1,14 @@
 import { Plugin } from "@opencode/plugin";
 import { type ApprovalDraft, type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
 import { describeError } from "./core/errors.ts";
+import { fingerprint } from "./core/fingerprint.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { TaskService, type TaskStatus } from "./core/tasks.ts";
+import { TDDService } from "./core/tdd.ts";
+import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
+import { ProcessExecutor } from "./infrastructure/process-executor.ts";
+import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
 
 async function currentProject(ctx: Plugin.Context, sessionID: string): Promise<ProjectIdentity> {
@@ -116,6 +121,50 @@ export default Plugin.define({
             } catch (error) {
               throw new Error(describeError(error), { cause: error });
             }
+          } finally {
+            store.close();
+          }
+        },
+      });
+      editor.add({
+        name: "tdd",
+        description: "Record native TDD evidence: RED, GREEN, or REFACTOR",
+        execute: async ({ sessionID, prompt }) => {
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          try {
+            const tasks = new TaskService(project, store);
+            const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
+            const profile = new PythonTestCommandProfile(project.root, {
+              trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
+            });
+            const service = new TDDService({
+              project,
+              repository: store,
+              executor: new ProcessExecutor(),
+              resolveCommand: async (command) => await profile.resolve(command),
+              activeContext: () => {
+                const taskId = tasks.getActiveContext().taskId;
+                if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
+                const baseline = approval.validateCurrent();
+                return { taskId, approvalRevisionId: baseline.revisionId };
+              },
+              fingerprint: async () => await fingerprint(project.root),
+            });
+            const evidence = await service.record(parseTddCommand(String(prompt?.text ?? "")));
+            await showResult(
+              ctx,
+              sessionID,
+              [
+                `TDD EVIDENCE RECORDED: ${evidence.cycleId} ${evidence.stage.toUpperCase()} ${evidence.scope.toUpperCase()}`,
+                `task: ${evidence.taskId}`,
+                `approval_revision: ${evidence.approvalRevisionId}`,
+                `exit_code: ${evidence.result?.exitCode}`,
+                `output_sha256: ${evidence.result?.outputSha256}`,
+              ].join("\n"),
+            );
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
           } finally {
             store.close();
           }
