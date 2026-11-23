@@ -4,7 +4,7 @@ import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { ProcessExecution, ProcessExecutorContract } from "./tdd.ts";
 
-export type QualityLevel = "fast";
+export type QualityLevel = "fast" | "verify";
 export type QualityRunStatus = "pending" | "passed" | "failed" | "aborted";
 
 export interface QualityContext {
@@ -20,6 +20,12 @@ export interface QualityCommand {
   command: string[];
 }
 
+export interface QualityCommandOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  allowFailure?: boolean;
+}
+
 export interface QualityPlan {
   sources: string[];
   tests: string[];
@@ -30,6 +36,20 @@ export interface QualityProfile {
   prepareFast(): Promise<QualityPlan>;
   assertFastPlan(plan: QualityPlan): void;
   assertFastEvidence(plan: QualityPlan, commands: readonly QualityCommandRecord[]): void;
+  prepareVerify?(binding: QualityVerifyBinding): Promise<QualityVerifyPlan>;
+  assertVerifyEvidence?(plan: QualityVerifyPlan, run: QualityRun): void | Promise<void>;
+}
+
+export interface QualityVerifyBinding {
+  runId: string;
+  fingerprint: string;
+}
+
+export interface QualityVerifyPlan {
+  sources: string[];
+  tests: string[];
+  execute(journal: CommandJournal): Promise<QualityVerifyEvidence>;
+  snapshot(): QualityPendingEvidence;
 }
 
 export interface QualityCommandRecord {
@@ -44,7 +64,65 @@ export interface QualityCommandRecord {
   durationMs: number;
 }
 
-export interface QualityWheelResult {
+export interface QualityCoverageEvidence {
+  status: "verified";
+  runId: string;
+  fingerprint: string;
+  artifact: string;
+  sha256: string;
+  sources: string[];
+  sourceRecords: number;
+  lineRecords: number;
+}
+
+export interface QualityMetricEvidence {
+  status: "passed";
+  threshold: number;
+  outputSha256: string;
+}
+
+export type QualityWheelResult =
+  | {
+      applicable: null;
+      status: "not_run";
+      reason: string;
+    }
+  | {
+      applicable: false;
+      status: "not_applicable";
+      reason: string;
+    }
+  | {
+      applicable: true;
+      status: "verified";
+      reason: string;
+      artifact?: string;
+      sha256?: string;
+      imports?: string[];
+      provenanceSha256?: string;
+      smokeSha256?: string;
+    }
+  | {
+      applicable: true;
+      status: "failed";
+      reason: string;
+    };
+
+export interface QualityVerifyEvidence {
+  coverage: QualityCoverageEvidence;
+  crapper: QualityMetricEvidence;
+  dryer: QualityMetricEvidence;
+  wheel: QualityWheelResult;
+}
+
+export interface QualityPendingEvidence {
+  coverage: QualityCoverageEvidence | null;
+  crapper: QualityMetricEvidence | null;
+  dryer: QualityMetricEvidence | null;
+  wheel: QualityWheelResult;
+}
+
+export interface QualityWheelNotRun {
   applicable: null;
   status: "not_run";
   reason: string;
@@ -67,6 +145,9 @@ export interface QualityRun {
   commands: QualityCommandRecord[];
   sources: string[];
   tests: string[];
+  coverage: QualityCoverageEvidence | null;
+  crapper: QualityMetricEvidence | null;
+  dryer: QualityMetricEvidence | null;
   wheel: QualityWheelResult;
   failure?: string;
 }
@@ -92,7 +173,29 @@ export interface QualityServiceOptions {
   timeoutMs?: number;
 }
 
-function invalidQuality(code: "INVALID_QUALITY_PLAN" | "INVALID_FAST_RECEIPT", message: string): never {
+const VERIFY_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
+  { kind: "tool", tool: "python" },
+  { kind: "tool", tool: "ruff" },
+  { kind: "tool", tool: "mypy" },
+  { kind: "tool", tool: "pytest" },
+  { kind: "tool", tool: "coverage" },
+  { kind: "tool", tool: "crapper" },
+  { kind: "tool", tool: "dryer" },
+  { kind: "check", tool: "ruff-check" },
+  { kind: "check", tool: "ruff-format" },
+  { kind: "check", tool: "mypy" },
+  { kind: "check", tool: "pytest-coverage" },
+  { kind: "check", tool: "coverage-lcov" },
+  { kind: "check", tool: "coverage-validate" },
+  { kind: "check", tool: "crapper" },
+  { kind: "check", tool: "dryer" },
+  { kind: "check", tool: "wheel-applicability" },
+];
+
+function invalidQuality(
+  code: "INVALID_QUALITY_PLAN" | "INVALID_FAST_RECEIPT" | "INVALID_VERIFY_RECEIPT",
+  message: string,
+): never {
   throw new WorkflowError(code, message);
 }
 
@@ -100,7 +203,7 @@ function sameStrings(left: readonly string[], right: readonly string[]): boolean
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function assertSuccessfulCommand(record: QualityCommandRecord): void {
+function assertSuccessfulCommand(record: QualityCommandRecord, level: QualityLevel): void {
   if (
     (record.kind !== "tool" && record.kind !== "check") ||
     typeof record.tool !== "string" ||
@@ -116,8 +219,87 @@ function assertSuccessfulCommand(record: QualityCommandRecord): void {
     !Number.isSafeInteger(record.durationMs) ||
     record.durationMs < 0
   ) {
-    invalidQuality("INVALID_FAST_RECEIPT", `FAST command evidence is invalid: ${record.tool}`);
+    invalidQuality(
+      level === "fast" ? "INVALID_FAST_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      `${level.toUpperCase()} command evidence is invalid: ${record.tool}`,
+    );
   }
+}
+
+function validHash(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
+}
+
+function assertVerifySteps(commands: readonly QualityCommandRecord[], wheel: QualityWheelResult): void {
+  const expected = [
+    ...VERIFY_STEPS,
+    ...(wheel.applicable === true && wheel.status === "verified"
+      ? [
+          { kind: "check" as const, tool: "wheel-build" },
+          { kind: "check" as const, tool: "wheel-inspect" },
+          { kind: "check" as const, tool: "wheel-install" },
+          { kind: "check" as const, tool: "wheel-import-provenance" },
+          { kind: "check" as const, tool: "wheel-test-toolchain" },
+          { kind: "check" as const, tool: "wheel-smoke" },
+        ]
+      : []),
+  ];
+  if (
+    commands.length !== expected.length ||
+    expected.some(({ kind, tool }, index) => commands[index]?.kind !== kind || commands[index]?.tool !== tool)
+  ) {
+    invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY command journal is incomplete or reordered");
+  }
+}
+
+function assertVerifyEvidence(run: QualityRun): void {
+  const coverage = run.coverage;
+  if (
+    coverage?.status !== "verified" ||
+    coverage.runId !== run.id ||
+    coverage.fingerprint !== run.fingerprint ||
+    coverage.artifact.length === 0 ||
+    coverage.artifact.startsWith("/") ||
+    coverage.artifact.split("/").includes("..") ||
+    !validHash(coverage.sha256) ||
+    coverage.sources.length === 0 ||
+    !coverage.sources.every((source) => run.sources.includes(source)) ||
+    !Number.isSafeInteger(coverage.sourceRecords) ||
+    coverage.sourceRecords !== coverage.sources.length ||
+    !Number.isSafeInteger(coverage.lineRecords) ||
+    coverage.lineRecords <= 0 ||
+    run.crapper?.status !== "passed" ||
+    run.crapper.threshold !== 10 ||
+    !validHash(run.crapper.outputSha256) ||
+    run.dryer?.status !== "passed" ||
+    run.dryer.threshold !== 0.8 ||
+    !validHash(run.dryer.outputSha256)
+  ) {
+    invalidQuality("INVALID_VERIFY_RECEIPT", "Successful VERIFY receipt has invalid quality evidence");
+  }
+  if (run.wheel.status === "not_applicable") {
+    if (run.wheel.applicable !== false || run.wheel.reason.length === 0) {
+      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY wheel applicability evidence is invalid");
+    }
+  } else if (run.wheel.status === "verified") {
+    if (
+      run.wheel.applicable !== true ||
+      run.wheel.reason.length === 0 ||
+      typeof run.wheel.artifact !== "string" ||
+      run.wheel.artifact.length === 0 ||
+      !validHash(run.wheel.sha256) ||
+      !Array.isArray(run.wheel.imports) ||
+      run.wheel.imports.length === 0 ||
+      !run.wheel.imports.every((name) => /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) ||
+      !validHash(run.wheel.provenanceSha256) ||
+      !validHash(run.wheel.smokeSha256)
+    ) {
+      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY wheel verification evidence is invalid");
+    }
+  } else {
+    invalidQuality("INVALID_VERIFY_RECEIPT", "Successful VERIFY receipt has no valid wheel outcome");
+  }
+  assertVerifySteps(run.commands, run.wheel);
 }
 
 export function assertQualityRunIntegrity(run: QualityRun): void {
@@ -127,13 +309,27 @@ export function assertQualityRunIntegrity(run: QualityRun): void {
     run.failure !== undefined ||
     run.sources.length === 0 ||
     run.tests.length === 0 ||
-    run.commands.length === 0 ||
-    run.wheel.applicable !== null ||
-    run.wheel.status !== "not_run"
+    run.commands.length === 0
   ) {
-    invalidQuality("INVALID_FAST_RECEIPT", "Successful FAST receipt is incomplete");
+    invalidQuality(
+      run.level === "fast" ? "INVALID_FAST_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      `Successful ${run.level.toUpperCase()} receipt is incomplete`,
+    );
   }
-  for (const command of run.commands) assertSuccessfulCommand(command);
+  if (run.level === "fast") {
+    if (
+      run.coverage !== null ||
+      run.crapper !== null ||
+      run.dryer !== null ||
+      run.wheel.applicable !== null ||
+      run.wheel.status !== "not_run"
+    ) {
+      invalidQuality("INVALID_FAST_RECEIPT", "Successful FAST receipt has unexpected VERIFY evidence");
+    }
+  } else {
+    assertVerifyEvidence(run);
+  }
+  for (const command of run.commands) assertSuccessfulCommand(command, run.level);
 }
 
 function assertFastPlan(plan: QualityPlan): void {
@@ -184,15 +380,15 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-function sameContext(left: QualityContext, right: QualityContext): void {
+function sameContext(left: QualityContext, right: QualityContext, level: QualityLevel): void {
   if (left.taskId !== right.taskId)
-    throw new WorkflowError("QUALITY_TASK_CHANGED", "The active task changed during FAST");
+    throw new WorkflowError("QUALITY_TASK_CHANGED", `The active task changed during ${level.toUpperCase()}`);
   if (
     left.approvalRevisionId !== right.approvalRevisionId ||
     left.specSha256 !== right.specSha256 ||
     left.planSha256 !== right.planSha256
   ) {
-    throw new WorkflowError("QUALITY_APPROVAL_CHANGED", "The Approval Revision changed during FAST");
+    throw new WorkflowError("QUALITY_APPROVAL_CHANGED", `The Approval Revision changed during ${level.toUpperCase()}`);
   }
 }
 
@@ -214,11 +410,12 @@ export class CommandJournal {
     return this.#entries.map((entry) => ({ ...entry, command: [...entry.command] }));
   }
 
-  async run(command: QualityCommand): Promise<void> {
+  async run(command: QualityCommand, options: QualityCommandOptions = {}): Promise<ProcessExecution> {
     const result = await this.#executor.execute(command.command, {
-      cwd: this.#cwd,
+      cwd: options.cwd ?? this.#cwd,
       timeoutMs: this.#timeoutMs,
       ...(this.#signal === undefined ? {} : { signal: this.#signal }),
+      ...(options.env === undefined ? {} : { env: options.env }),
     });
     this.#entries.push({
       kind: command.kind,
@@ -237,13 +434,14 @@ export class CommandJournal {
     if (result.termination === "cancelled") {
       throw new WorkflowError("QUALITY_COMMAND_CANCELLED", `Quality command was cancelled: ${command.tool}`);
     }
-    if (result.termination !== "exit" || result.exitCode !== 0) {
+    if (!options.allowFailure && (result.termination !== "exit" || result.exitCode !== 0)) {
       const code = command.kind === "tool" ? "MISSING_QUALITY_TOOL" : "QUALITY_CHECK_FAILED";
       throw new WorkflowError(code, `${command.tool} failed`, {
         termination: result.termination,
         exitCode: result.exitCode,
       });
     }
+    return result;
   }
 }
 
@@ -291,6 +489,9 @@ export class QualityService {
       commands: [],
       sources: [],
       tests: [],
+      coverage: null,
+      crapper: null,
+      dryer: null,
       wheel: { applicable: null, status: "not_run", reason: "FAST does not run wheel verification" },
     };
     this.#options.repository.reserve(run, this.#options.ownerAlive);
@@ -304,7 +505,7 @@ export class QualityService {
         this.#options.profile.assertFastEvidence(plan, journal.snapshot());
       }
       const afterContext = this.#options.activeContext();
-      sameContext(context, afterContext);
+      sameContext(context, afterContext, "fast");
       const after = await this.#options.fingerprint();
       if (before !== after) throw new WorkflowError("QUALITY_FINGERPRINT_CHANGED", "The worktree changed during FAST");
       run = {
@@ -340,12 +541,16 @@ export class QualityService {
     if (latest.status !== "passed") throw new WorkflowError("FAILED_FAST_RECEIPT", "The latest FAST gate did not pass");
     assertQualityRunIntegrity(latest);
     try {
-      sameContext(context, {
-        taskId: latest.taskId,
-        approvalRevisionId: latest.approvalRevisionId,
-        specSha256: latest.specSha256,
-        planSha256: latest.planSha256,
-      });
+      sameContext(
+        context,
+        {
+          taskId: latest.taskId,
+          approvalRevisionId: latest.approvalRevisionId,
+          specSha256: latest.specSha256,
+          planSha256: latest.planSha256,
+        },
+        "fast",
+      );
     } catch (error) {
       throw new WorkflowError("STALE_FAST_RECEIPT", "Task or Approval changed after FAST", undefined, error);
     }
@@ -357,6 +562,128 @@ export class QualityService {
     this.#options.profile.assertFastPlan(plan);
     assertFastReceipt(plan, latest);
     this.#options.profile.assertFastEvidence(plan, latest.commands);
+    return latest;
+  }
+
+  async runVerify(signal?: AbortSignal): Promise<QualityRun> {
+    if (this.#options.profile.prepareVerify === undefined || this.#options.profile.assertVerifyEvidence === undefined) {
+      throw new WorkflowError("VERIFY_NOT_SUPPORTED", "The selected Quality profile does not implement VERIFY");
+    }
+    const context = this.#options.activeContext();
+    const before = await this.#options.fingerprint();
+    const journal = new CommandJournal(
+      this.#options.executor,
+      this.#options.project.root,
+      this.#options.timeoutMs,
+      signal,
+    );
+    let run: QualityRun = {
+      id: this.#options.runId(),
+      projectId: this.#options.project.id,
+      taskId: context.taskId,
+      approvalRevisionId: context.approvalRevisionId,
+      specSha256: context.specSha256,
+      planSha256: context.planSha256,
+      level: "verify",
+      ownerId: this.#options.ownerId,
+      ownerPid: this.#options.ownerPid,
+      status: "pending",
+      fingerprint: before,
+      startedAt: this.#options.now(),
+      completedAt: null,
+      commands: [],
+      sources: [],
+      tests: [],
+      coverage: null,
+      crapper: null,
+      dryer: null,
+      wheel: { applicable: null, status: "not_run", reason: "VERIFY has not evaluated wheel applicability" },
+    };
+    this.#options.repository.reserve(run, this.#options.ownerAlive);
+    let plan: QualityVerifyPlan | undefined;
+    try {
+      plan = await this.#options.profile.prepareVerify({ runId: run.id, fingerprint: before });
+      if (plan.sources.length === 0 || plan.tests.length === 0) {
+        invalidQuality("INVALID_QUALITY_PLAN", "VERIFY profile returned incomplete source or test targets");
+      }
+      run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
+      const result = await plan.execute(journal);
+      run = {
+        ...run,
+        commands: journal.snapshot(),
+        coverage: result.coverage,
+        crapper: result.crapper,
+        dryer: result.dryer,
+        wheel: result.wheel,
+      };
+      sameContext(context, this.#options.activeContext(), "verify");
+      if (before !== (await this.#options.fingerprint())) {
+        throw new WorkflowError("QUALITY_FINGERPRINT_CHANGED", "The worktree changed during VERIFY");
+      }
+      run = { ...run, status: "passed", completedAt: this.#options.now() };
+      assertQualityRunIntegrity(run);
+      await this.#options.profile.assertVerifyEvidence(plan, run);
+      this.#options.repository.finish(run);
+      return run;
+    } catch (error) {
+      const partial = plan?.snapshot();
+      const failed: QualityRun = {
+        ...run,
+        status: "failed",
+        completedAt: this.#options.now(),
+        commands: journal.snapshot(),
+        ...(partial === undefined
+          ? {}
+          : {
+              coverage: partial.coverage,
+              crapper: partial.crapper,
+              dryer: partial.dryer,
+              wheel: partial.wheel,
+            }),
+        failure: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000),
+      };
+      try {
+        this.#options.repository.finish(failed);
+      } catch (finishError) {
+        if (!(error instanceof WorkflowError && error.code === "QUALITY_RUN_SUPERSEDED")) throw finishError;
+      }
+      throw error;
+    }
+  }
+
+  async readyVerify(): Promise<QualityRun> {
+    if (this.#options.profile.prepareVerify === undefined || this.#options.profile.assertVerifyEvidence === undefined) {
+      throw new WorkflowError("VERIFY_NOT_SUPPORTED", "The selected Quality profile does not implement VERIFY");
+    }
+    const context = this.#options.activeContext();
+    const latest = this.#options.repository.latest(this.#options.project.id, "verify");
+    if (latest === undefined) throw new WorkflowError("NO_VERIFY_RECEIPT", "Run /gate verify first");
+    if (latest.status !== "passed") {
+      throw new WorkflowError("FAILED_VERIFY_RECEIPT", "The latest VERIFY gate did not pass");
+    }
+    assertQualityRunIntegrity(latest);
+    try {
+      sameContext(
+        context,
+        {
+          taskId: latest.taskId,
+          approvalRevisionId: latest.approvalRevisionId,
+          specSha256: latest.specSha256,
+          planSha256: latest.planSha256,
+        },
+        "verify",
+      );
+    } catch (error) {
+      throw new WorkflowError("STALE_VERIFY_RECEIPT", "Task or Approval changed after VERIFY", undefined, error);
+    }
+    if (latest.fingerprint !== (await this.#options.fingerprint())) {
+      throw new WorkflowError("STALE_VERIFY_RECEIPT", "The worktree changed after VERIFY");
+    }
+    const plan = await this.#options.profile.prepareVerify({ runId: latest.id, fingerprint: latest.fingerprint });
+    if (!sameStrings(plan.sources, latest.sources) || !sameStrings(plan.tests, latest.tests)) {
+      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY receipt targets differ from the current profile");
+    }
+    await this.#options.profile.assertVerifyEvidence(plan, latest);
     return latest;
   }
 }

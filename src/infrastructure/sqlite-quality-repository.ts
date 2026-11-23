@@ -1,7 +1,9 @@
 import { WorkflowError } from "../core/errors.ts";
 import type {
   QualityCommandRecord,
+  QualityCoverageEvidence,
   QualityLevel,
+  QualityMetricEvidence,
   QualityRepository,
   QualityRun,
   QualityRunStatus,
@@ -30,6 +32,9 @@ interface SqlQualityRun {
   commandsJson: string;
   sourcesJson: string;
   testsJson: string;
+  coverageJson: string;
+  crapperJson: string;
+  dryerJson: string;
   wheelJson: string;
   failure: string | null;
 }
@@ -67,17 +72,48 @@ function parseCommands(value: string, runId: string): QualityCommandRecord[] {
 function parseWheel(value: string, runId: string): QualityWheelResult {
   try {
     const parsed: unknown = JSON.parse(value);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      (parsed as QualityWheelResult).applicable !== null ||
-      (parsed as QualityWheelResult).status !== "not_run"
-    ) {
-      throw new Error("invalid");
-    }
+    if (typeof parsed !== "object" || parsed === null) throw new Error("invalid");
+    const wheel = parsed as Record<string, unknown>;
+    const valid =
+      typeof wheel.reason === "string" &&
+      wheel.reason.length > 0 &&
+      ((wheel.applicable === null && wheel.status === "not_run") ||
+        (wheel.applicable === false && wheel.status === "not_applicable") ||
+        (wheel.applicable === true && (wheel.status === "verified" || wheel.status === "failed")));
+    if (!valid) throw new Error("invalid");
     return parsed as QualityWheelResult;
   } catch (error) {
     throw new WorkflowError("INVALID_STATE", "Stored Quality wheel result is corrupt", { runId }, error);
+  }
+}
+
+function parseCoverage(value: string, runId: string): QualityCoverageEvidence | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null) return null;
+    if (
+      typeof parsed !== "object" ||
+      (parsed as QualityCoverageEvidence).status !== "verified" ||
+      !Array.isArray((parsed as QualityCoverageEvidence).sources)
+    ) {
+      throw new Error("invalid");
+    }
+    return parsed as QualityCoverageEvidence;
+  } catch (error) {
+    throw new WorkflowError("INVALID_STATE", "Stored Quality coverage evidence is corrupt", { runId }, error);
+  }
+}
+
+function parseMetric(value: string, runId: string, field: string): QualityMetricEvidence | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null) return null;
+    if (typeof parsed !== "object" || (parsed as QualityMetricEvidence).status !== "passed") {
+      throw new Error("invalid");
+    }
+    return parsed as QualityMetricEvidence;
+  } catch (error) {
+    throw new WorkflowError("INVALID_STATE", `Stored Quality ${field} evidence is corrupt`, { runId }, error);
   }
 }
 
@@ -126,8 +162,10 @@ export class SqliteQualityRepository implements QualityRepository {
       this.database.execute(
         `INSERT INTO quality_runs(id, project_id, task_id, approval_revision_id, spec_sha256,
           plan_sha256, level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
-          commands_json, sources_json, tests_json, wheel_json, failure)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, '[]', '[]', '[]', ?, NULL)`,
+          commands_json, sources_json, tests_json, coverage_json, crapper_json, dryer_json,
+          wheel_json, failure)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, '[]', '[]', '[]',
+            'null', 'null', 'null', ?, NULL)`,
         run.id,
         run.projectId,
         run.taskId,
@@ -166,11 +204,16 @@ export class SqliteQualityRepository implements QualityRepository {
         if (newer !== null) {
           this.database.execute(
             `UPDATE quality_runs SET status = 'aborted', completed_at = ?, commands_json = ?,
-              sources_json = ?, tests_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
+              sources_json = ?, tests_json = ?, coverage_json = ?, crapper_json = ?, dryer_json = ?,
+              wheel_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
             run.completedAt,
             JSON.stringify(run.commands),
             JSON.stringify(run.sources),
             JSON.stringify(run.tests),
+            JSON.stringify(run.coverage),
+            JSON.stringify(run.crapper),
+            JSON.stringify(run.dryer),
+            JSON.stringify(run.wheel),
             "QUALITY_RUN_SUPERSEDED: a newer run exists",
             run.id,
           );
@@ -179,12 +222,16 @@ export class SqliteQualityRepository implements QualityRepository {
       }
       this.database.execute(
         `UPDATE quality_runs SET status = ?, completed_at = ?, commands_json = ?, sources_json = ?,
-          tests_json = ?, wheel_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
+          tests_json = ?, coverage_json = ?, crapper_json = ?, dryer_json = ?, wheel_json = ?,
+          failure = ? WHERE id = ? AND status = 'pending'`,
         run.status,
         run.completedAt,
         JSON.stringify(run.commands),
         JSON.stringify(run.sources),
         JSON.stringify(run.tests),
+        JSON.stringify(run.coverage),
+        JSON.stringify(run.crapper),
+        JSON.stringify(run.dryer),
         JSON.stringify(run.wheel),
         run.failure ?? null,
         run.id,
@@ -192,9 +239,13 @@ export class SqliteQualityRepository implements QualityRepository {
       return false;
     });
     if (superseded) {
-      throw new WorkflowError("QUALITY_RUN_SUPERSEDED", "A newer FAST run superseded this result", {
-        runId: run.id,
-      });
+      throw new WorkflowError(
+        "QUALITY_RUN_SUPERSEDED",
+        `A newer ${run.level.toUpperCase()} run superseded this result`,
+        {
+          runId: run.id,
+        },
+      );
     }
   }
 
@@ -236,6 +287,7 @@ export class SqliteQualityRepository implements QualityRepository {
       plan_sha256 AS planSha256, level, owner_id AS ownerId, owner_pid AS ownerPid,
       status, fingerprint, started_at AS startedAt, completed_at AS completedAt,
       commands_json AS commandsJson, sources_json AS sourcesJson, tests_json AS testsJson,
+      coverage_json AS coverageJson, crapper_json AS crapperJson, dryer_json AS dryerJson,
       wheel_json AS wheelJson, failure FROM quality_runs`;
   }
 
@@ -257,6 +309,9 @@ export class SqliteQualityRepository implements QualityRepository {
       commands: parseCommands(row.commandsJson, row.id),
       sources: parseStringArray(row.sourcesJson, row.id, "sources"),
       tests: parseStringArray(row.testsJson, row.id, "tests"),
+      coverage: parseCoverage(row.coverageJson, row.id),
+      crapper: parseMetric(row.crapperJson, row.id, "Crapper"),
+      dryer: parseMetric(row.dryerJson, row.id, "Dryer"),
       wheel: parseWheel(row.wheelJson, row.id),
       ...(row.failure === null ? {} : { failure: row.failure }),
     };

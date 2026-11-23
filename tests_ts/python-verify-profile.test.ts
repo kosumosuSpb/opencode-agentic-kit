@@ -1,0 +1,485 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { WorkflowError } from "../src/core/errors.ts";
+import { CommandJournal, type QualityRun, type QualityVerifyEvidence } from "../src/core/quality.ts";
+import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
+import { PythonQualityProfile } from "../src/infrastructure/python-quality-profile.ts";
+
+const PYTHON = "/usr/bin/python3";
+const runFile = promisify(execFile);
+
+async function waitFor(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    try {
+      readFileSync(path);
+      return;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  assert.fail(`Timed out waiting for ${path}`);
+}
+
+function qualityTools(root: string): { trustedCrapperExecutable: string; trustedDryerExecutable: string } {
+  const directory = join(root, ".quality-tools");
+  mkdirSync(directory, { recursive: true });
+  const crapper = join(directory, "crapper");
+  const dryer = join(directory, "dryer");
+  writeFileSync(
+    crapper,
+    "#!/usr/bin/python3\nimport pathlib,sys\nif '--help' in sys.argv: print('Usage: crapper')\nelse:\n p=pathlib.Path('target/coverage/python/lcov.info')\n if not p.is_file(): raise SystemExit('missing run coverage')\n print('CRAP Report')\n",
+    { mode: 0o755 },
+  );
+  writeFileSync(
+    dryer,
+    "#!/usr/bin/python3\nimport sys\nif '--help' in sys.argv: print('Usage: dryer')\nelse: print('No duplicate candidates found.')\n",
+    { mode: 0o755 },
+  );
+  return { trustedCrapperExecutable: crapper, trustedDryerExecutable: dryer };
+}
+
+function receipt(
+  id: string,
+  fingerprint: string,
+  plan: { sources: string[]; tests: string[] },
+  journal: CommandJournal,
+  evidence: QualityVerifyEvidence,
+): QualityRun {
+  return {
+    id,
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    specSha256: "a".repeat(64),
+    planSha256: "b".repeat(64),
+    level: "verify",
+    ownerId: "owner",
+    ownerPid: 42,
+    status: "passed",
+    fingerprint,
+    startedAt: "2026-11-24T10:00:00.000Z",
+    completedAt: "2026-11-24T10:01:00.000Z",
+    commands: journal.snapshot(),
+    sources: [...plan.sources],
+    tests: [...plan.tests],
+    coverage: evidence.coverage,
+    crapper: evidence.crapper,
+    dryer: evidence.dryer,
+    wheel: evidence.wheel,
+  };
+}
+
+function project(): string {
+  const root = mkdtempSync(join(tmpdir(), "agentic-verify-profile-"));
+  mkdirSync(join(root, "tests"));
+  writeFileSync(join(root, "app.py"), "VALUE = 1\n");
+  writeFileSync(join(root, "tests", "test_app.py"), "def test_value():\n    assert True\n");
+  writeFileSync(join(root, "ruff.py"), "import sys\nif '--version' in sys.argv: print('ruff 1.0.0')\n");
+  writeFileSync(join(root, "mypy.py"), "import sys\nif '--version' in sys.argv: print('mypy 1.0.0')\n");
+  writeFileSync(
+    join(root, "pytest.py"),
+    `${[
+      "import os, pathlib, sys",
+      "if '--version' in sys.argv: print('pytest 1.0.0')",
+      "elif os.environ.get('COVERAGE_FILE'): pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')",
+    ].join("\n")}\n`,
+  );
+  const lcov = ["app.py", "coverage.py", "mypy.py", "pytest.py", "ruff.py"]
+    .map((name) => `SF:${join(root, name)}\nDA:1,1\nend_of_record\n`)
+    .join("");
+  writeFileSync(
+    join(root, "coverage.py"),
+    `${[
+      "import pathlib, sys",
+      "if '--version' in sys.argv: print('Coverage.py, version 7.0.0')",
+      "elif 'lcov' in sys.argv:",
+      "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])",
+      `    output.write_text(${JSON.stringify(lcov)})`,
+    ].join("\n")}\n`,
+  );
+  return root;
+}
+
+async function wheelProject(failingSmoke = false): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "agentic-verify-wheel-"));
+  const environment = join(root, ".venv");
+  await runFile(PYTHON, ["-m", "venv", "--system-site-packages", environment]);
+  const python = join(environment, "bin", "python");
+  const site = (await runFile(python, ["-c", "import site; print(site.getsitepackages()[0])"])).stdout.trim();
+  mkdirSync(join(root, "samplepkg"));
+  mkdirSync(join(root, "tests"));
+  writeFileSync(join(root, "samplepkg", "__init__.py"), "VALUE = 1\n");
+  writeFileSync(
+    join(root, "tests", "test_public.py"),
+    `from samplepkg import VALUE\ndef test_value():\n    assert VALUE == ${failingSmoke ? 2 : 1}\n`,
+  );
+  writeFileSync(
+    join(root, "pyproject.toml"),
+    '[build-system]\nrequires = []\nbuild-backend = "setuptools.build_meta:__legacy__"\n\n' +
+      '[project]\nname = "samplepkg"\nversion = "0.1"\n',
+  );
+  writeFileSync(join(site, "ruff.py"), "import sys\nif '--version' in sys.argv: print('ruff 1.0.0')\n");
+  writeFileSync(join(site, "mypy.py"), "import sys\nif '--version' in sys.argv: print('mypy 1.0.0')\n");
+  writeFileSync(
+    join(site, "coverage.py"),
+    `${[
+      "import pathlib, sys",
+      "if '--version' in sys.argv: print('Coverage.py, version 7.0.0')",
+      "elif 'lcov' in sys.argv:",
+      "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])",
+      `    output.write_text(${JSON.stringify(`SF:${join(root, "samplepkg", "__init__.py")}\nDA:1,1\nend_of_record\n`)})`,
+    ].join("\n")}\n`,
+  );
+  writeFileSync(
+    join(site, "pytest.py"),
+    `${[
+      "import os, pathlib, runpy, sys, traceback",
+      "if '--version' in sys.argv: print('pytest 1.0.0')",
+      "elif os.environ.get('COVERAGE_FILE'): pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')",
+      "def main(args):",
+      "    try:",
+      "        root = pathlib.Path(args[1])",
+      "        for path in sorted(root.rglob('test_*.py')):",
+      "            values = runpy.run_path(path)",
+      "            for name, value in values.items():",
+      "                if name.startswith('test_') and callable(value): value()",
+      "        return 0",
+      "    except Exception:",
+      "        traceback.print_exc()",
+      "        return 1",
+    ].join("\n")}\n`,
+  );
+  const pytestMetadata = join(site, "pytest-1.0.0.dist-info");
+  mkdirSync(pytestMetadata);
+  writeFileSync(join(pytestMetadata, "METADATA"), "Metadata-Version: 2.1\nName: pytest\nVersion: 1.0.0\n");
+  writeFileSync(
+    join(pytestMetadata, "RECORD"),
+    "pytest.py,,\npytest-1.0.0.dist-info/METADATA,,\npytest-1.0.0.dist-info/RECORD,,\n",
+  );
+  return root;
+}
+
+test("VERIFY generates fresh strict LCOV and runs prepared Crapper/Dryer executables", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, ".coverage"), "stale");
+  mkdirSync(join(root, "target", "coverage", "python"), { recursive: true });
+  writeFileSync(join(root, "target", "coverage", "python", "lcov.info"), "stale-lcov");
+  const profile = new PythonQualityProfile(root, {
+    trustedPythonExecutable: PYTHON,
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-1", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+
+  const result = await plan.execute(journal);
+
+  assert.equal(result.coverage.runId, "verify-1");
+  assert.deepEqual(result.coverage.sources, ["app.py", "coverage.py", "mypy.py", "pytest.py", "ruff.py"]);
+  assert.equal(result.crapper.threshold, 10);
+  assert.equal(result.dryer.threshold, 0.8);
+  assert.deepEqual(result.wheel, {
+    applicable: false,
+    status: "not_applicable",
+    reason: "no supported Python packaging metadata",
+  });
+  assert.equal(readFileSync(join(root, ".coverage"), "utf8"), "stale");
+  assert.equal(readFileSync(join(root, "target", "coverage", "python", "lcov.info"), "utf8"), "stale-lcov");
+  assert.match(readFileSync(join(root, ...result.coverage.artifact.split("/")), "utf8"), /^SF:/u);
+  assert.deepEqual(
+    journal.snapshot().map(({ kind, tool }) => [kind, tool]),
+    [
+      ["tool", "python"],
+      ["tool", "ruff"],
+      ["tool", "mypy"],
+      ["tool", "pytest"],
+      ["tool", "coverage"],
+      ["tool", "crapper"],
+      ["tool", "dryer"],
+      ["check", "ruff-check"],
+      ["check", "ruff-format"],
+      ["check", "mypy"],
+      ["check", "pytest-coverage"],
+      ["check", "coverage-lcov"],
+      ["check", "coverage-validate"],
+      ["check", "crapper"],
+      ["check", "dryer"],
+      ["check", "wheel-applicability"],
+    ],
+  );
+});
+
+test("VERIFY receipt rejects substituted argv and an unstructured Python probe", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = new PythonQualityProfile(root, {
+    trustedPythonExecutable: PYTHON,
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  assert.ok(profile.assertVerifyEvidence);
+  const fingerprint = "f".repeat(64);
+  const plan = await profile.prepareVerify({ runId: "receipt-integrity", fingerprint });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+  const result = await plan.execute(journal);
+  const run = receipt("receipt-integrity", fingerprint, plan, journal, result);
+  await profile.assertVerifyEvidence(plan, run);
+
+  const argv = structuredClone(run);
+  argv.commands[7].command = ["/bin/true"];
+  await assert.rejects(profile.assertVerifyEvidence(plan, argv), /command argv differs/u);
+
+  const probe = structuredClone(run);
+  probe.commands[0].outputExcerpt = "AGENTIC_PYTHON_PROBE={}";
+  await assert.rejects(profile.assertVerifyEvidence(plan, probe), /valid interpreter/u);
+});
+
+test("VERIFY receipt rejects missing or changed immutable LCOV", async (context) => {
+  for (const corruption of ["missing", "changed"] as const) {
+    const root = project();
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    const profile = new PythonQualityProfile(root, {
+      trustedPythonExecutable: PYTHON,
+      ...qualityTools(root),
+    });
+    assert.ok(profile.prepareVerify);
+    assert.ok(profile.assertVerifyEvidence);
+    const fingerprint = "f".repeat(64);
+    const id = `lcov-${corruption}`;
+    const plan = await profile.prepareVerify({ runId: id, fingerprint });
+    const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+    const result = await plan.execute(journal);
+    const run = receipt(id, fingerprint, plan, journal, result);
+    const artifact = join(root, ...result.coverage.artifact.split("/"));
+    if (corruption === "missing") rmSync(artifact);
+    else writeFileSync(artifact, "tampered\n");
+
+    await assert.rejects(profile.assertVerifyEvidence(plan, run), /Published VERIFY LCOV/u);
+  }
+});
+
+test("concurrent VERIFY runs cannot consume each other's LCOV", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const runA = "coverage-race-a";
+  const runB = "coverage-race-b";
+  const keyA = createHash("sha256").update(runA).digest("hex");
+  const keyB = createHash("sha256").update(runB).digest("hex");
+  writeFileSync(
+    join(root, "coverage.py"),
+    `${[
+      "import pathlib, sys",
+      "if '--version' in sys.argv: print('Coverage.py, version 7.0.0')",
+      "elif 'lcov' in sys.argv:",
+      "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])",
+      `    hit = 1 if ${JSON.stringify(keyA)} in str(output) else 2 if ${JSON.stringify(keyB)} in str(output) else 0`,
+      "    root = pathlib.Path.cwd()",
+      "    names = ['app.py', 'coverage.py', 'mypy.py', 'pytest.py', 'ruff.py']",
+      "    output.write_text(''.join(f'SF:{root / name}\\nDA:1,{hit}\\nend_of_record\\n' for name in names))",
+    ].join("\n")}\n`,
+  );
+  const tools = qualityTools(root);
+  const started = join(root, ".coverage-a-consumed");
+  const bDone = join(root, ".coverage-b-consumed");
+  writeFileSync(
+    tools.trustedCrapperExecutable,
+    `${[
+      "#!/usr/bin/python3",
+      "import pathlib, sys, time",
+      "if '--help' in sys.argv: print('Usage: crapper'); raise SystemExit(0)",
+      "coverage = pathlib.Path('target/coverage/python/lcov.info')",
+      "first = coverage.read_text()",
+      `root = pathlib.Path(${JSON.stringify(root)})`,
+      "if 'DA:1,1' in first:",
+      "    (root / '.observed-a').write_text(first)",
+      "    (root / '.coverage-a-consumed').write_text('ready')",
+      "    deadline = time.monotonic() + 10",
+      "    while not (root / '.coverage-b-consumed').exists() and time.monotonic() < deadline: time.sleep(0.01)",
+      "    if coverage.read_text() != first: raise SystemExit('coverage A was replaced')",
+      "elif 'DA:1,2' in first:",
+      "    (root / '.observed-b').write_text(first)",
+      "    (root / '.coverage-b-consumed').write_text('done')",
+      "else: raise SystemExit('unexpected coverage')",
+      "print('CRAP Report')",
+    ].join("\n")}\n`,
+    { mode: 0o755 },
+  );
+  const profileA = new PythonQualityProfile(root, { trustedPythonExecutable: PYTHON, ...tools });
+  const profileB = new PythonQualityProfile(root, { trustedPythonExecutable: PYTHON, ...tools });
+  assert.ok(profileA.prepareVerify);
+  assert.ok(profileB.prepareVerify);
+  const planA = await profileA.prepareVerify({ runId: runA, fingerprint: "a".repeat(64) });
+  const planB = await profileB.prepareVerify({ runId: runB, fingerprint: "b".repeat(64) });
+  const pendingA = planA.execute(new CommandJournal(new ProcessExecutor(), root, 15_000));
+  await waitFor(started);
+  const pendingB = planB.execute(new CommandJournal(new ProcessExecutor(), root, 15_000));
+  const [evidenceA, evidenceB] = await Promise.all([pendingA, pendingB]);
+
+  assert.match(readFileSync(join(root, ".observed-a"), "utf8"), /DA:1,1/u);
+  assert.match(readFileSync(join(root, ".observed-b"), "utf8"), /DA:1,2/u);
+  assert.notEqual(evidenceA.coverage.sha256, evidenceB.coverage.sha256);
+  assert.match(readFileSync(join(root, ...evidenceA.coverage.artifact.split("/")), "utf8"), /DA:1,1/u);
+  assert.match(readFileSync(join(root, ...evidenceB.coverage.artifact.split("/")), "utf8"), /DA:1,2/u);
+  assert.equal(readFileSync(bDone, "utf8"), "done");
+});
+
+test("Dryer duplicate output fails VERIFY even with exit zero", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const dryer = join(root, "dryer");
+  writeFileSync(
+    dryer,
+    "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'Usage: dryer'; else echo 'DUPLICATE score=0.91'; fi\n",
+    { mode: 0o755 },
+  );
+  const crapper = join(root, "crapper");
+  writeFileSync(
+    crapper,
+    "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'Usage: crapper'; else echo 'CRAP Report'; fi\n",
+    { mode: 0o755 },
+  );
+  const profile = new PythonQualityProfile(root, {
+    trustedPythonExecutable: PYTHON,
+    trustedCrapperExecutable: crapper,
+    trustedDryerExecutable: dryer,
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-2", fingerprint: "f".repeat(64) });
+
+  await assert.rejects(
+    plan.execute(new CommandJournal(new ProcessExecutor(), root, 10_000)),
+    (error: unknown) => error instanceof WorkflowError && error.code === "DRYER_DUPLICATES",
+  );
+});
+
+test("empty, foreign, or incomplete LCOV is rejected before Crapper", async (context) => {
+  for (const invalid of ["empty", "foreign", "missing"] as const) {
+    const root = project();
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    const foreign = join(tmpdir(), "foreign.py");
+    const records =
+      invalid === "empty"
+        ? ""
+        : invalid === "foreign"
+          ? `SF:${foreign}\nDA:1,1\nend_of_record\n`
+          : `SF:${join(root, "app.py")}\nDA:1,1\nend_of_record\n`;
+    writeFileSync(
+      join(root, "coverage.py"),
+      `${[
+        "import pathlib, sys",
+        "if '--version' in sys.argv: print('Coverage.py, version 7.0.0')",
+        "elif 'lcov' in sys.argv:",
+        "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])",
+        `    output.write_text(${JSON.stringify(records)})`,
+      ].join("\n")}\n`,
+    );
+    const profile = new PythonQualityProfile(root, {
+      trustedPythonExecutable: PYTHON,
+      ...qualityTools(root),
+    });
+    assert.ok(profile.prepareVerify);
+    const plan = await profile.prepareVerify({ runId: `verify-${invalid}`, fingerprint: "f".repeat(64) });
+    const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+
+    await assert.rejects(
+      plan.execute(journal),
+      (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_COVERAGE_ARTIFACT",
+    );
+    assert.equal(journal.snapshot().at(-1)?.tool, "coverage-validate");
+    assert.equal(journal.snapshot().at(-1)?.exitCode, 1);
+  }
+});
+
+test("applicable wheel is built, hashed, installed, provenance-checked, and smoke-tested", async (context) => {
+  const root = await wheelProject();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = new PythonQualityProfile(root, {
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-wheel", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+
+  const result = await plan.execute(journal);
+  assert.ok(profile.assertVerifyEvidence);
+  await profile.assertVerifyEvidence(plan, receipt("verify-wheel", "f".repeat(64), plan, journal, result));
+
+  assert.equal(result.wheel.status, "verified");
+  assert.equal(result.wheel.applicable, true);
+  if (result.wheel.status !== "verified") assert.fail("wheel did not verify");
+  assert.match(result.wheel.artifact ?? "", /\.whl$/u);
+  assert.match(result.wheel.sha256 ?? "", /^[0-9a-f]{64}$/u);
+  assert.deepEqual(result.wheel.imports, ["samplepkg"]);
+  assert.deepEqual(
+    journal
+      .snapshot()
+      .slice(-6)
+      .map(({ tool }) => tool),
+    ["wheel-build", "wheel-inspect", "wheel-install", "wheel-import-provenance", "wheel-test-toolchain", "wheel-smoke"],
+  );
+});
+
+test("wheel smoke failure records failed wheel evidence and fails VERIFY", async (context) => {
+  const root = await wheelProject(true);
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = new PythonQualityProfile(root, {
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-wheel-fail", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+
+  await assert.rejects(
+    plan.execute(journal),
+    (error: unknown) => error instanceof WorkflowError && error.code === "QUALITY_CHECK_FAILED",
+  );
+  assert.equal(plan.snapshot().wheel.status, "failed");
+  assert.equal(journal.snapshot().at(-1)?.tool, "wheel-smoke");
+});
+
+test("wheel build failure is journaled and marks wheel failed", async (context) => {
+  const root = await wheelProject();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    join(root, "pyproject.toml"),
+    '[build-system]\nrequires = []\nbuild-backend = "missing.backend"\n\n' +
+      '[project]\nname = "samplepkg"\nversion = "0.1"\n',
+  );
+  const profile = new PythonQualityProfile(root, {
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-build-fail", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+
+  await assert.rejects(plan.execute(journal), /wheel-build failed/u);
+  assert.equal(plan.snapshot().wheel.status, "failed");
+  assert.equal(journal.snapshot().at(-1)?.tool, "wheel-build");
+});
+
+test("wheel import provenance rejects an origin that points at the source checkout", async (context) => {
+  const root = await wheelProject();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    join(root, "samplepkg", "__init__.py"),
+    `VALUE = 1\n__file__ = ${JSON.stringify(join(root, "samplepkg", "__init__.py"))}\n`,
+  );
+  const profile = new PythonQualityProfile(root, {
+    ...qualityTools(root),
+  });
+  assert.ok(profile.prepareVerify);
+  const plan = await profile.prepareVerify({ runId: "verify-provenance-fail", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+
+  await assert.rejects(plan.execute(journal), /wheel-import-provenance failed/u);
+  assert.equal(plan.snapshot().wheel.status, "failed");
+  assert.equal(journal.snapshot().at(-1)?.tool, "wheel-import-provenance");
+});

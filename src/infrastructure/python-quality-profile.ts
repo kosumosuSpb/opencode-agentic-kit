@@ -4,7 +4,16 @@ import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 
 import { WorkflowError } from "../core/errors.ts";
-import type { QualityCommand, QualityCommandRecord, QualityPlan, QualityProfile } from "../core/quality.ts";
+import type {
+  QualityCommand,
+  QualityCommandRecord,
+  QualityPlan,
+  QualityProfile,
+  QualityRun,
+  QualityVerifyBinding,
+  QualityVerifyPlan,
+} from "../core/quality.ts";
+import { PythonVerifyRunner, trustedExecutable } from "./python-verify-runner.ts";
 
 const EXCLUDED_DIRECTORIES = new Set([
   ".git",
@@ -24,6 +33,8 @@ const EXCLUDED_DIRECTORIES = new Set([
 ]);
 const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
 const DEFAULT_PYTHON_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3"];
+const DEFAULT_CRAPPER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "crapper", "crapper");
+const DEFAULT_DRYER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "dryer", "dryer");
 const PYTHON_FAST_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
   { kind: "tool", tool: "python" },
   { kind: "tool", tool: "ruff" },
@@ -41,9 +52,35 @@ const VERSION_PATTERNS = [
   /^pytest\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
 ] as const;
 
+function assertPythonProbe(output: string, expectedPrefix: string | null, errorCode: string): void {
+  const marker = output.split(/\r?\n/u).find((line) => line.startsWith(PYTHON_PROBE_MARKER));
+  let evidence: unknown;
+  try {
+    evidence = marker === undefined ? undefined : JSON.parse(marker.slice(PYTHON_PROBE_MARKER.length));
+  } catch {
+    evidence = undefined;
+  }
+  const record = evidence as Record<string, unknown> | undefined;
+  if (
+    record?.schema !== 1 ||
+    typeof record.implementation !== "string" ||
+    !/^[A-Za-z][A-Za-z0-9 _.-]*$/u.test(record.implementation) ||
+    !/^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$/u.test(String(record.version)) ||
+    typeof record.prefix !== "string" ||
+    !record.prefix.startsWith("/") ||
+    typeof record.executable !== "string" ||
+    !record.executable.startsWith("/") ||
+    (expectedPrefix !== null && record.prefix !== expectedPrefix)
+  ) {
+    throw new WorkflowError(errorCode, "Python probe did not prove a valid interpreter and expected environment");
+  }
+}
+
 export interface PythonQualityProfileOptions {
   trustedUvExecutable?: string;
   trustedPythonExecutable?: string;
+  trustedCrapperExecutable?: string;
+  trustedDryerExecutable?: string;
 }
 
 interface PythonFiles {
@@ -117,6 +154,8 @@ export class PythonQualityProfile implements QualityProfile {
   readonly #root: string;
   readonly #uvCandidates: string[];
   readonly #pythonCandidates: string[];
+  readonly #crapper: string;
+  readonly #dryer: string;
 
   constructor(projectRoot: string, options: PythonQualityProfileOptions = {}) {
     this.#root = resolve(projectRoot);
@@ -124,6 +163,8 @@ export class PythonQualityProfile implements QualityProfile {
       options.trustedUvExecutable === undefined ? DEFAULT_UV_PATHS : [resolve(options.trustedUvExecutable)];
     this.#pythonCandidates =
       options.trustedPythonExecutable === undefined ? DEFAULT_PYTHON_PATHS : [resolve(options.trustedPythonExecutable)];
+    this.#crapper = resolve(options.trustedCrapperExecutable ?? DEFAULT_CRAPPER_PATH);
+    this.#dryer = resolve(options.trustedDryerExecutable ?? DEFAULT_DRYER_PATH);
   }
 
   async prepareFast(): Promise<QualityPlan> {
@@ -158,34 +199,10 @@ export class PythonQualityProfile implements QualityProfile {
 
   assertFastEvidence(plan: QualityPlan, commands: readonly QualityCommandRecord[]): void {
     if (commands.length === 0) return;
-    const probe = commands[0]?.outputExcerpt ?? "";
-    const marker = probe.split(/\r?\n/u).find((line) => line.startsWith(PYTHON_PROBE_MARKER));
-    let evidence: unknown;
-    try {
-      evidence = marker === undefined ? undefined : JSON.parse(marker.slice(PYTHON_PROBE_MARKER.length));
-    } catch {
-      evidence = undefined;
-    }
-    const record = evidence as Record<string, unknown> | undefined;
     const expectedPrefix = this.#usesProjectEnvironment(plan.commands[0]?.command ?? [])
       ? join(this.#root, ".venv")
-      : undefined;
-    if (
-      record?.schema !== 1 ||
-      typeof record.implementation !== "string" ||
-      !/^[A-Za-z][A-Za-z0-9 _.-]*$/u.test(record.implementation) ||
-      !/^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$/u.test(String(record.version)) ||
-      typeof record.prefix !== "string" ||
-      !record.prefix.startsWith("/") ||
-      typeof record.executable !== "string" ||
-      !record.executable.startsWith("/") ||
-      (expectedPrefix !== undefined && record.prefix !== expectedPrefix)
-    ) {
-      throw new WorkflowError(
-        "INVALID_QUALITY_TOOL_OUTPUT",
-        "Python probe did not prove a valid interpreter and expected environment",
-      );
-    }
+      : null;
+    assertPythonProbe(commands[0]?.outputExcerpt ?? "", expectedPrefix, "INVALID_QUALITY_TOOL_OUTPUT");
     for (let index = 1; index <= 3 && index < commands.length; index += 1) {
       if (!VERSION_PATTERNS[index - 1].test(commands[index]?.outputExcerpt ?? "")) {
         throw new WorkflowError(
@@ -194,6 +211,50 @@ export class PythonQualityProfile implements QualityProfile {
         );
       }
     }
+  }
+
+  async prepareVerify(binding: QualityVerifyBinding): Promise<QualityVerifyPlan> {
+    const files = await discover(this.#root);
+    const python = await this.#pythonPrefix();
+    const expectedPrefix = this.#usesProjectEnvironment(python) ? join(this.#root, ".venv") : null;
+    return new PythonVerifyRunner({
+      root: this.#root,
+      python,
+      crapper: await trustedExecutable(this.#crapper, "Crapper"),
+      dryer: await trustedExecutable(this.#dryer, "Dryer"),
+      sources: files.sources,
+      tests: files.tests,
+      lint: files.lint,
+      binding,
+      pythonProbe: this.#pythonProbe(expectedPrefix),
+    });
+  }
+
+  async assertVerifyEvidence(plan: QualityVerifyPlan, run: QualityRun): Promise<void> {
+    if (!(plan instanceof PythonVerifyRunner)) {
+      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY evidence was not produced by the Python profile");
+    }
+    if (
+      JSON.stringify(plan.sources) !== JSON.stringify(run.sources) ||
+      JSON.stringify(plan.tests) !== JSON.stringify(run.tests)
+    ) {
+      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY source or test targets changed");
+    }
+    assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_VERIFY_RECEIPT");
+    const versions = [
+      VERSION_PATTERNS[0],
+      VERSION_PATTERNS[1],
+      VERSION_PATTERNS[2],
+      /^Coverage\.py, version\s+\d+/imu,
+      /Usage:\s+crapper/iu,
+      /Usage:\s+dryer/iu,
+    ];
+    for (let index = 0; index < versions.length; index += 1) {
+      if (!versions[index].test(run.commands[index + 1]?.outputExcerpt ?? "")) {
+        throw new WorkflowError("INVALID_VERIFY_RECEIPT", `VERIFY tool probe is invalid at step ${index + 1}`);
+      }
+    }
+    await plan.assertEvidence(run);
   }
 
   #usesProjectEnvironment(command: readonly string[]): boolean {

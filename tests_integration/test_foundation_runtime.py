@@ -50,12 +50,39 @@ def database_path(state_root: Path, project: Path) -> Path:
     return state_root / "projects" / project_id(project) / "workflow.sqlite3"
 
 
+def prepared_quality_tools(root: Path) -> tuple[Path, Path]:
+    tools = root / "quality-tools"
+    tools.mkdir()
+    crapper = tools / "crapper"
+    crapper.write_text(
+        "#!/usr/bin/python3\n"
+        "import pathlib, sys\n"
+        "if '--help' in sys.argv: print('Usage: crapper')\n"
+        "elif pathlib.Path('target/coverage/python/lcov.info').is_file(): "
+        "print('CRAP Report')\n"
+        "else: raise SystemExit('missing run coverage')\n",
+        encoding="utf-8",
+    )
+    dryer = tools / "dryer"
+    dryer.write_text(
+        "#!/usr/bin/python3\n"
+        "import sys\n"
+        "print('Usage: dryer' if '--help' in sys.argv "
+        "else 'No duplicate candidates found.')\n",
+        encoding="utf-8",
+    )
+    crapper.chmod(0o755)
+    dryer.chmod(0o755)
+    return crapper, dryer
+
+
 class OpenCodeServer:
     def __init__(
         self,
         project: Path,
         plugins: list[Path] | None = None,
         expected_plugin: str = "agentic-kit-foundation-test-wrapper",
+        extra_environment: dict[str, str] | None = None,
     ):
         self._temporary = tempfile.TemporaryDirectory(prefix="ak-foundation-opencode-")
         base = Path(self._temporary.name)
@@ -72,6 +99,7 @@ class OpenCodeServer:
             "XDG_CACHE_HOME": str(base / "cache"),
             "XDG_STATE_HOME": str(base / "state"),
             "PATH": str(base / "bin"),
+            **(extra_environment or {}),
         }
         self.state_home = base / "state"
         for name in ("home", "data", "cache", "state", "bin"):
@@ -216,7 +244,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -434,10 +462,28 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         recovered = self.server.rpc("recoverQualityReservation", self.request())
         self.assertEqual(recovered["status"], "passed")
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashQualityReservation", self.request(mode="verify"))
+        finally:
+            crashing.close()
+        recovered_verify = self.server.rpc(
+            "recoverQualityReservation", self.request(mode="verify")
+        )
+        self.assertEqual(recovered_verify["status"], "passed")
+        self.assertEqual(recovered_verify["level"], "verify")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT status, failure FROM quality_runs WHERE id = 'crashed-quality-run'"
+                ).fetchone(),
+                ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
+            )
+            self.assertEqual(
+                database.execute(
+                    "SELECT status, failure FROM quality_runs "
+                    "WHERE id = 'crashed-quality-run-verify'"
                 ).fetchone(),
                 ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
             )
@@ -520,7 +566,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -556,7 +602,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite3.connect(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -573,13 +619,21 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite3.connect(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
                     "AND name = 'quality_runs'"
                 ).fetchone(),
                 ("quality_runs",),
+            )
+            self.assertEqual(
+                {
+                    row[1]
+                    for row in database.execute("PRAGMA table_info(quality_runs)").fetchall()
+                }
+                & {"coverage_json", "crapper_json", "dryer_json"},
+                {"coverage_json", "crapper_json", "dryer_json"},
             )
 
     def test_orphan_active_task_fails_closed(self) -> None:
@@ -589,6 +643,90 @@ class FoundationRuntimeTests(unittest.TestCase):
         result = self.server.rpc("storageInfo", self.request(captureErrors=True))
 
         self.assertEqual(result["error"]["code"], "INVALID_STATE")
+
+    def test_schema_v4_to_v5_preserves_fast_quality_history(self) -> None:
+        state = self.base / "schema-v4-state"
+        self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
+        path = database_path(state, self.project)
+        command = json.dumps([{
+            "kind": "check", "tool": "probe", "command": ["probe"],
+            "exitCode": 0, "signal": None, "termination": "exit",
+            "outputSha256": "0" * 64, "outputExcerpt": "", "durationMs": 0,
+        }])
+        wheel = json.dumps({
+            "applicable": None, "status": "not_run",
+            "reason": "FAST does not run wheel verification",
+        })
+        with sqlite3.connect(path) as database:
+            database.executescript(
+                """
+                DROP INDEX quality_runs_history;
+                DROP INDEX quality_runs_binding;
+                DROP TABLE quality_runs;
+                CREATE TABLE quality_runs (
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                  id TEXT NOT NULL UNIQUE,
+                  project_id TEXT NOT NULL,
+                  task_id TEXT NOT NULL REFERENCES tasks(id),
+                  approval_revision_id TEXT NOT NULL REFERENCES approval_revisions(id),
+                  spec_sha256 TEXT NOT NULL CHECK (length(spec_sha256) = 64),
+                  plan_sha256 TEXT NOT NULL CHECK (length(plan_sha256) = 64),
+                  level TEXT NOT NULL CHECK (level = 'fast'),
+                  owner_id TEXT NOT NULL,
+                  owner_pid INTEGER NOT NULL CHECK (owner_pid > 0),
+                  status TEXT NOT NULL CHECK (status IN ('pending', 'passed', 'failed', 'aborted')),
+                  fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 64),
+                  started_at TEXT NOT NULL,
+                  completed_at TEXT,
+                  commands_json TEXT NOT NULL,
+                  sources_json TEXT NOT NULL,
+                  tests_json TEXT NOT NULL,
+                  wheel_json TEXT NOT NULL,
+                  failure TEXT
+                );
+                CREATE INDEX quality_runs_history ON quality_runs(project_id, level, sequence);
+                CREATE INDEX quality_runs_binding
+                  ON quality_runs(project_id, task_id, approval_revision_id, level, fingerprint, sequence);
+                INSERT INTO tasks(id, created_at, completed_at)
+                  VALUES ('v4-task', '2026-11-23T00:00:00.000Z', NULL);
+                INSERT INTO active_task(singleton, task_id) VALUES (1, 'v4-task');
+                INSERT INTO approval_revisions(
+                  id, task_id, sequence, spec_content, plan_content, spec_sha256, plan_sha256,
+                  approved_at, owner_id, owner_pid, previous_revision_id, status
+                ) VALUES (
+                  'v4-approval', 'v4-task', 1, '# Spec', '# Plan',
+                  'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                  'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                  '2026-11-23T00:00:00.000Z', 'owner', 1, NULL, 'current'
+                );
+                PRAGMA user_version = 4;
+                """
+            )
+            database.execute(
+                """INSERT INTO quality_runs(
+                  id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
+                  level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
+                  commands_json, sources_json, tests_json, wheel_json, failure
+                ) VALUES (?, ?, 'v4-task', 'v4-approval', ?, ?, 'fast', 'owner', 1,
+                  'passed', ?, ?, ?, ?, ?, ?, ?, NULL)""",
+                (
+                    "v4-fast", project_id(self.project), "a" * 64, "b" * 64,
+                    "f" * 64, "2026-11-23T00:00:00.000Z", "2026-11-23T00:00:01.000Z",
+                    command, json.dumps(["sample.py"]), json.dumps(["tests/test_sample.py"]), wheel,
+                ),
+            )
+
+        self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
+
+        with sqlite3.connect(path) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(
+                database.execute(
+                    "SELECT id, level, status, coverage_json, crapper_json, dryer_json "
+                    "FROM quality_runs"
+                ).fetchone(),
+                ("v4-fast", "fast", "passed", "null", "null", "null"),
+            )
 
     def _prepare_tdd(self, task_id: str = "native-tdd") -> None:
         self.server.rpc("createTask", self.request(taskId=task_id))
@@ -996,10 +1134,16 @@ class FoundationRuntimeTests(unittest.TestCase):
         })["status"]
         self.assertEqual(other_status, {"activeTask": None, "tasks": []})
 
+        crapper, dryer = prepared_quality_tools(self.base)
         production = OpenCodeServer(
             self.project,
             plugins=[ROOT],
             expected_plugin="agentic-kit.workflow.v0.9",
+            extra_environment={
+                "PATH": "/usr/bin:/bin",
+                "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
+                "AGENTIC_DRYER_EXECUTABLE": str(dryer),
+            },
         )
         try:
             created = production.request(
@@ -1298,6 +1442,199 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "SELECT status FROM quality_runs ORDER BY sequence DESC LIMIT 2"
                     ).fetchall(),
                     [("passed",), ("aborted",)],
+                )
+
+            (self.project / "pytest.py").write_text(
+                "import os\n"
+                "import pathlib\n"
+                "import sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('pytest 1.0.0')\n"
+                "elif os.environ.get('COVERAGE_FILE'):\n"
+                "    pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')\n",
+                encoding="utf-8",
+            )
+            (self.project / "coverage.py").write_text(
+                "import pathlib\n"
+                "import sys\n"
+                "root = pathlib.Path.cwd().resolve()\n"
+                "excluded = {'.git', '.venv', '.agentic', '.metrics', 'target', 'build', "
+                "'dist', '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', "
+                "'__pycache__', 'node_modules'}\n"
+                "if '--version' in sys.argv:\n"
+                "    print('Coverage.py, version 7.0.0')\n"
+                "elif 'lcov' in sys.argv:\n"
+                "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                "    sources = []\n"
+                "    for path in root.rglob('*.py'):\n"
+                "        relative = path.relative_to(root)\n"
+                "        if any(part in excluded for part in relative.parts):\n"
+                "            continue\n"
+                "        if 'tests' in relative.parts[:-1] or relative.name.startswith('test_') "
+                "or relative.name.endswith('_test.py') or relative.name in {'conftest.py', 'setup.py'}:\n"
+                "            continue\n"
+                "        sources.append(path.resolve())\n"
+                "    output.write_text(''.join(\n"
+                "        f'SF:{path}\\nDA:1,1\\nend_of_record\\n' for path in sorted(sources)\n"
+                "    ))\n",
+                encoding="utf-8",
+            )
+            try:
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "gate", "text": "verify"}),
+                    timeout=20,
+                )
+            except subprocess.CalledProcessError as error:
+                self.fail(error.stderr)
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "ready", "text": "verify"}),
+            )
+            messages = production.request(
+                "session.inbox.list", "--param", f"sessionID={session_id}"
+            )
+            serialized = json.dumps(messages, ensure_ascii=False)
+            self.assertIn("QUALITY GATE VERIFY: PASS", serialized)
+            self.assertIn("VERIFY READY: CURRENT", serialized)
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                verify = database.execute(
+                    "SELECT status, commands_json, coverage_json, crapper_json, dryer_json, wheel_json "
+                    "FROM quality_runs WHERE level = 'verify' ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(verify[0], "passed")
+                self.assertEqual(len(json.loads(verify[1])), 16)
+                self.assertEqual(json.loads(verify[2])["status"], "verified")
+                self.assertEqual(json.loads(verify[3])["threshold"], 10)
+                self.assertEqual(json.loads(verify[4])["threshold"], 0.8)
+                self.assertEqual(json.loads(verify[5])["status"], "not_applicable")
+                commands = json.loads(verify[1])
+                original_commands = verify[1]
+                commands[7]["command"] = ["/bin/true"]
+                database.execute(
+                    "UPDATE quality_runs SET commands_json = ? WHERE level = 'verify'",
+                    (json.dumps(commands),),
+                )
+                database.commit()
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "verify"}),
+                )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                database.execute(
+                    "UPDATE quality_runs SET commands_json = ? WHERE level = 'verify'",
+                    (original_commands,),
+                )
+                database.commit()
+            coverage = json.loads(verify[2])
+            coverage_artifact = self.project.joinpath(*coverage["artifact"].split("/"))
+            coverage_artifact.write_text("tampered\n", encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "verify"}),
+                )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "verify"}),
+                timeout=20,
+            )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                latest = database.execute(
+                    "SELECT coverage_json FROM quality_runs WHERE level = 'verify' "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            latest_coverage = json.loads(latest[0])
+            self.project.joinpath(*latest_coverage["artifact"].split("/")).unlink()
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "verify"}),
+                )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "verify"}),
+                timeout=20,
+            )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                database.execute(
+                    "UPDATE quality_runs SET wheel_json = ? WHERE id = "
+                    "(SELECT id FROM quality_runs WHERE level = 'verify' "
+                    "ORDER BY sequence DESC LIMIT 1)",
+                    (json.dumps({
+                        "applicable": True, "status": "verified", "reason": "forged",
+                    }),),
+                )
+                database.commit()
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "verify"}),
+                )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "verify"}),
+                timeout=20,
+            )
+            verify_race = self.project / ".agentic" / "verify-race-started"
+            (self.project / "ruff.py").write_text(
+                "import os\n"
+                "import sys\n"
+                "import time\n"
+                f"marker = {str(verify_race)!r}\n"
+                "if '--version' in sys.argv:\n"
+                "    try:\n"
+                "        os.mkdir(marker)\n"
+                "    except FileExistsError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        time.sleep(2)\n"
+                "    print('ruff 1.0.0')\n",
+                encoding="utf-8",
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                older_verify = pool.submit(
+                    production.request,
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "gate", "text": "verify"}),
+                    timeout=20,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not verify_race.exists():
+                    time.sleep(0.02)
+                self.assertTrue(verify_race.exists(), "older VERIFY run did not start")
+                production.request(
+                    "session.command", "--param", f"sessionID={second_session}",
+                    "--data", json.dumps({"name": "gate", "text": "verify"}),
+                    timeout=20,
+                )
+                with self.assertRaises(subprocess.CalledProcessError):
+                    older_verify.result(timeout=20)
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                self.assertEqual(
+                    database.execute(
+                        "SELECT status FROM quality_runs WHERE level = 'verify' "
+                        "ORDER BY sequence DESC LIMIT 2"
+                    ).fetchall(),
+                    [("passed",), ("aborted",)],
+                )
+            (self.project / "coverage.py").write_text(
+                "import pathlib, sys\n"
+                "if '--version' in sys.argv: print('Coverage.py, version 7.0.0')\n"
+                "elif 'lcov' in sys.argv: pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "gate", "text": "verify"}),
+                    timeout=20,
+                )
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "verify"}),
                 )
         finally:
             production.close()

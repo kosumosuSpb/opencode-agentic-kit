@@ -150,7 +150,12 @@ async function useStore(
   }
 }
 
-function qualityRun(store: SqliteStore, id: string, status: QualityRun["status"] = "pending"): QualityRun {
+function qualityRun(
+  store: SqliteStore,
+  id: string,
+  status: QualityRun["status"] = "pending",
+  level: QualityRun["level"] = "fast",
+): QualityRun {
   const task = store.tasks.active();
   if (!task) throw new WorkflowError("NO_ACTIVE_TASK", "Create or select a task first");
   const approval = store.approvals.currentApproval(task.id);
@@ -162,7 +167,7 @@ function qualityRun(store: SqliteStore, id: string, status: QualityRun["status"]
     approvalRevisionId: approval.id,
     specSha256: approval.specSha256,
     planSha256: approval.planSha256,
-    level: "fast",
+    level,
     ownerId: randomUUID(),
     ownerPid: process.pid,
     status,
@@ -172,7 +177,64 @@ function qualityRun(store: SqliteStore, id: string, status: QualityRun["status"]
     commands: [],
     sources: ["sample.py"],
     tests: ["tests/test_sample.py"],
-    wheel: { applicable: null, status: "not_run", reason: "FAST does not run wheel verification" },
+    coverage: null,
+    crapper: null,
+    dryer: null,
+    wheel: {
+      applicable: null,
+      status: "not_run",
+      reason: level === "fast" ? "FAST does not run wheel verification" : "VERIFY is pending",
+    },
+  };
+}
+
+function passedQualityRun(pending: QualityRun): QualityRun {
+  const tools = ["python", "ruff", "mypy", "pytest", "coverage", "crapper", "dryer"];
+  const checks = [
+    "ruff-check",
+    "ruff-format",
+    "mypy",
+    "pytest-coverage",
+    "coverage-lcov",
+    "coverage-validate",
+    "crapper",
+    "dryer",
+    "wheel-applicability",
+  ];
+  const names = pending.level === "verify" ? [...tools, ...checks] : ["probe"];
+  const commands = names.map((tool, index) => ({
+    kind: (pending.level === "verify" && index < tools.length ? "tool" : "check") as "tool" | "check",
+    tool,
+    command: [tool],
+    exitCode: 0,
+    signal: null,
+    termination: "exit" as const,
+    outputSha256: String(index).padStart(64, "0"),
+    outputExcerpt: "ok",
+    durationMs: 0,
+  }));
+  return {
+    ...pending,
+    status: "passed",
+    completedAt: "2026-11-23T00:00:01.000Z",
+    commands,
+    ...(pending.level === "verify"
+      ? {
+          coverage: {
+            status: "verified" as const,
+            runId: pending.id,
+            fingerprint: pending.fingerprint,
+            artifact: "target/coverage/python/lcov.info",
+            sha256: "a".repeat(64),
+            sources: ["sample.py"],
+            sourceRecords: 1,
+            lineRecords: 1,
+          },
+          crapper: { status: "passed" as const, threshold: 10, outputSha256: "b".repeat(64) },
+          dryer: { status: "passed" as const, threshold: 0.8, outputSha256: "c".repeat(64) },
+          wheel: { applicable: false as const, status: "not_applicable" as const, reason: "no metadata" },
+        }
+      : {}),
   };
 }
 
@@ -448,34 +510,20 @@ export default Plugin.define({
       crashQualityReservation: withRequest(async (raw) => {
         const project = await discoverProject(raw.projectRoot);
         const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
-        store.quality.reserve(qualityRun(store, "crashed-quality-run"));
+        const level = raw.mode === "verify" ? "verify" : "fast";
+        const id = level === "fast" ? "crashed-quality-run" : "crashed-quality-run-verify";
+        store.quality.reserve(qualityRun(store, id, "pending", level));
         process.kill(process.pid, "SIGKILL");
         return {};
       }),
       recoverQualityReservation: withRequest(
         async (raw) =>
           await useStore(raw, (store) => {
-            const pending = qualityRun(store, randomUUID());
+            const level = raw.mode === "verify" ? "verify" : "fast";
+            const pending = qualityRun(store, randomUUID(), "pending", level);
             store.quality.reserve(pending);
-            store.quality.finish({
-              ...pending,
-              status: "passed",
-              completedAt: "2026-11-23T00:00:01.000Z",
-              commands: [
-                {
-                  kind: "check",
-                  tool: "probe",
-                  command: ["probe"],
-                  exitCode: 0,
-                  signal: null,
-                  termination: "exit",
-                  outputSha256: "0".repeat(64),
-                  outputExcerpt: "",
-                  durationMs: 0,
-                },
-              ],
-            });
-            return store.quality.latest(store.projectId, "fast");
+            store.quality.finish(passedQualityRun(pending));
+            return store.quality.latest(store.projectId, level);
           }),
       ),
     });

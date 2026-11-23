@@ -133,6 +133,7 @@ export class ProcessExecutor implements ProcessExecutorContract {
     try {
       child = spawn(command[0], command.slice(1), {
         cwd: options.cwd,
+        env: options.env,
         shell: false,
         detached: process.platform === "linux",
         stdio: ["ignore", "pipe", "pipe"],

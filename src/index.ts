@@ -38,14 +38,21 @@ function renderApproval(outcome: ApprovalOutcome): string {
 }
 
 function renderQuality(run: QualityRun, ready = false): string {
+  const level = run.level.toUpperCase();
+  const wheel =
+    run.wheel.status === "not_run"
+      ? "not_run"
+      : run.wheel.status === "verified"
+        ? `verified (${run.wheel.artifact}, sha256=${run.wheel.sha256})`
+        : `${run.wheel.status} (${run.wheel.reason})`;
   return [
-    ready ? "FAST READY: CURRENT" : "QUALITY GATE FAST: PASS",
+    ready ? `${level} READY: CURRENT` : `QUALITY GATE ${level}: PASS`,
     `run: ${run.id}`,
     `task: ${run.taskId}`,
     `approval_revision: ${run.approvalRevisionId}`,
     `fingerprint: ${run.fingerprint}`,
     `commands: ${run.commands.length}`,
-    "wheel: not_run",
+    `wheel: ${wheel}`,
   ].join("\n");
 }
 
@@ -58,6 +65,8 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
     profile: new PythonQualityProfile(project.root, {
       trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
       trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
+      trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE,
+      trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE,
     }),
     executor: new ProcessExecutor(),
     activeContext: () => {
@@ -211,13 +220,16 @@ export default Plugin.define({
       });
       editor.add({
         name: "gate",
-        description: "Run a native Quality Gate: /gate fast",
+        description: "Run a native Quality Gate: /gate fast | /gate verify",
         execute: async ({ sessionID, prompt }) => {
-          if (String(prompt?.text ?? "").trim() !== "fast") throw new Error("GATE_USAGE: /gate fast");
+          const level = String(prompt?.text ?? "").trim();
+          if (level !== "fast" && level !== "verify") throw new Error("GATE_USAGE: /gate fast | /gate verify");
           const project = await currentProject(ctx, sessionID);
           const store = await SqliteStore.open(project.id);
           try {
-            await showResult(ctx, sessionID, renderQuality(await qualityService(project, store).runFast()));
+            const service = qualityService(project, store);
+            const result = level === "fast" ? await service.runFast() : await service.runVerify();
+            await showResult(ctx, sessionID, renderQuality(result));
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {
@@ -227,13 +239,16 @@ export default Plugin.define({
       });
       editor.add({
         name: "ready",
-        description: "Check current native Quality evidence: /ready fast",
+        description: "Check current native Quality evidence: /ready fast | /ready verify",
         execute: async ({ sessionID, prompt }) => {
-          if (String(prompt?.text ?? "").trim() !== "fast") throw new Error("READY_USAGE: /ready fast");
+          const level = String(prompt?.text ?? "").trim();
+          if (level !== "fast" && level !== "verify") throw new Error("READY_USAGE: /ready fast | /ready verify");
           const project = await currentProject(ctx, sessionID);
           const store = await SqliteStore.open(project.id);
           try {
-            await showResult(ctx, sessionID, renderQuality(await qualityService(project, store).readyFast(), true));
+            const service = qualityService(project, store);
+            const result = level === "fast" ? await service.readyFast() : await service.readyVerify();
+            await showResult(ctx, sessionID, renderQuality(result, true));
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {

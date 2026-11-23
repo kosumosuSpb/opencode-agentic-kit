@@ -28,6 +28,7 @@ export interface ProcessExecutionOptions {
   cwd: string;
   timeoutMs: number;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface ProcessExecutorContract {
