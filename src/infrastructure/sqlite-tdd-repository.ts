@@ -6,6 +6,7 @@ import {
   type TddRepository,
   type TddStage,
 } from "../core/tdd.ts";
+import { environmentRevision } from "./environment-state.ts";
 import type { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 import type { SqliteTaskRepository } from "./sqlite-task-repository.ts";
@@ -60,6 +61,7 @@ export class SqliteTddRepository implements TddRepository {
     },
   ): void {
     this.database.transaction(() => {
+      environmentRevision(this.database);
       this.#assertContext(operation);
       const pending = this.database
         .query<SqlTddOperation, [string, string, string]>(`${this.#select()}

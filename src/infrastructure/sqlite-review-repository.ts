@@ -3,6 +3,7 @@ import { acceptanceCriterionIds } from "../core/approval.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ReviewLevel, ReviewRecord, ReviewRepository } from "../core/review.ts";
 import { validateReviewResult } from "../core/review-result.ts";
+import { environmentRevision } from "./environment-state.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 
 type ReviewRow = Omit<ReviewRecord, "result"> & { resultJson: string | null };
@@ -39,6 +40,7 @@ export class SqliteReviewRepository implements ReviewRepository {
 
   reserve(record: ReviewRecord, assertCurrent: () => void): void {
     this.#database.transaction(() => {
+      environmentRevision(this.#database);
       if (
         record.status !== "pending" ||
         record.sessionId !== null ||

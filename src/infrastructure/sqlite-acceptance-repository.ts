@@ -1,6 +1,7 @@
 import type { AcceptanceReceipt, AcceptanceRepository } from "../core/acceptance.ts";
 import { WorkflowError } from "../core/errors.ts";
 import { reviewRecordDigest } from "../core/review.ts";
+import { environmentRevision } from "./environment-state.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 import type { SqliteReviewRepository } from "./sqlite-review-repository.ts";
 import type { SqliteTaskRepository } from "./sqlite-task-repository.ts";
@@ -40,6 +41,7 @@ export class SqliteAcceptanceRepository implements AcceptanceRepository {
 
   accept(receipt: AcceptanceReceipt, guard: () => void): void {
     this.database.transaction(() => {
+      environmentRevision(this.database);
       if (this.tasks.activeOpen()?.id !== receipt.taskId || this.get(receipt.taskId) !== undefined) {
         throw new WorkflowError("STALE_ACCEPTANCE", "Task is no longer open and active");
       }

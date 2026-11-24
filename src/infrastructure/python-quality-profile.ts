@@ -172,6 +172,13 @@ export class PythonQualityProfile implements QualityProfile {
     this.#mutator = resolve(options.trustedMutatorExecutable ?? DEFAULT_MUTATOR_PATH);
   }
 
+  async companionExecutable(tool: "crapper" | "dryer" | "mutator"): Promise<string> {
+    return await trustedExecutable(
+      tool === "crapper" ? this.#crapper : tool === "dryer" ? this.#dryer : this.#mutator,
+      tool,
+    );
+  }
+
   async prepareFast(): Promise<QualityPlan> {
     const files = await discover(this.#root);
     const python = await this.#pythonPrefix();
@@ -223,7 +230,7 @@ export class PythonQualityProfile implements QualityProfile {
   }
 
   async prepareFull(binding: QualityVerifyBinding): Promise<QualityFullPlan> {
-    return await this.#prepareRunner(binding, await trustedExecutable(this.#mutator, "Mutator"));
+    return await this.#prepareRunner(binding, await this.companionExecutable("mutator"));
   }
 
   async #prepareRunner(binding: QualityVerifyBinding, mutator?: string): Promise<PythonVerifyRunner> {
@@ -233,8 +240,8 @@ export class PythonQualityProfile implements QualityProfile {
     return new PythonVerifyRunner({
       root: this.#root,
       python,
-      crapper: await trustedExecutable(this.#crapper, "Crapper"),
-      dryer: await trustedExecutable(this.#dryer, "Dryer"),
+      crapper: await this.companionExecutable("crapper"),
+      dryer: await this.companionExecutable("dryer"),
       ...(mutator === undefined ? {} : { mutator }),
       sources: files.sources,
       tests: files.tests,
@@ -317,8 +324,8 @@ export class PythonQualityProfile implements QualityProfile {
     try {
       const lock = await lstat(join(this.#root, "uv.lock"));
       if (lock.isFile() && !lock.isSymbolicLink()) {
-        const uv = await this.#uv();
-        const projectPython = await this.#projectPython();
+        const uv = await this.uvExecutable();
+        const projectPython = await this.projectPython();
         if (projectPython === undefined) {
           throw new WorkflowError(
             "MISSING_PYTHON_ENVIRONMENT",
@@ -330,12 +337,16 @@ export class PythonQualityProfile implements QualityProfile {
     } catch (error: unknown) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
-    const projectPython = await this.#projectPython();
+    const projectPython = await this.projectPython();
     if (projectPython !== undefined) return [projectPython];
+    return [await this.systemPython()];
+  }
+
+  async systemPython(): Promise<string> {
     let last: unknown;
     for (const systemPython of this.#pythonCandidates) {
       try {
-        return [await safeExecutable(systemPython, "MISSING_PYTHON_ENVIRONMENT")];
+        return await safeExecutable(systemPython, "MISSING_PYTHON_ENVIRONMENT");
       } catch (error) {
         if (error instanceof WorkflowError && error.code === "UNSAFE_QUALITY_EXECUTABLE") throw error;
         last = error;
@@ -349,7 +360,7 @@ export class PythonQualityProfile implements QualityProfile {
     );
   }
 
-  async #projectPython(): Promise<string | undefined> {
+  async projectPython(): Promise<string | undefined> {
     const environment = join(this.#root, ".venv");
     try {
       const metadata = await lstat(environment);
@@ -384,7 +395,7 @@ export class PythonQualityProfile implements QualityProfile {
     }
   }
 
-  async #uv(): Promise<string> {
+  async uvExecutable(): Promise<string> {
     let last: unknown;
     for (const candidate of this.#uvCandidates) {
       try {

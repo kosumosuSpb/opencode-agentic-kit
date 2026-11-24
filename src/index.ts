@@ -2,7 +2,6 @@ import { Plugin } from "@opencode/plugin";
 import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
 import { type ApprovalDraft, type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
 import { describeError, WorkflowError } from "./core/errors.ts";
-import { fingerprint } from "./core/fingerprint.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
 import { ReviewService } from "./core/review.ts";
@@ -10,8 +9,15 @@ import { TaskService, type TaskStatus } from "./core/tasks.ts";
 import { TDDService } from "./core/tdd.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
+import {
+  environmentRevision,
+  environmentStateToken,
+  reserveEnvironment,
+  workflowFingerprint,
+} from "./infrastructure/environment-state.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
+import { PythonEnvironment, renderEnvironment } from "./infrastructure/python-environment.ts";
 import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
@@ -71,19 +77,23 @@ function renderQuality(run: QualityRun, ready = false): string {
   ].join("\n");
 }
 
+function pythonProfile(project: ProjectIdentity): PythonQualityProfile {
+  return new PythonQualityProfile(project.root, {
+    trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
+    trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
+    trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE,
+    trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE,
+    trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE,
+  });
+}
+
 function qualityService(project: ProjectIdentity, store: SqliteStore): QualityService {
   const tasks = new TaskService(project, store.tasks);
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   return new QualityService({
     project,
     repository: store.quality,
-    profile: new PythonQualityProfile(project.root, {
-      trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
-      trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
-      trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE,
-      trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE,
-      trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE,
-    }),
+    profile: pythonProfile(project),
     executor: new ProcessExecutor(),
     activeContext: () => {
       const task = tasks.getActiveContext();
@@ -95,7 +105,7 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
         planSha256: baseline.planSha256,
       };
     },
-    fingerprint: async () => await fingerprint(project.root),
+    fingerprint: async () => await workflowFingerprint(project.root, store.database),
   });
 }
 
@@ -116,7 +126,7 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
       const baseline = approval.validateCurrent();
       return { taskId, approvalRevisionId: baseline.revisionId };
     },
-    fingerprint: () => fingerprint(project.root),
+    fingerprint: () => workflowFingerprint(project.root, store.database),
   });
 }
 
@@ -143,7 +153,7 @@ function reviewService(
     },
     latestQuality: (level) => store.quality.latest(project.id, level),
     tddEvidence: () => tdd.evidence(),
-    fingerprint: () => fingerprint(project.root),
+    fingerprint: () => workflowFingerprint(project.root, store.database),
   });
 }
 
@@ -173,7 +183,17 @@ export default Plugin.define({
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
-      if (evaluation.action !== "agentic.approve" && evaluation.action !== "agentic.accept") return;
+      if (
+        evaluation.action !== "agentic.approve" &&
+        evaluation.action !== "agentic.accept" &&
+        evaluation.action !== "agentic.environment.prepare"
+      )
+        return;
+      if (evaluation.action === "agentic.environment.prepare") {
+        if (evaluation.effect !== "deny") evaluation.effect = "ask";
+        evaluation.message = `Prepare Python environment? These commands may install or remove dependencies:\n${JSON.stringify(evaluation.metadata?.commands)}${evaluation.metadata?.recover ? "\nRecovery: confirm the previous installer and its subprocesses are no longer running." : ""}`;
+        return;
+      }
       if (evaluation.action === "agentic.accept") {
         if (evaluation.effect !== "deny") evaluation.effect = "ask";
         evaluation.message = `Accept and complete task ${String(evaluation.metadata?.taskId)} after FULL Review ${String(evaluation.metadata?.reviewId)}?`;
@@ -187,6 +207,58 @@ export default Plugin.define({
           : "Approve Spec and Plan for the active task?";
     });
     const registration = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "env",
+        description: "Inspect or explicitly prepare the Python environment: /env inspect | /env prepare",
+        execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
+          const operation = String(prompt?.text ?? "").trim() || "inspect";
+          if (operation !== "inspect" && operation !== "prepare" && operation !== "prepare --recover")
+            throw new Error("ENV_USAGE: /env inspect | /env prepare [--recover]");
+          const project = await currentProject(ctx, sessionID);
+          const service = new PythonEnvironment(project.root, pythonProfile(project), new ProcessExecutor());
+          const cancellation = review.watchCancellation(sessionID);
+          try {
+            if (operation === "inspect") {
+              await showResult(ctx, sessionID, renderEnvironment(await service.inspect(cancellation.signal)));
+              return;
+            }
+            const store = await SqliteStore.open(project.id);
+            try {
+              const recover = operation === "prepare --recover";
+              const state = environmentStateToken(store.database);
+              if (!recover) environmentRevision(store.database);
+              const plan = await service.plan(cancellation.signal);
+              await showResult(
+                ctx,
+                sessionID,
+                `${renderEnvironment(plan.inspection)}\nPROPOSED COMMANDS (argv):\n${JSON.stringify(plan.commands)}`,
+              );
+              await ctx.permission.assert({
+                sessionID,
+                action: "agentic.environment.prepare",
+                resources: [project.root],
+                save: [],
+                metadata: { projectId: project.id, worktree: plan.worktree, commands: plan.commands, recover },
+              });
+              if ((await currentProject(ctx, sessionID)).root !== project.root)
+                throw new WorkflowError("ENVIRONMENT_CHANGED", "Session project changed after confirmation");
+              const result = await service.prepare(
+                plan,
+                () => reserveEnvironment(store.database, state, recover),
+                cancellation.signal,
+              );
+              await showResult(ctx, sessionID, renderEnvironment(result, true));
+            } finally {
+              store.close();
+            }
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            cancellation.close();
+          }
+        },
+      });
       editor.add({
         name: "task",
         description: "Task management: status, new <id>, use <id>",
@@ -393,10 +465,15 @@ export default Plugin.define({
           try {
             const tasks = new TaskService(project, store.tasks);
             const service = reviewService(project, store, qualityService(project, store));
+            let revision: string | undefined;
             const acceptance = new AcceptanceService({
               activeTask: () => tasks.getActive(),
               readyReview: () => service.ready("full"),
-              assertReadyReview: (record) => service.assertReadyRecord(record),
+              assertReadyReview: (record) => {
+                if (revision !== environmentRevision(store.database))
+                  throw new WorkflowError("ENVIRONMENT_CHANGED", "Environment changed during acceptance");
+                service.assertReadyRecord(record);
+              },
               repository: store.acceptance,
             });
             const prepared = await acceptance.prepare(argument || undefined);
@@ -417,6 +494,7 @@ export default Plugin.define({
                 fingerprint: prepared.review.fingerprint,
               },
             });
+            revision = environmentRevision(store.database);
             await showResult(
               ctx,
               sessionID,

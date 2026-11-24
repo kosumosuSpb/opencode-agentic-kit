@@ -11,6 +11,7 @@ import type { ReviewRecord } from "../../../src/core/review.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
 import { TDDService } from "../../../src/core/tdd.ts";
 import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
+import { workflowFingerprint } from "../../../src/infrastructure/environment-state.ts";
 import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
@@ -47,6 +48,7 @@ const FoundationTestRpc = Rpc.define({
   id: "agentic-kit-foundation-test",
   methods: {
     storageInfo: rpcMethod,
+    environmentFingerprint: rpcMethod,
     createTask: rpcMethod,
     useTask: rpcMethod,
     activeContext: rpcMethod,
@@ -277,6 +279,15 @@ export default Plugin.define({
   id: "agentic-kit-foundation-test-wrapper",
   async setup(ctx) {
     const registration = await ctx.rpc.register(FoundationTestRpc, {
+      environmentFingerprint: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, async (store, project) => ({
+              worktree: await fingerprint(project.root),
+              workflow: await workflowFingerprint(project.root, store.database),
+            })),
+          ),
+      ),
       storageInfo: withRequest(
         async (raw) =>
           await capture(raw, () =>

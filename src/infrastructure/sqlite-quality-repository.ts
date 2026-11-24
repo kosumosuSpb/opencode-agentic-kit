@@ -11,6 +11,7 @@ import type {
   QualityWheelResult,
 } from "../core/quality.ts";
 import { assertQualityRunIntegrity } from "../core/quality.ts";
+import { environmentRevision } from "./environment-state.ts";
 import type { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 import type { SqliteTaskRepository } from "./sqlite-task-repository.ts";
@@ -192,6 +193,7 @@ export class SqliteQualityRepository implements QualityRepository {
     },
   ): void {
     this.database.transaction(() => {
+      environmentRevision(this.database);
       if (run.status !== "pending" || run.completedAt !== null || run.commands.length !== 0) {
         throw new WorkflowError("INVALID_QUALITY_RUN", "A new Quality run must be an empty pending record");
       }
