@@ -8,10 +8,10 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.2"
+    "@opencode/plugin": "2.4.1"
   },
   "engines": {
-    "opencode": "2.3.2"
+    "opencode": "2.4.1"
   },
   "scripts": {
     "test": "node --test tests_ts/*.test.ts",

@@ -1159,7 +1159,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         version = subprocess.run(
             [str(OPENCODE), "--version"], capture_output=True, text=True, check=True
         ).stdout.strip()
-        self.assertEqual(version, "opencode v2.3.2")
+        self.assertEqual(version, "opencode v2.4.1")
         self.assertEqual(
             self.server.rpc("storageInfo", self.request())["status"],
             {"activeTask": None, "tasks": []},
