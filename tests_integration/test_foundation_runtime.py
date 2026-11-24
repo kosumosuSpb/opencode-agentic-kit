@@ -352,7 +352,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -654,7 +654,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(review("abort", "retry")["status"], "aborted")
         self.assertEqual(review("get", "first")["status"], "passed")
 
-    def test_schema_v6_to_v7_preserves_existing_records(self) -> None:
+    def test_schema_v6_to_v8_preserves_existing_records(self) -> None:
         self.server.rpc("createTask", self.request(taskId="v6-task"))
         self.write_drafts("v6-task", "# Spec\n", "# Plan\n")
         self.server.rpc("approve", self.request())
@@ -663,12 +663,33 @@ class FoundationRuntimeTests(unittest.TestCase):
         tables = ("metadata", "tasks", "active_task", "approval_revisions", "tdd_operations", "quality_runs")
         with sqlite3.connect(path) as database:
             before = {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+            database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("PRAGMA user_version = 6")
         self.server.rpc("storageInfo", self.request())
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
+            self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
+            self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_schema_v7_to_v8_preserves_review_history(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="v7-task"))
+        self.write_drafts("v7-task", "# Spec\n", "# Plan\n")
+        self.server.rpc("approve", self.request())
+        self.server.rpc("recoverQualityReservation", self.request(mode="verify"))
+        for action in ("reserve", "assign", "pass"):
+            self.server.rpc("reviewReservation", self.request(taskId="v7-review", action=action))
+        path = database_path(self.state, self.project)
+        tables = ("metadata", "tasks", "active_task", "approval_revisions", "tdd_operations", "quality_runs", "review_runs")
+        with sqlite3.connect(path) as database:
+            before = {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+            database.execute("DROP TABLE acceptance_receipts")
+            database.execute("PRAGMA user_version = 7")
+        self.server.rpc("storageInfo", self.request())
+        with sqlite3.connect(path) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("SELECT count(*) FROM acceptance_receipts").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -750,7 +771,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -779,6 +800,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         foundation_b_db = database_path(foundation_b_state, self.project)
         with sqlite3.connect(foundation_b_db) as database:
+            database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE tdd_operations")
             database.execute("DROP TABLE quality_runs")
@@ -787,7 +809,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite3.connect(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -800,12 +822,13 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         quality_db = database_path(quality_state, self.project)
         with sqlite3.connect(quality_db) as database:
+            database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE quality_runs")
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite3.connect(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -830,7 +853,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         self.assertEqual(result["error"]["code"], "INVALID_STATE")
 
-    def test_schema_v4_to_v7_preserves_fast_quality_history(self) -> None:
+    def test_schema_v4_to_v8_preserves_fast_quality_history(self) -> None:
         state = self.base / "schema-v4-state"
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
         path = database_path(state, self.project)
@@ -846,6 +869,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         with sqlite3.connect(path) as database:
             database.executescript(
                 """
+                DROP TABLE acceptance_receipts;
                 DROP TABLE review_runs;
                 DROP INDEX quality_runs_history;
                 DROP INDEX quality_runs_binding;
@@ -906,7 +930,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
@@ -915,7 +939,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ("v4-fast", "fast", "passed", "null", "null", "null", "null"),
             )
 
-    def test_schema_v5_to_v7_preserves_quality_history_and_adds_full(self) -> None:
+    def test_schema_v5_to_v8_preserves_quality_history_and_adds_full(self) -> None:
         state = self.base / "schema-v5-state"
         request = self.request(stateRoot=str(state))
         self.server.rpc("createTask", {**request, "taskId": "v5-task"})
@@ -924,6 +948,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         recovered = self.server.rpc("recoverQualityReservation", request)
         path = database_path(state, self.project)
         with sqlite3.connect(path) as database:
+            database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("ALTER TABLE quality_runs DROP COLUMN mutation_json")
             database.execute("PRAGMA user_version = 5")
@@ -931,7 +956,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", request)
 
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, mutation_json FROM quality_runs"
@@ -1395,6 +1420,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 decision: str = "once",
                 before_reply=None,
                 expect_failure: bool = False,
+                name: str = "approve",
             ) -> None:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     command = pool.submit(
@@ -1403,7 +1429,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "--param",
                         f"sessionID={session_id}",
                         "--data",
-                        json.dumps({"name": "approve", "text": text}),
+                        json.dumps({"name": name, "text": text}),
                     )
                     deadline = time.monotonic() + 10
                     permission = None
@@ -1415,14 +1441,14 @@ class FoundationRuntimeTests(unittest.TestCase):
                         )
                         entries = pending.get("data", pending)
                         permission = next(
-                            (entry for entry in entries if entry.get("action") == "agentic.approve"),
+                            (entry for entry in entries if entry.get("action") == f"agentic.{name}"),
                             None,
                         )
                         if permission is not None:
                             break
                         if command.done():
                             command.result()
-                            self.fail("/approve completed without explicit human permission")
+                            self.fail(f"/{name} completed without explicit human permission")
                         time.sleep(0.05)
                     self.assertIsNotNone(permission, "approval permission was not requested")
                     if before_reply is not None:
@@ -1442,8 +1468,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                         if decision != "reject" and not expect_failure:
                             raise
                     else:
-                        if expect_failure:
-                            self.fail("/approve unexpectedly succeeded")
+                        if expect_failure or decision == "reject":
+                            self.fail(f"/{name} unexpectedly succeeded")
 
             def assert_denied_without_prompt() -> None:
                 created = production.request(
@@ -1765,7 +1791,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             reviewer = reviewer.get("data", reviewer)
             self.assertIsNone(reviewer.get("parentID"))
             self.assertTrue(reviewer["metadata"]["agenticKitReviewer"])
-            for name, text in [("task", "new forbidden"), ("gate", "verify"), ("approve", ""), ("review", "")]:
+            for name, text in [("task", "new forbidden"), ("gate", "verify"), ("approve", ""), ("review", ""), ("finalize", ""), ("accept", "")]:
                 with self.assertRaises(subprocess.CalledProcessError):
                     production.request(
                         "session.command", "--param", f"sessionID={native_review[1]}",
@@ -1953,6 +1979,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                     [("passed",), ("aborted",)],
                 )
             # Mutation failures must preserve structured audit evidence in SQLite.
+            good_mutator = mutator.read_bytes()
+            good_coverage = (self.project / "coverage.py").read_bytes()
             mutator.write_text(
                 "#!/usr/bin/python3\n"
                 "import pathlib, sys\n"
@@ -2005,6 +2033,80 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "session.command", "--param", f"sessionID={session_id}",
                     "--data", json.dumps({"name": "ready", "text": "verify"}),
                 )
+            # Restore valid deterministic tools before finalization.
+            mutator.write_bytes(good_mutator)
+            (self.project / "coverage.py").write_bytes(good_coverage)
+
+            def workflow(name, text="", timeout=90):
+                return production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": name, "text": text}), timeout=timeout,
+                )
+
+            def completion():
+                with sqlite3.connect(database_path(command_state, self.project)) as database:
+                    return (
+                        database.execute("SELECT completed_at FROM tasks WHERE id = 'alpha'").fetchone()[0],
+                        database.execute("SELECT count(*) FROM acceptance_receipts").fetchone()[0],
+                    )
+
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("accept")
+            self.assertEqual(completion(), (None, 0))
+            model.mode = "missing"
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("finalize")
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("accept")
+            self.assertEqual(completion(), (None, 0))
+            model.mode = "pass"
+            workflow("finalize")
+            self.assertEqual(completion(), (None, 0))
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                final_review = database.execute(
+                    "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(final_review[2], "passed")
+            # Even a session permission that normally allows this action must ask a human.
+            production.request(
+                "session.update", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"permissions": [
+                    {"action": "agentic.accept", "resource": "*", "effect": "allow"},
+                ]}),
+            )
+            approve_with_human_reply("", "reject", name="accept")
+            self.assertEqual(completion(), (None, 0))
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("accept", "wrong-review-id")
+            # A pending independent VERIFY Review must also block task completion.
+            workflow("gate", "verify")
+            pending_request = self.request(stateRoot=str(command_state), taskId="pending-accept")
+            self.server.rpc("reviewReservation", {**pending_request, "action": "reserve"})
+            approve_with_human_reply("", expect_failure=True, name="accept")
+            self.assertEqual(completion(), (None, 0))
+            self.server.rpc("reviewReservation", {**pending_request, "action": "abort"})
+            approve_with_human_reply("", before_reply=lambda: workflow("gate", "full"), expect_failure=True, name="accept")
+            self.assertEqual(completion(), (None, 0))
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("accept")
+            workflow("finalize")
+            self.assertEqual(completion(), (None, 0))
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                final_review = database.execute(
+                    "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            approve_with_human_reply(final_review[0], name="accept")
+            accepted_at, count = completion()
+            self.assertIsNotNone(accepted_at)
+            self.assertEqual(count, 1)
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                self.assertEqual(database.execute(
+                    "SELECT task_id, review_id, quality_run_id, accepted_at, session_id FROM acceptance_receipts"
+                ).fetchone(), ("alpha", final_review[0], final_review[1], accepted_at, session_id))
+            workflow("accept", timeout=10)
+            self.assertEqual(completion(), (accepted_at, 1))
+            with self.assertRaises(subprocess.CalledProcessError):
+                workflow("finalize")
         finally:
             production.close()
 

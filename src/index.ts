@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin";
+import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
 import { type ApprovalDraft, type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
-import { describeError } from "./core/errors.ts";
+import { describeError, WorkflowError } from "./core/errors.ts";
 import { fingerprint } from "./core/fingerprint.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
@@ -119,7 +120,12 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
   });
 }
 
-function reviewService(project: ProjectIdentity, store: SqliteStore, quality: QualityService): ReviewService {
+function reviewService(
+  project: ProjectIdentity,
+  store: SqliteStore,
+  quality: QualityService,
+  expectedQualityRunId?: string,
+): ReviewService {
   const tasks = new TaskService(project, store.tasks);
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   const tdd = tddService(project, store);
@@ -128,11 +134,27 @@ function reviewService(project: ProjectIdentity, store: SqliteStore, quality: Qu
     repository: store.reviews,
     activeContext: () => approval.validateCurrent(),
     currentApproval: (taskId) => store.approvals.currentApproval(taskId),
-    readyQuality: (level) => (level === "verify" ? quality.readyVerify() : quality.readyFull()),
+    readyQuality: async (level) => {
+      const receipt = await (level === "verify" ? quality.readyVerify() : quality.readyFull());
+      if (expectedQualityRunId !== undefined && receipt.id !== expectedQualityRunId) {
+        throw new WorkflowError("STALE_REVIEW", "A newer Quality run superseded this command");
+      }
+      return receipt;
+    },
     latestQuality: (level) => store.quality.latest(project.id, level),
     tddEvidence: () => tdd.evidence(),
     fingerprint: () => fingerprint(project.root),
   });
+}
+
+function renderAcceptance(receipt: AcceptanceReceipt, alreadyAccepted = false): string {
+  return [
+    alreadyAccepted ? "TASK ALREADY ACCEPTED" : "TASK ACCEPTED",
+    `task: ${receipt.taskId}`,
+    `review: ${receipt.reviewId}`,
+    `full_run: ${receipt.qualityRunId}`,
+    `accepted_at: ${receipt.acceptedAt}`,
+  ].join("\n");
 }
 
 async function showResult(ctx: Plugin.Context, sessionID: string, result: string): Promise<void> {
@@ -151,7 +173,12 @@ export default Plugin.define({
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
-      if (evaluation.action !== "agentic.approve") return;
+      if (evaluation.action !== "agentic.approve" && evaluation.action !== "agentic.accept") return;
+      if (evaluation.action === "agentic.accept") {
+        if (evaluation.effect !== "deny") evaluation.effect = "ask";
+        evaluation.message = `Accept and complete task ${String(evaluation.metadata?.taskId)} after FULL Review ${String(evaluation.metadata?.reviewId)}?`;
+        return;
+      }
       if (evaluation.effect !== "deny") evaluation.effect = "ask";
       const taskId = evaluation.metadata?.taskId;
       evaluation.message =
@@ -306,6 +333,95 @@ export default Plugin.define({
               cancellation.signal,
             );
             await showResult(ctx, sessionID, renderReview(result));
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            cancellation.close();
+            store.close();
+          }
+        },
+      });
+      editor.add({
+        name: "finalize",
+        description: "Run fresh FULL and independent final Review; does not complete the task",
+        execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
+          if (String(prompt?.text ?? "").trim() !== "") throw new Error("FINALIZE_USAGE: /finalize");
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          const cancellation = review.watchCancellation(sessionID);
+          try {
+            const runtime = await review.runtime(project);
+            const quality = qualityService(project, store);
+            const full = await quality.runFull(cancellation.signal);
+            const result = await review.sessions.run(
+              reviewService(project, store, quality, full.id),
+              "full",
+              runtime,
+              20 * 60_000,
+              cancellation.signal,
+            );
+            await showResult(
+              ctx,
+              sessionID,
+              [
+                renderQuality(full),
+                renderReview(result),
+                result.status === "passed"
+                  ? "FINAL REVIEW PASSED: use /accept to complete the task"
+                  : "FINAL REVIEW NOT PASSED",
+              ].join("\n"),
+            );
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            cancellation.close();
+            store.close();
+          }
+        },
+      });
+      editor.add({
+        name: "accept",
+        description: "Human acceptance: /accept [review-id]",
+        execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
+          const argument = String(prompt?.text ?? "").trim();
+          if (/\s/u.test(argument)) throw new Error("ACCEPT_USAGE: /accept [review-id]");
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          const cancellation = review.watchCancellation(sessionID);
+          try {
+            const tasks = new TaskService(project, store.tasks);
+            const service = reviewService(project, store, qualityService(project, store));
+            const acceptance = new AcceptanceService({
+              activeTask: () => tasks.getActive(),
+              readyReview: () => service.ready("full"),
+              assertReadyReview: (record) => service.assertReadyRecord(record),
+              repository: store.acceptance,
+            });
+            const prepared = await acceptance.prepare(argument || undefined);
+            if (prepared.kind === "accepted") {
+              await showResult(ctx, sessionID, renderAcceptance(prepared.receipt, true));
+              return;
+            }
+            await ctx.permission.assert({
+              sessionID,
+              action: "agentic.accept",
+              resources: [`${prepared.taskId}/${prepared.review.id}`],
+              save: [],
+              metadata: {
+                taskId: prepared.taskId,
+                reviewId: prepared.review.id,
+                qualityRunId: prepared.review.qualityRunId,
+                approvalRevisionId: prepared.review.approvalRevisionId,
+                fingerprint: prepared.review.fingerprint,
+              },
+            });
+            await showResult(
+              ctx,
+              sessionID,
+              renderAcceptance(await acceptance.acceptPrepared(prepared, sessionID, cancellation.signal)),
+            );
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {

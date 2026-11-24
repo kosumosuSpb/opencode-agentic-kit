@@ -3,6 +3,7 @@ import type { SQLQueryBindings } from "bun:sqlite";
 import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../core/approval.ts";
 import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import type { ProcessExecution, TddOperation, TddRepository } from "../core/tdd.ts";
+import { SqliteAcceptanceRepository } from "./sqlite-acceptance-repository.ts";
 import { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import { SqliteDatabase } from "./sqlite-database.ts";
 import { SqliteQualityRepository } from "./sqlite-quality-repository.ts";
@@ -19,6 +20,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
   readonly tdd: SqliteTddRepository;
   readonly quality: SqliteQualityRepository;
   readonly reviews: SqliteReviewRepository;
+  readonly acceptance: SqliteAcceptanceRepository;
 
   private constructor(database: SqliteDatabase) {
     this.database = database;
@@ -27,6 +29,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
     this.tdd = new SqliteTddRepository(database, this.tasks, this.approvals);
     this.quality = new SqliteQualityRepository(database, this.tasks, this.approvals);
     this.reviews = new SqliteReviewRepository(database);
+    this.acceptance = new SqliteAcceptanceRepository(database, this.tasks, this.reviews);
   }
 
   static async open(projectId: string, options: StatePathOptions = {}): Promise<SqliteStore> {

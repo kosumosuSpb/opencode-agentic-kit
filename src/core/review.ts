@@ -89,6 +89,10 @@ function evidenceDigest(value: unknown): string {
   );
 }
 
+export function reviewRecordDigest(record: ReviewRecord): string {
+  return evidenceDigest(record);
+}
+
 function stale(): never {
   throw new WorkflowError("STALE_REVIEW", "Task, Approval, worktree or evidence changed during Review");
 }
@@ -185,12 +189,30 @@ export class ReviewService {
     }
     const context = await this.#capture(level);
     assertBinding(record, context.binding);
-    if (validateReviewResult(record.result, context.criteria).verdict !== "pass" || record.failure !== null) {
+    this.assertReadyRecord(record);
+    return record;
+  }
+
+  /** Synchronous guard for a caller publishing a decision inside the storage transaction.
+   * Must follow ready(), which also validates filesystem evidence and fingerprint.
+   */
+  assertReadyRecord(record: ReviewRecord): void {
+    if (
+      record.status !== "passed" ||
+      record.sessionId === null ||
+      record.completedAt === null ||
+      record.failure !== null
+    ) {
+      throw new WorkflowError("REVIEW_NOT_PASSED", "The latest Review must be completed and passed");
+    }
+    const latest = this.#options.latestQuality(record.level);
+    if (latest === undefined) stale();
+    const context = this.#context(record.level, latest);
+    assertBinding(record, context.binding);
+    if (validateReviewResult(record.result, context.criteria).verdict !== "pass") {
       throw new WorkflowError("INVALID_REVIEW_RESULT", "Persisted PASS has contradictory result fields");
     }
-    this.#assertCurrent(record);
-    if (!isDeepStrictEqual(record, this.#options.repository.latest(record.taskId, level))) stale();
-    return record;
+    if (!isDeepStrictEqual(record, this.#options.repository.latest(record.taskId, record.level))) stale();
   }
 
   #ownedPending(id: string): ReviewRecord {

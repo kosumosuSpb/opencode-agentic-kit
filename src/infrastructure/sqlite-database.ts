@@ -10,7 +10,7 @@ import {
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -102,6 +102,7 @@ export class SqliteDatabase {
       this.#createTddSchema();
       this.#createQualitySchema();
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -110,6 +111,7 @@ export class SqliteDatabase {
       this.#createTddSchema();
       this.#createQualitySchema();
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -117,6 +119,7 @@ export class SqliteDatabase {
     if (version === 3) {
       this.#createQualitySchema();
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -124,6 +127,7 @@ export class SqliteDatabase {
     if (version === 4) {
       this.#migrateQualityV4();
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -131,12 +135,20 @@ export class SqliteDatabase {
     if (version === 5) {
       this.#migrateQualityV5();
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
     }
     if (version === 6) {
       this.#createReviewSchema();
+      this.#createAcceptanceSchema();
+      this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.#validateExistingSchema();
+      return;
+    }
+    if (version === 7) {
+      this.#createAcceptanceSchema();
       this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
       this.#validateExistingSchema();
       return;
@@ -163,6 +175,7 @@ export class SqliteDatabase {
     this.#createTddSchema();
     this.#createQualitySchema();
     this.#createReviewSchema();
+    this.#createAcceptanceSchema();
     this.execute("INSERT INTO metadata(key, value) VALUES ('format', ?)", FORMAT);
     this.execute("INSERT INTO metadata(key, value) VALUES ('project_id', ?)", this.projectId);
     this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -298,6 +311,19 @@ export class SqliteDatabase {
     `);
   }
 
+  #createAcceptanceSchema(): void {
+    this.#connection.exec(`
+      CREATE TABLE acceptance_receipts (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+        review_id TEXT NOT NULL UNIQUE REFERENCES review_runs(id),
+        quality_run_id TEXT NOT NULL REFERENCES quality_runs(id),
+        review_sha256 TEXT NOT NULL CHECK (length(review_sha256) = 64),
+        accepted_at TEXT NOT NULL CHECK (length(trim(accepted_at)) > 0),
+        session_id TEXT NOT NULL CHECK (length(trim(session_id)) > 0)
+      );
+    `);
+  }
+
   #migrateQualityV4(): void {
     this.#connection.exec(`
       DROP INDEX quality_runs_history;
@@ -382,6 +408,8 @@ export class SqliteDatabase {
     this.query(`SELECT sequence, id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
       fingerprint, level, quality_run_id, quality_sha256, tdd_sha256, owner_id, owner_pid,
       session_id, status, started_at, completed_at, result_json, failure FROM review_runs LIMIT 1`).all();
+    this.query(`SELECT task_id, review_id, quality_run_id, review_sha256, accepted_at, session_id
+      FROM acceptance_receipts LIMIT 1`).all();
   }
 
   query<Row = unknown, Parameters extends SQLQueryBindings[] = SQLQueryBindings[]>(sql: string) {
