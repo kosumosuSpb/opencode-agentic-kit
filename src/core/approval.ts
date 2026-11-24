@@ -116,7 +116,8 @@ function assertSnapshotIntegrity(snapshot: {
   }
 }
 
-function validateAcceptanceCriteria(text: string, label: string): void {
+export function acceptanceCriterionIds(text: string, label: string): string[] {
+  const ids = new Set<string>();
   let activeFence: string | undefined;
   const lines = text.split(/\r?\n/u);
   for (let index = 0; index < lines.length; index += 1) {
@@ -140,7 +141,9 @@ function validateAcceptanceCriteria(text: string, label: string): void {
         `${label}:${index + 1}: ${identifier}; expected AC[1-9][0-9]{0,3}`,
       );
     }
+    if (identifier !== undefined) ids.add(identifier);
   }
+  return [...ids];
 }
 
 export function approvedDocument(source: Uint8Array, label: string): string {
@@ -153,7 +156,7 @@ export function approvedDocument(source: Uint8Array, label: string): string {
   if (text.trim().length === 0) {
     throw new WorkflowError("APPROVAL_DOCUMENT_EMPTY", `${label} must not be empty`, { label });
   }
-  validateAcceptanceCriteria(text, label);
+  acceptanceCriterionIds(text, label);
   if (STATUS.test(text)) {
     text = text.replace(STATUS, APPROVED_STATUS);
   } else {

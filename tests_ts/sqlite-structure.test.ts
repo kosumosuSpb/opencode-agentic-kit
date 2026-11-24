@@ -7,5 +7,6 @@ test("SqliteStore composes domain repositories around one database", () => {
   assert.match(source, /new SqliteTaskRepository\(database\)/u);
   assert.match(source, /new SqliteApprovalRepository\(database, this\.tasks\)/u);
   assert.match(source, /new SqliteTddRepository\(database, this\.tasks, this\.approvals\)/u);
+  assert.match(source, /new SqliteReviewRepository\(database\)/u);
   assert.match(source, /new SqliteQualityRepository\(database, this\.tasks, this\.approvals\)/u);
 });

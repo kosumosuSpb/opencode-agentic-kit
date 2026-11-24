@@ -6,6 +6,7 @@ import type { ProcessExecution, TddOperation, TddRepository } from "../core/tdd.
 import { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import { SqliteDatabase } from "./sqlite-database.ts";
 import { SqliteQualityRepository } from "./sqlite-quality-repository.ts";
+import { SqliteReviewRepository } from "./sqlite-review-repository.ts";
 import { SqliteTaskRepository } from "./sqlite-task-repository.ts";
 import { SqliteTddRepository } from "./sqlite-tdd-repository.ts";
 import type { StatePathOptions } from "./state-path.ts";
@@ -17,6 +18,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
   readonly approvals: SqliteApprovalRepository;
   readonly tdd: SqliteTddRepository;
   readonly quality: SqliteQualityRepository;
+  readonly reviews: SqliteReviewRepository;
 
   private constructor(database: SqliteDatabase) {
     this.database = database;
@@ -24,6 +26,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
     this.approvals = new SqliteApprovalRepository(database, this.tasks);
     this.tdd = new SqliteTddRepository(database, this.tasks, this.approvals);
     this.quality = new SqliteQualityRepository(database, this.tasks, this.approvals);
+    this.reviews = new SqliteReviewRepository(database);
   }
 
   static async open(projectId: string, options: StatePathOptions = {}): Promise<SqliteStore> {

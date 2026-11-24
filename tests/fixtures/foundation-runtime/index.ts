@@ -7,12 +7,14 @@ import { WorkflowError } from "../../../src/core/errors.ts";
 import { fingerprint } from "../../../src/core/fingerprint.ts";
 import { discoverProject } from "../../../src/core/project.ts";
 import type { QualityRun } from "../../../src/core/quality.ts";
+import type { ReviewRecord } from "../../../src/core/review.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
 import { TDDService } from "../../../src/core/tdd.ts";
 import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
 import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
+import { reviewFixtureService } from "./review-lifecycle.ts";
 
 const requestSchema = {
   type: "object",
@@ -32,6 +34,8 @@ const requestSchema = {
     expectedFailure: { type: "string" },
     command: { type: "array", items: { type: "string" } },
     timeoutMs: { type: "integer" },
+    crapperPath: { type: "string" },
+    dryerPath: { type: "string" },
   },
   required: ["projectRoot", "stateRoot"],
   additionalProperties: false,
@@ -59,6 +63,8 @@ const FoundationTestRpc = Rpc.define({
     crashTddReservation: rpcMethod,
     crashQualityReservation: rpcMethod,
     recoverQualityReservation: rpcMethod,
+    reviewReservation: rpcMethod,
+    reviewLifecycle: rpcMethod,
   },
   events: {},
 });
@@ -79,6 +85,8 @@ interface Request {
   expectedFailure?: string;
   command?: string[];
   timeoutMs?: number;
+  crapperPath?: string;
+  dryerPath?: string;
 }
 
 function parseRequest(value: unknown): Request {
@@ -87,7 +95,7 @@ function parseRequest(value: unknown): Request {
   if (typeof input.projectRoot !== "string" || typeof input.stateRoot !== "string") {
     throw new TypeError("RPC request requires projectRoot and stateRoot");
   }
-  for (const field of ["taskId", "action", "mode"] as const) {
+  for (const field of ["taskId", "action", "mode", "crapperPath", "dryerPath"] as const) {
     if (input[field] !== undefined && typeof input[field] !== "string") {
       throw new TypeError(`${field} must be a string`);
     }
@@ -543,6 +551,103 @@ export default Plugin.define({
         process.kill(process.pid, "SIGKILL");
         return {};
       }),
+      reviewLifecycle: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, async (store, project) => {
+              const { review } = reviewFixtureService(project, store, {
+                trustedCrapperExecutable: raw.crapperPath,
+                trustedDryerExecutable: raw.dryerPath,
+              });
+              if (raw.action === "ready") return await review.ready("verify");
+              if (raw.action !== "complete") throw new Error("Unknown Review lifecycle action");
+              const { record, context } = await review.begin("verify");
+              const sessionId = `fixture-${record.id}`;
+              review.assignSession(record.id, sessionId);
+              const completed = await review.complete(record.id, sessionId, {
+                verdict: "pass",
+                summary: "Fixture Reviewer conclusion",
+                findings: [],
+                criteria: context.criteria.map((id) => ({
+                  id,
+                  status: "satisfied",
+                  evidence: ["Fixture code inspection and current VERIFY"],
+                })),
+              });
+              return {
+                record: completed,
+                criteria: context.criteria,
+                tddStages: context.tdd.completed.map((operation) => operation.stage),
+                qualityRunId: context.quality.id,
+              };
+            }),
+          ),
+      ),
+      reviewReservation: withRequest(
+        async (raw) =>
+          await capture(raw, () =>
+            useStore(raw, (store) => {
+              const level = raw.mode === "full" ? "full" : "verify";
+              const id = String(raw.taskId);
+              if (raw.action === "get") return store.reviews.get(id);
+              if (raw.action === "latest") {
+                const active = store.tasks.active();
+                if (!active) throw new Error("No task");
+                return store.reviews.latest(active.id, level);
+              }
+              const existing = store.reviews.get(id);
+              if (
+                raw.action === "assign" ||
+                raw.action === "pass" ||
+                raw.action === "abort" ||
+                raw.action === "guard-fail"
+              ) {
+                if (!existing) throw new Error("Missing Review");
+                const next: ReviewRecord =
+                  raw.action === "assign" || raw.action === "guard-fail"
+                    ? { ...existing, sessionId: `session-${id}` }
+                    : raw.action === "abort"
+                      ? { ...existing, status: "aborted", completedAt: new Date().toISOString(), failure: "cancelled" }
+                      : {
+                          ...existing,
+                          status: "passed",
+                          completedAt: new Date().toISOString(),
+                          result: { verdict: "pass", summary: "Fixture only", findings: [], criteria: [] },
+                        };
+                store.reviews.replace(existing, next, () => {
+                  if (raw.action === "guard-fail") throw new WorkflowError("TEST_GUARD", "guard rejected");
+                });
+                return store.reviews.get(id);
+              }
+              const quality = store.quality.latest(store.projectId, level);
+              if (!quality) throw new Error("Missing Quality run");
+              const record: ReviewRecord = {
+                id,
+                projectId: quality.projectId,
+                taskId: quality.taskId,
+                approvalRevisionId: quality.approvalRevisionId,
+                specSha256: quality.specSha256,
+                planSha256: quality.planSha256,
+                fingerprint: quality.fingerprint,
+                level,
+                qualityRunId: quality.id,
+                qualitySha256: "a".repeat(64),
+                tddSha256: "b".repeat(64),
+                ownerId: randomUUID(),
+                ownerPid: process.pid,
+                sessionId: null,
+                status: "pending",
+                startedAt: new Date().toISOString(),
+                completedAt: null,
+                result: null,
+                failure: null,
+              };
+              store.reviews.reserve(record, () => {});
+              if (raw.action === "crash") process.kill(process.pid, "SIGKILL");
+              return store.reviews.get(id);
+            }),
+          ),
+      ),
       recoverQualityReservation: withRequest(
         async (raw) =>
           await useStore(raw, (store) => {

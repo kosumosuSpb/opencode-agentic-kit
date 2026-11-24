@@ -257,7 +257,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -519,6 +519,64 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
             )
 
+    def test_review_reservation_lifecycle_and_dead_owner_recovery(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="review-task"))
+        self.write_drafts("review-task", "# Spec\n", "# Plan\n")
+        self.server.rpc("approve", self.request())
+        self.server.rpc("recoverQualityReservation", self.request(mode="verify"))
+        self.server.rpc("recoverQualityReservation", self.request(mode="full"))
+
+        def review(action: str, review_id: str, **values: object) -> object:
+            return self.server.rpc("reviewReservation", self.request(
+                taskId=review_id, action=action, captureErrors=True, **values
+            ))
+
+        self.assertEqual(review("reserve", "first")["status"], "pending")
+        other = OpenCodeServer(self.project)
+        try:
+            blocked = other.rpc("reviewReservation", self.request(
+                taskId="blocked", action="reserve", captureErrors=True
+            ))
+            self.assertEqual(blocked["error"]["code"], "REVIEW_ALREADY_PENDING")
+            self.assertEqual(review("reserve", "full", mode="full")["status"], "pending")
+            self.assertEqual(review("guard-fail", "first")["error"]["code"], "TEST_GUARD")
+            self.assertIsNone(review("get", "first")["sessionId"])
+            self.assertEqual(review("assign", "first")["sessionId"], "session-first")
+            self.assertEqual(review("pass", "first")["status"], "passed")
+            self.assertEqual(review("abort", "first")["error"]["code"], "REVIEW_RESERVATION_CHANGED")
+            self.assertEqual(review("abort", "full")["status"], "aborted")
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                other.rpc("reviewReservation", self.request(taskId="crashed", action="crash"))
+        finally:
+            other.close()
+        self.assertEqual(review("reserve", "retry")["status"], "pending")
+        self.assertEqual(review("get", "crashed")["status"], "aborted")
+        self.assertEqual(review("latest", "unused")["id"], "retry")
+        self.assertEqual(review("pass", "crashed")["error"]["code"], "REVIEW_RESERVATION_CHANGED")
+        self.assertEqual(review("assign", "retry")["status"], "pending")
+        self.server.rpc("recoverQualityReservation", self.request(mode="verify"))
+        self.assertEqual(review("pass", "retry")["error"]["code"], "STALE_REVIEW")
+        self.assertEqual(review("abort", "retry")["status"], "aborted")
+        self.assertEqual(review("get", "first")["status"], "passed")
+
+    def test_schema_v6_to_v7_preserves_existing_records(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="v6-task"))
+        self.write_drafts("v6-task", "# Spec\n", "# Plan\n")
+        self.server.rpc("approve", self.request())
+        self.server.rpc("recoverQualityReservation", self.request(mode="verify"))
+        path = database_path(self.state, self.project)
+        tables = ("metadata", "tasks", "active_task", "approval_revisions", "tdd_operations", "quality_runs")
+        with sqlite3.connect(path) as database:
+            before = {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
+            database.execute("DROP TABLE review_runs")
+            database.execute("PRAGMA user_version = 6")
+        self.server.rpc("storageInfo", self.request())
+        with sqlite3.connect(path) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
+            self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
+            self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_unknown_schema_corruption_project_mismatch_and_legacy_are_explicit(self) -> None:
         self.server.rpc("storageInfo", self.request())
         self.server.rpc("setSchemaVersion", self.request(version=99))
@@ -597,7 +655,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -626,6 +684,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         foundation_b_db = database_path(foundation_b_state, self.project)
         with sqlite3.connect(foundation_b_db) as database:
+            database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE tdd_operations")
             database.execute("DROP TABLE quality_runs")
             database.execute("PRAGMA user_version = 2")
@@ -633,7 +692,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite3.connect(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -646,11 +705,12 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         quality_db = database_path(quality_state, self.project)
         with sqlite3.connect(quality_db) as database:
+            database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE quality_runs")
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite3.connect(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -675,7 +735,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         self.assertEqual(result["error"]["code"], "INVALID_STATE")
 
-    def test_schema_v4_to_v6_preserves_fast_quality_history(self) -> None:
+    def test_schema_v4_to_v7_preserves_fast_quality_history(self) -> None:
         state = self.base / "schema-v4-state"
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
         path = database_path(state, self.project)
@@ -691,6 +751,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         with sqlite3.connect(path) as database:
             database.executescript(
                 """
+                DROP TABLE review_runs;
                 DROP INDEX quality_runs_history;
                 DROP INDEX quality_runs_binding;
                 DROP TABLE quality_runs;
@@ -750,7 +811,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
@@ -759,7 +820,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ("v4-fast", "fast", "passed", "null", "null", "null", "null"),
             )
 
-    def test_schema_v5_to_v6_preserves_quality_history_and_adds_full(self) -> None:
+    def test_schema_v5_to_v7_preserves_quality_history_and_adds_full(self) -> None:
         state = self.base / "schema-v5-state"
         request = self.request(stateRoot=str(state))
         self.server.rpc("createTask", {**request, "taskId": "v5-task"})
@@ -768,13 +829,14 @@ class FoundationRuntimeTests(unittest.TestCase):
         recovered = self.server.rpc("recoverQualityReservation", request)
         path = database_path(state, self.project)
         with sqlite3.connect(path) as database:
+            database.execute("DROP TABLE review_runs")
             database.execute("ALTER TABLE quality_runs DROP COLUMN mutation_json")
             database.execute("PRAGMA user_version = 5")
 
         self.server.rpc("storageInfo", request)
 
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (7,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, mutation_json FROM quality_runs"
@@ -1350,8 +1412,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
             (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
             approve_with_human_reply("")
-            (drafts / "spec.md").write_text("# Native spec B\n", encoding="utf-8")
-            (drafts / "plan.md").write_text("# Native plan B\n", encoding="utf-8")
+            (drafts / "spec.md").write_text("# Native spec B\n- AC1: sample behavior\n", encoding="utf-8")
+            (drafts / "plan.md").write_text("# Native plan B\n- AC1: test sample behavior\n", encoding="utf-8")
             approve_with_human_reply("--replace")
 
             backend = self.project / ".venv" / "bin"
@@ -1390,6 +1452,14 @@ class FoundationRuntimeTests(unittest.TestCase):
             quality_tests.parent.mkdir(exist_ok=True)
             quality_source.write_text("VALUE = 1\n", encoding="utf-8")
             quality_tests.write_text("def test_value():\n    assert True\n", encoding="utf-8")
+            for stage in ("green", "refactor"):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({
+                        "name": "tdd",
+                        "text": f"--cycle native-command --stage {stage} --scope feature -- python -m pytest",
+                    }),
+                )
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "gate", "text": "fast"}),
@@ -1556,6 +1626,23 @@ class FoundationRuntimeTests(unittest.TestCase):
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("QUALITY GATE VERIFY: PASS", serialized)
             self.assertIn("VERIFY READY: CURRENT", serialized)
+            review_request = self.request(
+                stateRoot=str(command_state),
+                crapperPath=str(crapper),
+                dryerPath=str(dryer),
+            )
+            completed_review = self.server.rpc(
+                "reviewLifecycle", {**review_request, "action": "complete"}
+            )
+            review_record = completed_review["record"]
+            self.assertEqual(review_record["status"], "passed")
+            self.assertEqual(completed_review["criteria"], ["AC1"])
+            self.assertEqual(completed_review["tddStages"], ["red", "green", "refactor"])
+            self.assertEqual(review_record["qualityRunId"], completed_review["qualityRunId"])
+            self.assertEqual(
+                self.server.rpc("reviewLifecycle", {**review_request, "action": "ready"}),
+                review_record,
+            )
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "gate", "text": "full"}),
@@ -1639,6 +1726,11 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "--data", json.dumps({"name": "gate", "text": "verify"}),
                 timeout=20,
             )
+            # A newer successful VERIFY cannot silently revive the old Review.
+            stale_review = self.server.rpc("reviewLifecycle", {
+                **review_request, "action": "ready", "captureErrors": True,
+            })
+            self.assertEqual(stale_review["error"]["code"], "STALE_REVIEW")
             with sqlite3.connect(database_path(command_state, self.project)) as database:
                 latest = database.execute(
                     "SELECT coverage_json FROM quality_runs WHERE level = 'verify' "
