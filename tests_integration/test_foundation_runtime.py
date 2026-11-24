@@ -1346,6 +1346,104 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(linked_file_error["error"]["code"], "INVALID_STATE_FILE")
         self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
 
+    def test_environment_inspection_and_confirmed_preparation(self) -> None:
+        # Real OpenCode, permissions, Python probe, and subprocess execution; no package downloads.
+        (self.project / "pyproject.toml").write_text("[project]\nname = 'fixture'\nversion = '0.1'\n", encoding="utf-8")
+        (self.project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+        uv = self.base / "uv-fixture"
+        uv.write_text(
+            '#!/bin/sh\nset -eu\n'
+            'test "$1" = sync\n'
+            'test "$4" = --locked\n'
+            'test "$UV_PROJECT_ENVIRONMENT" = "$3/.venv"\n'
+            '/usr/bin/python3 -m venv --without-pip "$3/.venv"\n'
+            'touch "$3/.venv/prepared"\n',
+            encoding="utf-8",
+        )
+        uv.chmod(0o755)
+        crapper, dryer, mutator = prepared_quality_tools(self.base)
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_environment={
+                "PATH": "/usr/bin:/bin", "AGENTIC_UV_EXECUTABLE": str(uv),
+                "AGENTIC_PYTHON_EXECUTABLE": "/usr/bin/python3",
+                "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
+                "AGENTIC_DRYER_EXECUTABLE": str(dryer), "AGENTIC_MUTATOR_EXECUTABLE": str(mutator),
+            },
+        )
+        self.addCleanup(production.close)
+        created = production.request("session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}))
+        session_id = created.get("data", created)["id"]
+        state = production.state_home / "opencode-agentic-kit" / "v0.9"
+        db = database_path(state, self.project)
+
+        def command(text: str):
+            return production.request("session.command", "--param", f"sessionID={session_id}", "--data", json.dumps({"name": "env", "text": text}), timeout=45)
+
+        command("")  # /env defaults to inspect.
+        self.assertFalse((self.project / ".venv").exists())
+        self.assertFalse(db.exists())
+        inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+        self.assertIn("ENVIRONMENT INSPECTION", json.dumps(inbox))
+        self.assertIn("ENVIRONMENT: NOT OK", json.dumps(inbox))
+        self.assertIn("project .venv", json.dumps(inbox))
+        production.request("session.update", "--param", f"sessionID={session_id}", "--data", json.dumps({"permissions": [{"action": "agentic.environment.prepare", "resource": "*", "effect": "allow"}]}))
+
+        def confirmed(decision: str, *, change=False, fail=False, text="prepare"):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(command, text)
+                deadline = time.monotonic() + 15
+                permission = None
+                while time.monotonic() < deadline:
+                    pending = production.request("session.permission.list", "--param", f"sessionID={session_id}")
+                    permission = next((entry for entry in pending.get("data", pending) if entry.get("action") == "agentic.environment.prepare"), None)
+                    if permission is not None:
+                        break
+                    if future.done():
+                        future.result()
+                        self.fail("prepare did not request permission")
+                    time.sleep(0.05)
+                self.assertIsNotNone(permission)
+                self.assertFalse((self.project / ".venv" / "prepared").exists())
+                if change:
+                    (self.project / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+                production.request("session.permission.reply", "--param", f"sessionID={session_id}", "--param", f"requestID={permission['id']}", "--data", json.dumps({"decision": decision}))
+                if fail:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        future.result()
+                else:
+                    future.result()
+
+        confirmed("reject", fail=True)
+        confirmed("once", change=True, fail=True)
+        self.assertFalse((self.project / ".venv").exists())
+        with sqlite_connection(db) as connection:
+            self.assertIsNone(connection.execute("SELECT value FROM metadata WHERE key='environment_revision'").fetchone())
+        fp_request = self.request(stateRoot=str(state), captureErrors=True)
+        before = self.server.rpc("environmentFingerprint", fp_request)
+        self.assertEqual(before["worktree"], before["workflow"])
+        confirmed("once")
+        self.assertTrue((self.project / ".venv" / "prepared").is_file())
+        after = self.server.rpc("environmentFingerprint", fp_request)
+        self.assertEqual(before["worktree"], after["worktree"])
+        self.assertNotEqual(before["workflow"], after["workflow"])
+        inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+        self.assertIn("ENVIRONMENT PREPARATION INCOMPLETE", json.dumps(inbox))
+        with sqlite_connection(db) as connection:
+            revision = connection.execute("SELECT value FROM metadata WHERE key='environment_revision'").fetchone()[0]
+            self.assertIsNone(connection.execute("SELECT value FROM metadata WHERE key='environment_prepare'").fetchone())
+            connection.execute("INSERT INTO metadata(key,value) VALUES ('environment_prepare',?)", (json.dumps({"id": revision, "pid": 2147483647}),))
+        blocked = self.server.rpc("environmentFingerprint", fp_request)
+        self.assertEqual(blocked["error"]["code"], "ENVIRONMENT_PREPARING")
+        (self.project / ".venv" / "prepared").unlink()
+        with self.assertRaises(subprocess.CalledProcessError):
+            command("prepare")
+        confirmed("once", text="prepare --recover")
+        self.assertTrue((self.project / ".venv" / "prepared").is_file())
+        with sqlite_connection(db) as connection:
+            self.assertNotEqual(connection.execute("SELECT value FROM metadata WHERE key='environment_revision'").fetchone()[0], revision)
+            self.assertIsNone(connection.execute("SELECT value FROM metadata WHERE key='environment_prepare'").fetchone())
+
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
         version = subprocess.run(
             [str(OPENCODE), "--version"], capture_output=True, text=True, check=True
