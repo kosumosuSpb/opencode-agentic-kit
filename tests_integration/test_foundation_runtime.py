@@ -50,7 +50,7 @@ def database_path(state_root: Path, project: Path) -> Path:
     return state_root / "projects" / project_id(project) / "workflow.sqlite3"
 
 
-def prepared_quality_tools(root: Path) -> tuple[Path, Path]:
+def prepared_quality_tools(root: Path) -> tuple[Path, Path, Path]:
     tools = root / "quality-tools"
     tools.mkdir()
     crapper = tools / "crapper"
@@ -71,9 +71,22 @@ def prepared_quality_tools(root: Path) -> tuple[Path, Path]:
         "else 'No duplicate candidates found.')\n",
         encoding="utf-8",
     )
+    mutator = tools / "mutator"
+    mutator.write_text(
+        "#!/usr/bin/python3\n"
+        "import pathlib, sys\n"
+        "if '--help' in sys.argv:\n"
+        "    print('Usage: mutator')\n"
+        "elif pathlib.Path('target/coverage/python/lcov.info').is_file():\n"
+        "    print('Total sample 2 0 1 3 100.0%')\n"
+        "else:\n"
+        "    raise SystemExit('missing run coverage')\n",
+        encoding="utf-8",
+    )
     crapper.chmod(0o755)
     dryer.chmod(0o755)
-    return crapper, dryer
+    mutator.chmod(0o755)
+    return crapper, dryer, mutator
 
 
 class OpenCodeServer:
@@ -244,7 +257,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
@@ -473,10 +486,28 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(recovered_verify["status"], "passed")
         self.assertEqual(recovered_verify["level"], "verify")
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashQualityReservation", self.request(mode="full"))
+        finally:
+            crashing.close()
+        recovered_full = self.server.rpc(
+            "recoverQualityReservation", self.request(mode="full")
+        )
+        self.assertEqual(recovered_full["status"], "passed")
+        self.assertEqual(recovered_full["level"], "full")
         with sqlite3.connect(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT status, failure FROM quality_runs WHERE id = 'crashed-quality-run'"
+                ).fetchone(),
+                ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
+            )
+            self.assertEqual(
+                database.execute(
+                    "SELECT status, failure FROM quality_runs "
+                    "WHERE id = 'crashed-quality-run-full'"
                 ).fetchone(),
                 ("aborted", "QUALITY_OWNER_EXITED: recovered stale run"),
             )
@@ -566,7 +597,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite3.connect(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -602,7 +633,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite3.connect(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -619,7 +650,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite3.connect(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -632,8 +663,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                     row[1]
                     for row in database.execute("PRAGMA table_info(quality_runs)").fetchall()
                 }
-                & {"coverage_json", "crapper_json", "dryer_json"},
-                {"coverage_json", "crapper_json", "dryer_json"},
+                & {"coverage_json", "crapper_json", "dryer_json", "mutation_json"},
+                {"coverage_json", "crapper_json", "dryer_json", "mutation_json"},
             )
 
     def test_orphan_active_task_fails_closed(self) -> None:
@@ -644,7 +675,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         self.assertEqual(result["error"]["code"], "INVALID_STATE")
 
-    def test_schema_v4_to_v5_preserves_fast_quality_history(self) -> None:
+    def test_schema_v4_to_v6_preserves_fast_quality_history(self) -> None:
         state = self.base / "schema-v4-state"
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
         path = database_path(state, self.project)
@@ -719,14 +750,41 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite3.connect(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(
                 database.execute(
-                    "SELECT id, level, status, coverage_json, crapper_json, dryer_json "
+                    "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
                     "FROM quality_runs"
                 ).fetchone(),
-                ("v4-fast", "fast", "passed", "null", "null", "null"),
+                ("v4-fast", "fast", "passed", "null", "null", "null", "null"),
             )
+
+    def test_schema_v5_to_v6_preserves_quality_history_and_adds_full(self) -> None:
+        state = self.base / "schema-v5-state"
+        request = self.request(stateRoot=str(state))
+        self.server.rpc("createTask", {**request, "taskId": "v5-task"})
+        self.write_drafts("v5-task", "# Spec\n", "# Plan\n")
+        self.server.rpc("approve", request)
+        recovered = self.server.rpc("recoverQualityReservation", request)
+        path = database_path(state, self.project)
+        with sqlite3.connect(path) as database:
+            database.execute("ALTER TABLE quality_runs DROP COLUMN mutation_json")
+            database.execute("PRAGMA user_version = 5")
+
+        self.server.rpc("storageInfo", request)
+
+        with sqlite3.connect(path) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (6,))
+            self.assertEqual(
+                database.execute(
+                    "SELECT id, level, status, mutation_json FROM quality_runs"
+                ).fetchone(),
+                (recovered["id"], "fast", "passed", "null"),
+            )
+            schema = database.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'quality_runs'"
+            ).fetchone()[0]
+            self.assertIn("'full'", schema)
 
     def _prepare_tdd(self, task_id: str = "native-tdd") -> None:
         self.server.rpc("createTask", self.request(taskId=task_id))
@@ -1134,7 +1192,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         })["status"]
         self.assertEqual(other_status, {"activeTask": None, "tasks": []})
 
-        crapper, dryer = prepared_quality_tools(self.base)
+        crapper, dryer, mutator = prepared_quality_tools(self.base)
         production = OpenCodeServer(
             self.project,
             plugins=[ROOT],
@@ -1143,6 +1201,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "PATH": "/usr/bin:/bin",
                 "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
                 "AGENTIC_DRYER_EXECUTABLE": str(dryer),
+                "AGENTIC_MUTATOR_EXECUTABLE": str(mutator),
             },
         )
         try:
@@ -1497,6 +1556,46 @@ class FoundationRuntimeTests(unittest.TestCase):
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("QUALITY GATE VERIFY: PASS", serialized)
             self.assertIn("VERIFY READY: CURRENT", serialized)
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "full"}),
+                timeout=20,
+            )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "ready", "text": "full"}),
+            )
+            messages = production.request(
+                "session.inbox.list", "--param", f"sessionID={session_id}"
+            )
+            serialized = json.dumps(messages, ensure_ascii=False)
+            self.assertIn("QUALITY GATE FULL: PASS", serialized)
+            self.assertIn("FULL READY: CURRENT", serialized)
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                full = database.execute(
+                    "SELECT commands_json, mutation_json FROM quality_runs "
+                    "WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                self.assertEqual(len(json.loads(full[0])), 18)
+                mutation = json.loads(full[1])
+                self.assertEqual(mutation["status"], "verified")
+                self.assertEqual(mutation["processed"], 2)
+                mutation["score"] = 0.5
+                database.execute(
+                    "UPDATE quality_runs SET mutation_json = ? WHERE level = 'full'",
+                    (json.dumps(mutation),),
+                )
+                database.commit()
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "full"}),
+                )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "full"}),
+                timeout=20,
+            )
             with sqlite3.connect(database_path(command_state, self.project)) as database:
                 verify = database.execute(
                     "SELECT status, commands_json, coverage_json, crapper_json, dryer_json, wheel_json "
@@ -1618,6 +1717,42 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "ORDER BY sequence DESC LIMIT 2"
                     ).fetchall(),
                     [("passed",), ("aborted",)],
+                )
+            # Mutation failures must preserve structured audit evidence in SQLite.
+            mutator.write_text(
+                "#!/usr/bin/python3\n"
+                "import pathlib, sys\n"
+                "if '--help' in sys.argv:\n"
+                "    print('Usage: mutator')\n"
+                "elif pathlib.Path('target/coverage/python/lcov.info').is_file():\n"
+                "    print('Total sample 1 1 0 2 50.0%')\n"
+                "    raise SystemExit(3)\n"
+                "else:\n"
+                "    raise SystemExit('missing run coverage')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "gate", "text": "full"}),
+                    timeout=20,
+                )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                failed_full = database.execute(
+                    "SELECT status, mutation_json FROM quality_runs WHERE level = 'full' "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            self.assertEqual(failed_full[0], "failed")
+            failed_mutation = json.loads(failed_full[1])
+            self.assertEqual(failed_mutation["status"], "failed")
+            self.assertEqual(failed_mutation["reason"], "SURVIVING_MUTANTS")
+            self.assertEqual(failed_mutation["processed"], 2)
+            self.assertEqual(failed_mutation["survived"], 1)
+            self.assertEqual(failed_mutation["exitCode"], 3)
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "ready", "text": "full"}),
                 )
             (self.project / "coverage.py").write_text(
                 "import pathlib, sys\n"

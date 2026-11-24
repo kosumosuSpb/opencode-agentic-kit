@@ -119,7 +119,7 @@ function fixture() {
           }
           return structuredClone(current);
         },
-        snapshot: () => structuredClone(current),
+        snapshot: () => ({ ...structuredClone(current), mutation: null }),
       };
     },
     assertVerifyEvidence(_plan, run) {

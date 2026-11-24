@@ -180,10 +180,11 @@ function qualityRun(
     coverage: null,
     crapper: null,
     dryer: null,
+    mutation: null,
     wheel: {
       applicable: null,
       status: "not_run",
-      reason: level === "fast" ? "FAST does not run wheel verification" : "VERIFY is pending",
+      reason: level === "fast" ? "FAST does not run wheel verification" : `${level.toUpperCase()} is pending`,
     },
   };
 }
@@ -201,16 +202,23 @@ function passedQualityRun(pending: QualityRun): QualityRun {
     "dryer",
     "wheel-applicability",
   ];
-  const names = pending.level === "verify" ? [...tools, ...checks] : ["probe"];
+  const names =
+    pending.level === "verify"
+      ? [...tools, ...checks]
+      : pending.level === "full"
+        ? [...tools, "mutator", ...checks.slice(0, -1), "mutator", "wheel-applicability"]
+        : ["probe"];
   const commands = names.map((tool, index) => ({
-    kind: (pending.level === "verify" && index < tools.length ? "tool" : "check") as "tool" | "check",
+    kind: (pending.level !== "fast" && index < tools.length + (pending.level === "full" ? 1 : 0) ? "tool" : "check") as
+      | "tool"
+      | "check",
     tool,
     command: [tool],
     exitCode: 0,
     signal: null,
     termination: "exit" as const,
     outputSha256: String(index).padStart(64, "0"),
-    outputExcerpt: "ok",
+    outputExcerpt: tool === "mutator" && index >= tools.length + 1 ? "Total sample 2 0 0 2 100.0%" : "ok",
     durationMs: 0,
   }));
   return {
@@ -218,7 +226,7 @@ function passedQualityRun(pending: QualityRun): QualityRun {
     status: "passed",
     completedAt: "2026-11-23T00:00:01.000Z",
     commands,
-    ...(pending.level === "verify"
+    ...(pending.level !== "fast"
       ? {
           coverage: {
             status: "verified" as const,
@@ -232,6 +240,25 @@ function passedQualityRun(pending: QualityRun): QualityRun {
           },
           crapper: { status: "passed" as const, threshold: 10, outputSha256: "b".repeat(64) },
           dryer: { status: "passed" as const, threshold: 0.8, outputSha256: "c".repeat(64) },
+          mutation:
+            pending.level === "full"
+              ? {
+                  status: "verified" as const,
+                  runId: pending.id,
+                  coverageRunId: pending.id,
+                  coverageSha256: "a".repeat(64),
+                  command: ["mutator"],
+                  exitCode: 0 as const,
+                  termination: "exit" as const,
+                  outputSha256: String(16).padStart(64, "0"),
+                  processed: 2,
+                  killed: 2,
+                  survived: 0,
+                  uncovered: 0,
+                  score: 1,
+                  policy: "all_executed_killed" as const,
+                }
+              : null,
           wheel: { applicable: false as const, status: "not_applicable" as const, reason: "no metadata" },
         }
       : {}),
@@ -510,8 +537,8 @@ export default Plugin.define({
       crashQualityReservation: withRequest(async (raw) => {
         const project = await discoverProject(raw.projectRoot);
         const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
-        const level = raw.mode === "verify" ? "verify" : "fast";
-        const id = level === "fast" ? "crashed-quality-run" : "crashed-quality-run-verify";
+        const level = raw.mode === "full" ? "full" : raw.mode === "verify" ? "verify" : "fast";
+        const id = `crashed-quality-run${level === "fast" ? "" : `-${level}`}`;
         store.quality.reserve(qualityRun(store, id, "pending", level));
         process.kill(process.pid, "SIGKILL");
         return {};
@@ -519,7 +546,7 @@ export default Plugin.define({
       recoverQualityReservation: withRequest(
         async (raw) =>
           await useStore(raw, (store) => {
-            const level = raw.mode === "verify" ? "verify" : "fast";
+            const level = raw.mode === "full" ? "full" : raw.mode === "verify" ? "verify" : "fast";
             const pending = qualityRun(store, randomUUID(), "pending", level);
             store.quality.reserve(pending);
             store.quality.finish(passedQualityRun(pending));

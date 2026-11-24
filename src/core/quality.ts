@@ -4,7 +4,7 @@ import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { ProcessExecution, ProcessExecutorContract } from "./tdd.ts";
 
-export type QualityLevel = "fast" | "verify";
+export type QualityLevel = "fast" | "verify" | "full";
 export type QualityRunStatus = "pending" | "passed" | "failed" | "aborted";
 
 export interface QualityContext {
@@ -38,6 +38,8 @@ export interface QualityProfile {
   assertFastEvidence(plan: QualityPlan, commands: readonly QualityCommandRecord[]): void;
   prepareVerify?(binding: QualityVerifyBinding): Promise<QualityVerifyPlan>;
   assertVerifyEvidence?(plan: QualityVerifyPlan, run: QualityRun): void | Promise<void>;
+  prepareFull?(binding: QualityVerifyBinding): Promise<QualityFullPlan>;
+  assertFullEvidence?(plan: QualityFullPlan, run: QualityRun): void | Promise<void>;
 }
 
 export interface QualityVerifyBinding {
@@ -49,6 +51,13 @@ export interface QualityVerifyPlan {
   sources: string[];
   tests: string[];
   execute(journal: CommandJournal): Promise<QualityVerifyEvidence>;
+  snapshot(): QualityPendingEvidence;
+}
+
+export interface QualityFullPlan {
+  sources: string[];
+  tests: string[];
+  executeFull(journal: CommandJournal): Promise<QualityFullEvidence>;
   snapshot(): QualityPendingEvidence;
 }
 
@@ -80,6 +89,40 @@ export interface QualityMetricEvidence {
   threshold: number;
   outputSha256: string;
 }
+
+interface QualityMutationCommandEvidence {
+  runId: string;
+  coverageRunId: string;
+  coverageSha256: string;
+  command: string[];
+  exitCode: number | null;
+  termination: ProcessExecution["termination"];
+  outputSha256: string;
+  policy: "all_executed_killed";
+}
+
+export interface QualityVerifiedMutationEvidence extends QualityMutationCommandEvidence {
+  status: "verified";
+  exitCode: 0;
+  termination: "exit";
+  processed: number;
+  killed: number;
+  survived: number;
+  uncovered: number;
+  score: number;
+}
+
+export interface QualityFailedMutationEvidence extends QualityMutationCommandEvidence {
+  status: "failed";
+  processed: number | null;
+  killed: number | null;
+  survived: number | null;
+  uncovered: number | null;
+  score: number | null;
+  reason: string;
+}
+
+export type QualityMutationEvidence = QualityVerifiedMutationEvidence | QualityFailedMutationEvidence;
 
 export type QualityWheelResult =
   | {
@@ -115,10 +158,15 @@ export interface QualityVerifyEvidence {
   wheel: QualityWheelResult;
 }
 
+export interface QualityFullEvidence extends QualityVerifyEvidence {
+  mutation: QualityVerifiedMutationEvidence;
+}
+
 export interface QualityPendingEvidence {
   coverage: QualityCoverageEvidence | null;
   crapper: QualityMetricEvidence | null;
   dryer: QualityMetricEvidence | null;
+  mutation: QualityMutationEvidence | null;
   wheel: QualityWheelResult;
 }
 
@@ -148,6 +196,7 @@ export interface QualityRun {
   coverage: QualityCoverageEvidence | null;
   crapper: QualityMetricEvidence | null;
   dryer: QualityMetricEvidence | null;
+  mutation: QualityMutationEvidence | null;
   wheel: QualityWheelResult;
   failure?: string;
 }
@@ -192,8 +241,16 @@ const VERIFY_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
   { kind: "check", tool: "wheel-applicability" },
 ];
 
+const FULL_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
+  ...VERIFY_STEPS.slice(0, 7),
+  { kind: "tool", tool: "mutator" },
+  ...VERIFY_STEPS.slice(7, 15),
+  { kind: "check", tool: "mutator" },
+  ...VERIFY_STEPS.slice(15),
+];
+
 function invalidQuality(
-  code: "INVALID_QUALITY_PLAN" | "INVALID_FAST_RECEIPT" | "INVALID_VERIFY_RECEIPT",
+  code: "INVALID_QUALITY_PLAN" | "INVALID_FAST_RECEIPT" | "INVALID_VERIFY_RECEIPT" | "INVALID_FULL_RECEIPT",
   message: string,
 ): never {
   throw new WorkflowError(code, message);
@@ -220,7 +277,7 @@ function assertSuccessfulCommand(record: QualityCommandRecord, level: QualityLev
     record.durationMs < 0
   ) {
     invalidQuality(
-      level === "fast" ? "INVALID_FAST_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      level === "fast" ? "INVALID_FAST_RECEIPT" : level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT",
       `${level.toUpperCase()} command evidence is invalid: ${record.tool}`,
     );
   }
@@ -230,9 +287,13 @@ function validHash(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
 }
 
-function assertVerifySteps(commands: readonly QualityCommandRecord[], wheel: QualityWheelResult): void {
+function assertVerifySteps(
+  commands: readonly QualityCommandRecord[],
+  wheel: QualityWheelResult,
+  level: "verify" | "full",
+): void {
   const expected = [
-    ...VERIFY_STEPS,
+    ...(level === "full" ? FULL_STEPS : VERIFY_STEPS),
     ...(wheel.applicable === true && wheel.status === "verified"
       ? [
           { kind: "check" as const, tool: "wheel-build" },
@@ -248,11 +309,16 @@ function assertVerifySteps(commands: readonly QualityCommandRecord[], wheel: Qua
     commands.length !== expected.length ||
     expected.some(({ kind, tool }, index) => commands[index]?.kind !== kind || commands[index]?.tool !== tool)
   ) {
-    invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY command journal is incomplete or reordered");
+    invalidQuality(
+      level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      `${level.toUpperCase()} command journal is incomplete or reordered`,
+    );
   }
 }
 
 function assertVerifyEvidence(run: QualityRun): void {
+  const code = run.level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT";
+  const label = run.level.toUpperCase();
   const coverage = run.coverage;
   if (
     coverage?.status !== "verified" ||
@@ -275,11 +341,11 @@ function assertVerifyEvidence(run: QualityRun): void {
     run.dryer.threshold !== 0.8 ||
     !validHash(run.dryer.outputSha256)
   ) {
-    invalidQuality("INVALID_VERIFY_RECEIPT", "Successful VERIFY receipt has invalid quality evidence");
+    invalidQuality(code, `Successful ${label} receipt has invalid quality evidence`);
   }
   if (run.wheel.status === "not_applicable") {
     if (run.wheel.applicable !== false || run.wheel.reason.length === 0) {
-      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY wheel applicability evidence is invalid");
+      invalidQuality(code, `${label} wheel applicability evidence is invalid`);
     }
   } else if (run.wheel.status === "verified") {
     if (
@@ -294,12 +360,47 @@ function assertVerifyEvidence(run: QualityRun): void {
       !validHash(run.wheel.provenanceSha256) ||
       !validHash(run.wheel.smokeSha256)
     ) {
-      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY wheel verification evidence is invalid");
+      invalidQuality(code, `${label} wheel verification evidence is invalid`);
     }
   } else {
-    invalidQuality("INVALID_VERIFY_RECEIPT", "Successful VERIFY receipt has no valid wheel outcome");
+    invalidQuality(code, `Successful ${label} receipt has no valid wheel outcome`);
   }
-  assertVerifySteps(run.commands, run.wheel);
+  if (run.level === "full") assertMutationEvidence(run);
+  else if (run.mutation !== null) invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY receipt has mutation evidence");
+  assertVerifySteps(run.commands, run.wheel, run.level as "verify" | "full");
+}
+
+function assertMutationEvidence(run: QualityRun): void {
+  const mutation = run.mutation;
+  const coverage = run.coverage;
+  const command = run.commands.find(({ kind, tool }) => kind === "check" && tool === "mutator");
+  if (
+    mutation?.status !== "verified" ||
+    mutation.runId !== run.id ||
+    mutation.coverageRunId !== run.id ||
+    mutation.coverageSha256 !== coverage?.sha256 ||
+    command === undefined ||
+    !sameStrings(mutation.command, command.command) ||
+    mutation.exitCode !== 0 ||
+    mutation.exitCode !== command.exitCode ||
+    mutation.termination !== "exit" ||
+    mutation.termination !== command.termination ||
+    mutation.outputSha256 !== command.outputSha256 ||
+    !validHash(mutation.outputSha256) ||
+    !Number.isSafeInteger(mutation.processed) ||
+    mutation.processed <= 0 ||
+    !Number.isSafeInteger(mutation.killed) ||
+    !Number.isSafeInteger(mutation.survived) ||
+    !Number.isSafeInteger(mutation.uncovered) ||
+    mutation.killed < 0 ||
+    mutation.survived !== 0 ||
+    mutation.uncovered < 0 ||
+    mutation.processed !== mutation.killed + mutation.survived ||
+    mutation.score !== mutation.killed / mutation.processed ||
+    mutation.policy !== "all_executed_killed"
+  ) {
+    invalidQuality("INVALID_FULL_RECEIPT", "Successful FULL receipt has invalid Mutation Evidence");
+  }
 }
 
 export function assertQualityRunIntegrity(run: QualityRun): void {
@@ -312,7 +413,11 @@ export function assertQualityRunIntegrity(run: QualityRun): void {
     run.commands.length === 0
   ) {
     invalidQuality(
-      run.level === "fast" ? "INVALID_FAST_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      run.level === "fast"
+        ? "INVALID_FAST_RECEIPT"
+        : run.level === "full"
+          ? "INVALID_FULL_RECEIPT"
+          : "INVALID_VERIFY_RECEIPT",
       `Successful ${run.level.toUpperCase()} receipt is incomplete`,
     );
   }
@@ -321,6 +426,7 @@ export function assertQualityRunIntegrity(run: QualityRun): void {
       run.coverage !== null ||
       run.crapper !== null ||
       run.dryer !== null ||
+      run.mutation !== null ||
       run.wheel.applicable !== null ||
       run.wheel.status !== "not_run"
     ) {
@@ -492,6 +598,7 @@ export class QualityService {
       coverage: null,
       crapper: null,
       dryer: null,
+      mutation: null,
       wheel: { applicable: null, status: "not_run", reason: "FAST does not run wheel verification" },
     };
     this.#options.repository.reserve(run, this.#options.ownerAlive);
@@ -566,9 +673,32 @@ export class QualityService {
   }
 
   async runVerify(signal?: AbortSignal): Promise<QualityRun> {
-    if (this.#options.profile.prepareVerify === undefined || this.#options.profile.assertVerifyEvidence === undefined) {
-      throw new WorkflowError("VERIFY_NOT_SUPPORTED", "The selected Quality profile does not implement VERIFY");
+    return await this.#runExtended("verify", signal);
+  }
+
+  async runFull(signal?: AbortSignal): Promise<QualityRun> {
+    return await this.#runExtended("full", signal);
+  }
+
+  async #runExtended(level: "verify" | "full", signal?: AbortSignal): Promise<QualityRun> {
+    const prepare = level === "verify" ? this.#options.profile.prepareVerify : this.#options.profile.prepareFull;
+    const assertEvidence =
+      level === "verify" ? this.#options.profile.assertVerifyEvidence : this.#options.profile.assertFullEvidence;
+    if (prepare === undefined || assertEvidence === undefined) {
+      throw new WorkflowError(
+        `${level.toUpperCase()}_NOT_SUPPORTED`,
+        `The selected Quality profile does not implement ${level.toUpperCase()}`,
+      );
     }
+    const preparePlan = prepare as (
+      this: QualityProfile,
+      binding: QualityVerifyBinding,
+    ) => Promise<QualityVerifyPlan | QualityFullPlan>;
+    const validateEvidence = assertEvidence as (
+      this: QualityProfile,
+      plan: QualityVerifyPlan | QualityFullPlan,
+      run: QualityRun,
+    ) => void | Promise<void>;
     const context = this.#options.activeContext();
     const before = await this.#options.fingerprint();
     const journal = new CommandJournal(
@@ -584,7 +714,7 @@ export class QualityService {
       approvalRevisionId: context.approvalRevisionId,
       specSha256: context.specSha256,
       planSha256: context.planSha256,
-      level: "verify",
+      level,
       ownerId: this.#options.ownerId,
       ownerPid: this.#options.ownerPid,
       status: "pending",
@@ -597,32 +727,44 @@ export class QualityService {
       coverage: null,
       crapper: null,
       dryer: null,
-      wheel: { applicable: null, status: "not_run", reason: "VERIFY has not evaluated wheel applicability" },
+      mutation: null,
+      wheel: {
+        applicable: null,
+        status: "not_run",
+        reason: `${level.toUpperCase()} has not evaluated wheel applicability`,
+      },
     };
     this.#options.repository.reserve(run, this.#options.ownerAlive);
-    let plan: QualityVerifyPlan | undefined;
+    let plan: QualityVerifyPlan | QualityFullPlan | undefined;
     try {
-      plan = await this.#options.profile.prepareVerify({ runId: run.id, fingerprint: before });
+      plan = await preparePlan.call(this.#options.profile, { runId: run.id, fingerprint: before });
       if (plan.sources.length === 0 || plan.tests.length === 0) {
-        invalidQuality("INVALID_QUALITY_PLAN", "VERIFY profile returned incomplete source or test targets");
+        invalidQuality(
+          "INVALID_QUALITY_PLAN",
+          `${level.toUpperCase()} profile returned incomplete source or test targets`,
+        );
       }
       run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
-      const result = await plan.execute(journal);
+      const result =
+        level === "full"
+          ? await (plan as unknown as QualityFullPlan).executeFull(journal)
+          : await (plan as QualityVerifyPlan).execute(journal);
       run = {
         ...run,
         commands: journal.snapshot(),
         coverage: result.coverage,
         crapper: result.crapper,
         dryer: result.dryer,
+        mutation: "mutation" in result ? (result as QualityFullEvidence).mutation : null,
         wheel: result.wheel,
       };
-      sameContext(context, this.#options.activeContext(), "verify");
+      sameContext(context, this.#options.activeContext(), level);
       if (before !== (await this.#options.fingerprint())) {
-        throw new WorkflowError("QUALITY_FINGERPRINT_CHANGED", "The worktree changed during VERIFY");
+        throw new WorkflowError("QUALITY_FINGERPRINT_CHANGED", `The worktree changed during ${level.toUpperCase()}`);
       }
       run = { ...run, status: "passed", completedAt: this.#options.now() };
       assertQualityRunIntegrity(run);
-      await this.#options.profile.assertVerifyEvidence(plan, run);
+      await validateEvidence.call(this.#options.profile, plan, run);
       this.#options.repository.finish(run);
       return run;
     } catch (error) {
@@ -638,6 +780,7 @@ export class QualityService {
               coverage: partial.coverage,
               crapper: partial.crapper,
               dryer: partial.dryer,
+              mutation: partial.mutation,
               wheel: partial.wheel,
             }),
         failure: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000),
@@ -652,14 +795,42 @@ export class QualityService {
   }
 
   async readyVerify(): Promise<QualityRun> {
-    if (this.#options.profile.prepareVerify === undefined || this.#options.profile.assertVerifyEvidence === undefined) {
-      throw new WorkflowError("VERIFY_NOT_SUPPORTED", "The selected Quality profile does not implement VERIFY");
+    return await this.#readyExtended("verify");
+  }
+
+  async readyFull(): Promise<QualityRun> {
+    return await this.#readyExtended("full");
+  }
+
+  async #readyExtended(level: "verify" | "full"): Promise<QualityRun> {
+    const prepare = level === "verify" ? this.#options.profile.prepareVerify : this.#options.profile.prepareFull;
+    const assertEvidence =
+      level === "verify" ? this.#options.profile.assertVerifyEvidence : this.#options.profile.assertFullEvidence;
+    if (prepare === undefined || assertEvidence === undefined) {
+      throw new WorkflowError(
+        `${level.toUpperCase()}_NOT_SUPPORTED`,
+        `The selected Quality profile does not implement ${level.toUpperCase()}`,
+      );
     }
+    const preparePlan = prepare as (
+      this: QualityProfile,
+      binding: QualityVerifyBinding,
+    ) => Promise<QualityVerifyPlan | QualityFullPlan>;
+    const validateEvidence = assertEvidence as (
+      this: QualityProfile,
+      plan: QualityVerifyPlan | QualityFullPlan,
+      run: QualityRun,
+    ) => void | Promise<void>;
     const context = this.#options.activeContext();
-    const latest = this.#options.repository.latest(this.#options.project.id, "verify");
-    if (latest === undefined) throw new WorkflowError("NO_VERIFY_RECEIPT", "Run /gate verify first");
+    const latest = this.#options.repository.latest(this.#options.project.id, level);
+    if (latest === undefined) {
+      throw new WorkflowError(`NO_${level.toUpperCase()}_RECEIPT`, `Run /gate ${level} first`);
+    }
     if (latest.status !== "passed") {
-      throw new WorkflowError("FAILED_VERIFY_RECEIPT", "The latest VERIFY gate did not pass");
+      throw new WorkflowError(
+        `FAILED_${level.toUpperCase()}_RECEIPT`,
+        `The latest ${level.toUpperCase()} gate did not pass`,
+      );
     }
     assertQualityRunIntegrity(latest);
     try {
@@ -671,19 +842,33 @@ export class QualityService {
           specSha256: latest.specSha256,
           planSha256: latest.planSha256,
         },
-        "verify",
+        level,
       );
     } catch (error) {
-      throw new WorkflowError("STALE_VERIFY_RECEIPT", "Task or Approval changed after VERIFY", undefined, error);
+      throw new WorkflowError(
+        `STALE_${level.toUpperCase()}_RECEIPT`,
+        `Task or Approval changed after ${level.toUpperCase()}`,
+        undefined,
+        error,
+      );
     }
     if (latest.fingerprint !== (await this.#options.fingerprint())) {
-      throw new WorkflowError("STALE_VERIFY_RECEIPT", "The worktree changed after VERIFY");
+      throw new WorkflowError(
+        `STALE_${level.toUpperCase()}_RECEIPT`,
+        `The worktree changed after ${level.toUpperCase()}`,
+      );
     }
-    const plan = await this.#options.profile.prepareVerify({ runId: latest.id, fingerprint: latest.fingerprint });
+    const plan = await preparePlan.call(this.#options.profile, {
+      runId: latest.id,
+      fingerprint: latest.fingerprint,
+    });
     if (!sameStrings(plan.sources, latest.sources) || !sameStrings(plan.tests, latest.tests)) {
-      invalidQuality("INVALID_VERIFY_RECEIPT", "VERIFY receipt targets differ from the current profile");
+      invalidQuality(
+        level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+        `${level.toUpperCase()} receipt targets differ from the current profile`,
+      );
     }
-    await this.#options.profile.assertVerifyEvidence(plan, latest);
+    await validateEvidence.call(this.#options.profile, plan, latest);
     return latest;
   }
 }

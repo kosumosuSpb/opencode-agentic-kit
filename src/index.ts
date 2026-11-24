@@ -45,6 +45,16 @@ function renderQuality(run: QualityRun, ready = false): string {
       : run.wheel.status === "verified"
         ? `verified (${run.wheel.artifact}, sha256=${run.wheel.sha256})`
         : `${run.wheel.status} (${run.wheel.reason})`;
+  const coverage =
+    run.coverage === null
+      ? "not_run"
+      : `${run.coverage.sourceRecords} sources, ${run.coverage.lineRecords} lines, sha256=${run.coverage.sha256}`;
+  const mutation =
+    run.mutation === null
+      ? "not_run"
+      : run.mutation.status === "failed"
+        ? `failed (${run.mutation.reason}, killed=${run.mutation.killed ?? "unknown"}, survived=${run.mutation.survived ?? "unknown"})`
+        : `${(run.mutation.score * 100).toFixed(1)}% (killed=${run.mutation.killed}, survived=${run.mutation.survived}, uncovered=${run.mutation.uncovered})`;
   return [
     ready ? `${level} READY: CURRENT` : `QUALITY GATE ${level}: PASS`,
     `run: ${run.id}`,
@@ -52,7 +62,9 @@ function renderQuality(run: QualityRun, ready = false): string {
     `approval_revision: ${run.approvalRevisionId}`,
     `fingerprint: ${run.fingerprint}`,
     `commands: ${run.commands.length}`,
+    `coverage: ${coverage}`,
     `wheel: ${wheel}`,
+    `mutation: ${mutation}`,
   ].join("\n");
 }
 
@@ -67,6 +79,7 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
       trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
       trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE,
       trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE,
+      trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE,
     }),
     executor: new ProcessExecutor(),
     activeContext: () => {
@@ -220,15 +233,22 @@ export default Plugin.define({
       });
       editor.add({
         name: "gate",
-        description: "Run a native Quality Gate: /gate fast | /gate verify",
+        description: "Run a native Quality Gate: /gate fast | /gate verify | /gate full",
         execute: async ({ sessionID, prompt }) => {
           const level = String(prompt?.text ?? "").trim();
-          if (level !== "fast" && level !== "verify") throw new Error("GATE_USAGE: /gate fast | /gate verify");
+          if (level !== "fast" && level !== "verify" && level !== "full") {
+            throw new Error("GATE_USAGE: /gate fast | /gate verify | /gate full");
+          }
           const project = await currentProject(ctx, sessionID);
           const store = await SqliteStore.open(project.id);
           try {
             const service = qualityService(project, store);
-            const result = level === "fast" ? await service.runFast() : await service.runVerify();
+            const result =
+              level === "fast"
+                ? await service.runFast()
+                : level === "verify"
+                  ? await service.runVerify()
+                  : await service.runFull();
             await showResult(ctx, sessionID, renderQuality(result));
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
@@ -239,15 +259,22 @@ export default Plugin.define({
       });
       editor.add({
         name: "ready",
-        description: "Check current native Quality evidence: /ready fast | /ready verify",
+        description: "Check current native Quality evidence: /ready fast | /ready verify | /ready full",
         execute: async ({ sessionID, prompt }) => {
           const level = String(prompt?.text ?? "").trim();
-          if (level !== "fast" && level !== "verify") throw new Error("READY_USAGE: /ready fast | /ready verify");
+          if (level !== "fast" && level !== "verify" && level !== "full") {
+            throw new Error("READY_USAGE: /ready fast | /ready verify | /ready full");
+          }
           const project = await currentProject(ctx, sessionID);
           const store = await SqliteStore.open(project.id);
           try {
             const service = qualityService(project, store);
-            const result = level === "fast" ? await service.readyFast() : await service.readyVerify();
+            const result =
+              level === "fast"
+                ? await service.readyFast()
+                : level === "verify"
+                  ? await service.readyVerify()
+                  : await service.readyFull();
             await showResult(ctx, sessionID, renderQuality(result, true));
           } catch (error) {
             throw new Error(describeError(error), { cause: error });

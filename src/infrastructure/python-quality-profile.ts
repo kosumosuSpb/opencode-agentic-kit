@@ -7,6 +7,7 @@ import { WorkflowError } from "../core/errors.ts";
 import type {
   QualityCommand,
   QualityCommandRecord,
+  QualityFullPlan,
   QualityPlan,
   QualityProfile,
   QualityRun,
@@ -35,6 +36,7 @@ const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".
 const DEFAULT_PYTHON_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3"];
 const DEFAULT_CRAPPER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "crapper", "crapper");
 const DEFAULT_DRYER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "dryer", "dryer");
+const DEFAULT_MUTATOR_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "mutator", "mutator");
 const PYTHON_FAST_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
   { kind: "tool", tool: "python" },
   { kind: "tool", tool: "ruff" },
@@ -81,6 +83,7 @@ export interface PythonQualityProfileOptions {
   trustedPythonExecutable?: string;
   trustedCrapperExecutable?: string;
   trustedDryerExecutable?: string;
+  trustedMutatorExecutable?: string;
 }
 
 interface PythonFiles {
@@ -156,6 +159,7 @@ export class PythonQualityProfile implements QualityProfile {
   readonly #pythonCandidates: string[];
   readonly #crapper: string;
   readonly #dryer: string;
+  readonly #mutator: string;
 
   constructor(projectRoot: string, options: PythonQualityProfileOptions = {}) {
     this.#root = resolve(projectRoot);
@@ -165,6 +169,7 @@ export class PythonQualityProfile implements QualityProfile {
       options.trustedPythonExecutable === undefined ? DEFAULT_PYTHON_PATHS : [resolve(options.trustedPythonExecutable)];
     this.#crapper = resolve(options.trustedCrapperExecutable ?? DEFAULT_CRAPPER_PATH);
     this.#dryer = resolve(options.trustedDryerExecutable ?? DEFAULT_DRYER_PATH);
+    this.#mutator = resolve(options.trustedMutatorExecutable ?? DEFAULT_MUTATOR_PATH);
   }
 
   async prepareFast(): Promise<QualityPlan> {
@@ -214,6 +219,14 @@ export class PythonQualityProfile implements QualityProfile {
   }
 
   async prepareVerify(binding: QualityVerifyBinding): Promise<QualityVerifyPlan> {
+    return await this.#prepareRunner(binding);
+  }
+
+  async prepareFull(binding: QualityVerifyBinding): Promise<QualityFullPlan> {
+    return await this.#prepareRunner(binding, await trustedExecutable(this.#mutator, "Mutator"));
+  }
+
+  async #prepareRunner(binding: QualityVerifyBinding, mutator?: string): Promise<PythonVerifyRunner> {
     const files = await discover(this.#root);
     const python = await this.#pythonPrefix();
     const expectedPrefix = this.#usesProjectEnvironment(python) ? join(this.#root, ".venv") : null;
@@ -222,6 +235,7 @@ export class PythonQualityProfile implements QualityProfile {
       python,
       crapper: await trustedExecutable(this.#crapper, "Crapper"),
       dryer: await trustedExecutable(this.#dryer, "Dryer"),
+      ...(mutator === undefined ? {} : { mutator }),
       sources: files.sources,
       tests: files.tests,
       lint: files.lint,
@@ -252,6 +266,34 @@ export class PythonQualityProfile implements QualityProfile {
     for (let index = 0; index < versions.length; index += 1) {
       if (!versions[index].test(run.commands[index + 1]?.outputExcerpt ?? "")) {
         throw new WorkflowError("INVALID_VERIFY_RECEIPT", `VERIFY tool probe is invalid at step ${index + 1}`);
+      }
+    }
+    await plan.assertEvidence(run);
+  }
+
+  async assertFullEvidence(plan: QualityFullPlan, run: QualityRun): Promise<void> {
+    if (!(plan instanceof PythonVerifyRunner) || !plan.supportsFull) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL evidence was not produced by the Python profile");
+    }
+    if (
+      JSON.stringify(plan.sources) !== JSON.stringify(run.sources) ||
+      JSON.stringify(plan.tests) !== JSON.stringify(run.tests)
+    ) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL source or test targets changed");
+    }
+    assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_FULL_RECEIPT");
+    const versions = [
+      VERSION_PATTERNS[0],
+      VERSION_PATTERNS[1],
+      VERSION_PATTERNS[2],
+      /^Coverage\.py, version\s+\d+/imu,
+      /Usage:\s+crapper/iu,
+      /Usage:\s+dryer/iu,
+      /Usage:\s+mutator/iu,
+    ];
+    for (let index = 0; index < versions.length; index += 1) {
+      if (!versions[index].test(run.commands[index + 1]?.outputExcerpt ?? "")) {
+        throw new WorkflowError("INVALID_FULL_RECEIPT", `FULL tool probe is invalid at step ${index + 1}`);
       }
     }
     await plan.assertEvidence(run);

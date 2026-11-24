@@ -22,7 +22,9 @@ import type {
   QualityCommand,
   QualityCommandRecord,
   QualityCoverageEvidence,
+  QualityFullEvidence,
   QualityMetricEvidence,
+  QualityMutationEvidence,
   QualityPendingEvidence,
   QualityRun,
   QualityVerifyBinding,
@@ -251,6 +253,7 @@ interface PythonVerifyRunnerOptions {
   python: string[];
   crapper: string;
   dryer: string;
+  mutator?: string;
   sources: string[];
   tests: string[];
   lint: string[];
@@ -263,6 +266,15 @@ interface CoverageWorkspace {
   lcov: string;
   artifact: string;
   sha256: string;
+  sourceSha256: Record<string, string>;
+}
+
+interface MutationTotals {
+  killed: number;
+  survived: number;
+  uncovered: number;
+  sites: number;
+  score: number | null;
 }
 
 function command(kind: QualityCommand["kind"], tool: string, value: string[]): QualityCommand {
@@ -284,6 +296,40 @@ function validHash(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
 }
 
+function shellQuote(value: string): string {
+  if (/^[A-Za-z0-9_./:=,@%+-]+$/u.test(value)) return value;
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function mutationTotals(output: string): MutationTotals {
+  const lines = output.split(/\r?\n/u).filter((line) => /^Total\s+/u.test(line));
+  if (lines.length !== 1) {
+    throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator returned no unique Total evidence");
+  }
+  const match = lines[0].match(/\s(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(n\/a|\d+(?:\.\d+)?)%?\s*$/u);
+  if (match === null) throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator Total evidence is malformed");
+  const [, killedRaw, survivedRaw, uncoveredRaw, sitesRaw, scoreRaw] = match;
+  const killed = Number(killedRaw);
+  const survived = Number(survivedRaw);
+  const uncovered = Number(uncoveredRaw);
+  const sites = Number(sitesRaw);
+  const processed = killed + survived;
+  const score = scoreRaw === "n/a" ? null : Number(scoreRaw) / 100;
+  const expected = processed === 0 ? null : killed / processed;
+  if (
+    ![killed, survived, uncovered, sites].every(Number.isSafeInteger) ||
+    killed < 0 ||
+    survived < 0 ||
+    uncovered < 0 ||
+    sites < 0 ||
+    sites !== processed + uncovered ||
+    (expected === null ? score !== null : score === null || Math.abs(score - expected) > 0.0005)
+  ) {
+    throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator counts or score are contradictory");
+  }
+  return { killed, survived, uncovered, sites, score };
+}
+
 export class PythonVerifyRunner implements QualityVerifyPlan {
   readonly sources: string[];
   readonly tests: string[];
@@ -291,6 +337,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
   #coverage: QualityCoverageEvidence | null = null;
   #crapper: QualityMetricEvidence | null = null;
   #dryer: QualityMetricEvidence | null = null;
+  #mutation: QualityMutationEvidence | null = null;
   #wheel: QualityWheelResult = {
     applicable: null,
     status: "not_run",
@@ -311,12 +358,17 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       : null;
   }
 
+  get supportsFull(): boolean {
+    return this.#options.mutator !== undefined;
+  }
+
   async assertEvidence(run: QualityRun): Promise<void> {
     this.#assertCommandJournal(run);
+    const code = run.level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT";
     const runKey = createHash("sha256").update(run.id).digest("hex");
     const expectedArtifact = `target/coverage/python/runs/${runKey}/lcov.info`;
     if (run.coverage?.artifact !== expectedArtifact) {
-      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY coverage artifact is not bound to its run");
+      throw new WorkflowError(code, `${run.level.toUpperCase()} coverage artifact is not bound to its run`);
     }
     const artifact = join(this.#options.root, ...expectedArtifact.split("/"));
     try {
@@ -324,13 +376,37 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       if (!metadata.isFile() || metadata.isSymbolicLink() || (await realpath(artifact)) !== artifact)
         throw new Error("unsafe");
     } catch (error) {
-      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "Published VERIFY LCOV is missing or unsafe", undefined, error);
+      throw new WorkflowError(code, `Published ${run.level.toUpperCase()} LCOV is missing or unsafe`, undefined, error);
     }
     const sha256 = createHash("sha256")
       .update(await readFile(artifact))
       .digest("hex");
     if (sha256 !== run.coverage.sha256) {
-      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "Published VERIFY LCOV does not match its receipt");
+      throw new WorkflowError(code, `Published ${run.level.toUpperCase()} LCOV does not match its receipt`);
+    }
+    if (run.level === "full") this.#assertMutationReceipt(run);
+  }
+
+  #assertMutationReceipt(run: QualityRun): void {
+    const record = run.commands.find(({ kind, tool }) => kind === "check" && tool === "mutator");
+    if (
+      record === undefined ||
+      run.mutation?.status !== "verified" ||
+      record.outputSha256 !== run.mutation.outputSha256
+    ) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL Mutator command is not bound to Mutation Evidence");
+    }
+    const totals = mutationTotals(record.outputExcerpt);
+    const processed = totals.killed + totals.survived;
+    if (
+      totals.score === null ||
+      run.mutation.processed !== processed ||
+      run.mutation.killed !== totals.killed ||
+      run.mutation.survived !== totals.survived ||
+      run.mutation.uncovered !== totals.uncovered ||
+      Math.abs(run.mutation.score - totals.score) > 0.0005
+    ) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL Mutation Evidence differs from Mutator output");
     }
   }
 
@@ -339,19 +415,24 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       coverage: this.#coverage === null ? null : structuredClone(this.#coverage),
       crapper: this.#crapper === null ? null : { ...this.#crapper },
       dryer: this.#dryer === null ? null : { ...this.#dryer },
+      mutation: this.#mutation === null ? null : { ...this.#mutation },
       wheel: structuredClone(this.#wheel),
     };
   }
 
   #assertCommandJournal(run: QualityRun): void {
     const commands = run.commands;
-    const configArgument = commands[10]?.command.find((value) => value.startsWith("--cov-config="));
-    if (configArgument === undefined) this.#invalidCommand(11);
+    const full = run.level === "full";
+    const coverageIndex = full ? 11 : 10;
+    const configArgument = commands[coverageIndex]?.command.find((value) => value.startsWith("--cov-config="));
+    if (configArgument === undefined) this.#invalidCommand(coverageIndex + 1, run.level);
     const config = configArgument.slice("--cov-config=".length);
     const scratch = dirname(config);
     const runKey = createHash("sha256").update(run.id).digest("hex");
     const target = join(this.#options.root, "target", "coverage", "python");
-    if (dirname(scratch) !== target || !basename(scratch).startsWith(`.verify-${runKey}-`)) this.#invalidCommand(11);
+    if (dirname(scratch) !== target || !basename(scratch).startsWith(`.verify-${runKey}-`)) {
+      this.#invalidCommand(coverageIndex + 1, run.level);
+    }
     const data = join(scratch, ".coverage");
     const lcov = join(scratch, "target", "coverage", "python", "lcov.info");
     const module = (name: string, ...args: string[]) => [...this.#options.python, "-m", name, ...args];
@@ -363,6 +444,9 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       command("tool", "coverage", module("coverage", "--version")),
       command("tool", "crapper", [this.#options.crapper, "--help"]),
       command("tool", "dryer", [this.#options.dryer, "--help"]),
+      ...(full && this.#options.mutator !== undefined
+        ? [command("tool", "mutator", [this.#options.mutator, "--help"])]
+        : []),
       command("check", "ruff-check", module("ruff", "check", "--", ...this.#options.lint)),
       command("check", "ruff-format", module("ruff", "format", "--check", "--", ...this.#options.lint)),
       command("check", "mypy", module("mypy", "--", ...this.sources)),
@@ -393,6 +477,22 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         ...this.sources,
       ]),
       command("check", "dryer", [this.#options.dryer, "--threshold", "0.8", ...this.sources]),
+      ...(full && this.#options.mutator !== undefined
+        ? [
+            command("check", "mutator", [
+              this.#options.mutator,
+              "--root",
+              scratch,
+              "--use-existing-coverage",
+              "--mutate-all",
+              "--test-command",
+              this.#mutationTestCommand(),
+              "--max-workers",
+              "2",
+              ...this.sources,
+            ]),
+          ]
+        : []),
       command("check", "wheel-applicability", [
         ...this.#options.python,
         "-I",
@@ -402,21 +502,21 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       ]),
     ];
     for (let index = 0; index < expected.length; index += 1)
-      this.#assertCommand(commands[index], expected[index], index);
+      this.#assertCommand(commands[index], expected[index], index, run.level);
     if (run.wheel.status === "verified") this.#assertWheelCommands(run, expected.length);
   }
 
   #assertWheelCommands(run: QualityRun, offset: number): void {
     if (run.wheel.status !== "verified" || run.wheel.artifact === undefined || run.wheel.imports === undefined) return;
     const build = run.commands[offset]?.command;
-    if (build === undefined) this.#invalidCommand(offset + 1);
+    if (build === undefined) this.#invalidCommand(offset + 1, run.level);
     const uv = basename(this.#options.python[0] ?? "") === "uv";
     const distIndex = build.indexOf(uv ? "--out-dir" : "--wheel-dir");
-    if (distIndex < 0 || build[distIndex + 1] === undefined) this.#invalidCommand(offset + 1);
+    if (distIndex < 0 || build[distIndex + 1] === undefined) this.#invalidCommand(offset + 1, run.level);
     const dist = build[distIndex + 1];
     const scratch = dirname(dist);
     if (dirname(scratch) !== tmpdir() || !basename(scratch).startsWith("agentic-wheel-"))
-      this.#invalidCommand(offset + 1);
+      this.#invalidCommand(offset + 1, run.level);
     const site = join(scratch, "site");
     const source = join(scratch, "source");
     const wheel = join(dist, run.wheel.artifact);
@@ -473,11 +573,16 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       ]),
     ];
     for (let index = 0; index < expected.length; index += 1) {
-      this.#assertCommand(run.commands[offset + index], expected[index], offset + index);
+      this.#assertCommand(run.commands[offset + index], expected[index], offset + index, run.level);
     }
   }
 
-  #assertCommand(actual: QualityCommandRecord | undefined, expected: QualityCommand, index: number): void {
+  #assertCommand(
+    actual: QualityCommandRecord | undefined,
+    expected: QualityCommand,
+    index: number,
+    level: QualityRun["level"],
+  ): void {
     if (
       actual === undefined ||
       actual.kind !== expected.kind ||
@@ -485,31 +590,61 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       actual.command.length !== expected.command.length ||
       actual.command.some((value, part) => value !== expected.command[part])
     ) {
-      this.#invalidCommand(index + 1);
+      this.#invalidCommand(index + 1, level);
     }
   }
 
-  #invalidCommand(step: number): never {
-    throw new WorkflowError("INVALID_VERIFY_RECEIPT", `VERIFY command argv differs at step ${step}`);
+  #invalidCommand(step: number, level: QualityRun["level"] = "verify"): never {
+    throw new WorkflowError(
+      level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT",
+      `${level.toUpperCase()} command argv differs at step ${step}`,
+    );
   }
 
   async execute(journal: CommandJournal): Promise<QualityVerifyEvidence> {
-    await this.#probeTools(journal);
+    return await this.#execute(journal, false);
+  }
+
+  async executeFull(journal: CommandJournal): Promise<QualityFullEvidence> {
+    if (this.#options.mutator === undefined) {
+      throw new WorkflowError("FULL_NOT_SUPPORTED", "Mutator is not configured for this Python profile");
+    }
+    return (await this.#execute(journal, true)) as QualityFullEvidence;
+  }
+
+  async #execute(journal: CommandJournal, full: boolean): Promise<QualityVerifyEvidence | QualityFullEvidence> {
+    await this.#probeTools(journal, full);
     await this.#staticChecks(journal);
     const coverage = await this.#coverageChecks(journal);
     try {
       await this.#metricChecks(journal, coverage);
+      if (full) await this.#mutationCheck(journal, coverage);
       await this.#publishCoverage(coverage);
       await this.#wheelChecks(journal);
-      if (this.#coverage === null || this.#crapper === null || this.#dryer === null) {
-        throw new WorkflowError("INCOMPLETE_VERIFY_EVIDENCE", "VERIFY did not produce all mandatory evidence");
+      if (
+        this.#coverage === null ||
+        this.#crapper === null ||
+        this.#dryer === null ||
+        (full && this.#mutation?.status !== "verified")
+      ) {
+        throw new WorkflowError(
+          full ? "INCOMPLETE_FULL_EVIDENCE" : "INCOMPLETE_VERIFY_EVIDENCE",
+          `${full ? "FULL" : "VERIFY"} did not produce all mandatory evidence`,
+        );
       }
-      return {
+      const common: QualityVerifyEvidence = {
         coverage: this.#coverage,
         crapper: this.#crapper,
         dryer: this.#dryer,
         wheel: this.#wheel,
       };
+      if (full) {
+        if (this.#mutation?.status !== "verified") {
+          throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "FULL has no verified Mutation Evidence");
+        }
+        return { ...common, mutation: this.#mutation };
+      }
+      return common;
     } finally {
       await rm(coverage.root, { recursive: true, force: true });
     }
@@ -519,7 +654,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     return [...this.#options.python, "-m", name, ...args];
   }
 
-  async #probeTools(journal: CommandJournal): Promise<void> {
+  async #probeTools(journal: CommandJournal, full: boolean): Promise<void> {
     const probes: Array<[string, string[], RegExp]> = [
       ["python", [...this.#options.python, "-c", this.#options.pythonProbe], /^AGENTIC_PYTHON_PROBE=/mu],
       ["ruff", this.#module("ruff", "--version"), /^ruff\s+\d+/imu],
@@ -528,6 +663,9 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       ["coverage", this.#module("coverage", "--version"), /^Coverage\.py, version\s+\d+/imu],
       ["crapper", [this.#options.crapper, "--help"], /Usage:\s+crapper/iu],
       ["dryer", [this.#options.dryer, "--help"], /Usage:\s+dryer/iu],
+      ...(full && this.#options.mutator !== undefined
+        ? ([["mutator", [this.#options.mutator, "--help"], /Usage:\s+mutator/iu]] as Array<[string, string[], RegExp]>)
+        : []),
     ];
     for (const [tool, value, pattern] of probes) {
       const result = await journal.run(command("tool", tool, value));
@@ -554,11 +692,15 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       const data = join(scratch, ".coverage");
       const candidate = join(scratch, "target", "coverage", "python", "lcov.info");
       const config = join(scratch, "coverage.ini");
+      const sourceSha256: Record<string, string> = {};
       await mkdir(dirname(candidate), { recursive: true });
       for (const source of this.sources) {
         const destination = join(scratch, source);
         await mkdir(dirname(destination), { recursive: true });
         await cp(join(this.#options.root, source), destination, { force: false, errorOnExist: true });
+        sourceSha256[source] = createHash("sha256")
+          .update(await readFile(destination))
+          .digest("hex");
       }
       await writeFile(config, "[run]\npatch =\n    subprocess\n", { encoding: "utf8", mode: 0o600 });
       const env = {
@@ -630,7 +772,13 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         sourceRecords: Number(facts.source_records),
         lineRecords: Number(facts.line_records),
       };
-      return { root: scratch, lcov: candidate, artifact: this.#coverage.artifact, sha256: facts.sha256 };
+      return {
+        root: scratch,
+        lcov: candidate,
+        artifact: this.#coverage.artifact,
+        sha256: facts.sha256,
+        sourceSha256,
+      };
     } catch (error) {
       await rm(scratch, { recursive: true, force: true });
       throw error;
@@ -664,6 +812,123 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       throw new WorkflowError("INVALID_DRYER_OUTPUT", "Dryer returned no recognizable result");
     }
     this.#dryer = { status: "passed", threshold: 0.8, outputSha256: dryer.outputSha256 };
+  }
+
+  #mutationTestCommand(): string {
+    return [...this.#options.python, "-m", "pytest", "-q", "--", ...this.tests].map(shellQuote).join(" ");
+  }
+
+  async #mutationCheck(journal: CommandJournal, coverage: CoverageWorkspace): Promise<void> {
+    const mutator = this.#options.mutator;
+    if (mutator === undefined || this.#coverage === null) {
+      throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "Mutator or Coverage Evidence is unavailable");
+    }
+    await this.#assertMutationSources(coverage);
+    await this.#stageMutationWorkspace(coverage.root);
+    const mutatorCommand = command("check", "mutator", [
+      mutator,
+      "--root",
+      coverage.root,
+      "--use-existing-coverage",
+      "--mutate-all",
+      "--test-command",
+      this.#mutationTestCommand(),
+      "--max-workers",
+      "2",
+      ...this.sources,
+    ]);
+    try {
+      const result = await journal.run(mutatorCommand, { cwd: coverage.root, allowFailure: true });
+      if (result.termination !== "exit" || (result.exitCode !== 0 && result.exitCode !== 3)) {
+        throw new WorkflowError("MUTATION_RUN_FAILED", `Mutator failed with exit ${result.exitCode}`);
+      }
+      const totals = mutationTotals(`${result.stdout}\n${result.stderr}`);
+      const processed = totals.killed + totals.survived;
+      if (processed === 0 || totals.score === null) {
+        throw new WorkflowError("NO_EXECUTED_MUTATIONS", "FULL requires at least one executed mutation");
+      }
+      if (result.exitCode === 3 || totals.survived > 0) {
+        throw new WorkflowError("SURVIVING_MUTANTS", `Mutator reported ${totals.survived} surviving mutants`);
+      }
+      if (result.exitCode !== 0 || totals.survived !== 0 || totals.killed !== processed || totals.score !== 1) {
+        throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator exit status and totals are contradictory");
+      }
+      this.#mutation = {
+        status: "verified",
+        runId: this.#options.binding.runId,
+        coverageRunId: this.#coverage.runId,
+        coverageSha256: this.#coverage.sha256,
+        command: [...result.command],
+        exitCode: 0,
+        termination: "exit",
+        outputSha256: result.outputSha256,
+        processed,
+        killed: totals.killed,
+        survived: totals.survived,
+        uncovered: totals.uncovered,
+        score: totals.score,
+        policy: "all_executed_killed",
+      };
+    } catch (error) {
+      // CommandJournal records exit, timeout and cancellation before throwing.
+      // Preserve those observations as audit evidence; they can never confirm FULL.
+      const record = journal.snapshot().findLast(({ kind, tool }) => kind === "check" && tool === "mutator");
+      if (record !== undefined) {
+        let totals: MutationTotals | null = null;
+        try {
+          totals = mutationTotals(record.outputExcerpt);
+        } catch {
+          // Malformed or truncated output has no trustworthy mutation counts.
+        }
+        this.#mutation = {
+          status: "failed",
+          runId: this.#options.binding.runId,
+          coverageRunId: this.#coverage.runId,
+          coverageSha256: this.#coverage.sha256,
+          command: [...record.command],
+          exitCode: record.exitCode,
+          termination: record.termination,
+          outputSha256: record.outputSha256,
+          processed: totals === null ? null : totals.killed + totals.survived,
+          killed: totals?.killed ?? null,
+          survived: totals?.survived ?? null,
+          uncovered: totals?.uncovered ?? null,
+          score: totals?.score ?? null,
+          policy: "all_executed_killed",
+          reason: error instanceof WorkflowError ? error.code : "MUTATION_RUN_FAILED",
+        };
+      }
+      throw error;
+    }
+  }
+
+  async #assertMutationSources(coverage: CoverageWorkspace): Promise<void> {
+    for (const source of this.sources) {
+      const expected = coverage.sourceSha256[source];
+      const live = createHash("sha256")
+        .update(await readFile(join(this.#options.root, source)))
+        .digest("hex");
+      const snapshot = createHash("sha256")
+        .update(await readFile(join(coverage.root, source)))
+        .digest("hex");
+      if (expected === undefined || live !== expected || snapshot !== expected) {
+        throw new WorkflowError("MUTATION_SOURCE_CHANGED", `Python source changed after the FULL snapshot: ${source}`);
+      }
+    }
+  }
+
+  async #stageMutationWorkspace(destination: string): Promise<void> {
+    const sourceSnapshot = new Set(this.sources);
+    for (const entry of await readdir(this.#options.root)) {
+      if (BUILD_EXCLUDED_ENTRIES.has(entry) || entry.endsWith(".egg-info")) continue;
+      const source = join(this.#options.root, entry);
+      await this.#assertNoSymlinks(source);
+      await cp(source, join(destination, entry), {
+        recursive: true,
+        force: true,
+        filter: (path) => !sourceSnapshot.has(relative(this.#options.root, path).split("\\").join("/")),
+      });
+    }
   }
 
   async #publishCoverage(coverage: CoverageWorkspace): Promise<void> {

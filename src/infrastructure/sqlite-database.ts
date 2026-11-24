@@ -10,7 +10,7 @@ import {
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -124,6 +124,12 @@ export class SqliteDatabase {
       this.#validateExistingSchema();
       return;
     }
+    if (version === 5) {
+      this.#migrateQualityV5();
+      this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      this.#validateExistingSchema();
+      return;
+    }
     if (version !== SCHEMA_VERSION) {
       throw new WorkflowError("UNKNOWN_SCHEMA_VERSION", `Unsupported workflow schema version: ${version}`, {
         expected: SCHEMA_VERSION,
@@ -221,7 +227,7 @@ export class SqliteDatabase {
         approval_revision_id TEXT NOT NULL REFERENCES approval_revisions(id),
         spec_sha256 TEXT NOT NULL CHECK (length(spec_sha256) = 64),
         plan_sha256 TEXT NOT NULL CHECK (length(plan_sha256) = 64),
-        level TEXT NOT NULL CHECK (level IN ('fast', 'verify')),
+        level TEXT NOT NULL CHECK (level IN ('fast', 'verify', 'full')),
         owner_id TEXT NOT NULL,
         owner_pid INTEGER NOT NULL CHECK (owner_pid > 0),
         status TEXT NOT NULL CHECK (status IN ('pending', 'passed', 'failed', 'aborted')),
@@ -234,6 +240,7 @@ export class SqliteDatabase {
         coverage_json TEXT NOT NULL,
         crapper_json TEXT NOT NULL,
         dryer_json TEXT NOT NULL,
+        mutation_json TEXT NOT NULL,
         wheel_json TEXT NOT NULL,
         failure TEXT
       );
@@ -255,13 +262,36 @@ export class SqliteDatabase {
         sequence, id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
         level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
         commands_json, sources_json, tests_json, coverage_json, crapper_json, dryer_json,
-        wheel_json, failure
+        mutation_json, wheel_json, failure
       )
       SELECT sequence, id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
         level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
-        commands_json, sources_json, tests_json, 'null', 'null', 'null', wheel_json, failure
+        commands_json, sources_json, tests_json, 'null', 'null', 'null', 'null', wheel_json, failure
       FROM quality_runs_v4;
       DROP TABLE quality_runs_v4;
+    `);
+  }
+
+  #migrateQualityV5(): void {
+    this.#connection.exec(`
+      DROP INDEX quality_runs_history;
+      DROP INDEX quality_runs_binding;
+      ALTER TABLE quality_runs RENAME TO quality_runs_v5;
+    `);
+    this.#createQualitySchema();
+    this.#connection.exec(`
+      INSERT INTO quality_runs(
+        sequence, id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
+        level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
+        commands_json, sources_json, tests_json, coverage_json, crapper_json, dryer_json,
+        mutation_json, wheel_json, failure
+      )
+      SELECT sequence, id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
+        level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
+        commands_json, sources_json, tests_json, coverage_json, crapper_json, dryer_json,
+        'null', wheel_json, failure
+      FROM quality_runs_v5;
+      DROP TABLE quality_runs_v5;
     `);
   }
 
@@ -299,7 +329,7 @@ export class SqliteDatabase {
       output_excerpt, termination, duration_ms, failure FROM tdd_operations LIMIT 1`).all();
     this.query(`SELECT id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
       level, owner_id, owner_pid, status, fingerprint, started_at, completed_at, commands_json,
-      sources_json, tests_json, coverage_json, crapper_json, dryer_json, wheel_json, failure
+      sources_json, tests_json, coverage_json, crapper_json, dryer_json, mutation_json, wheel_json, failure
       FROM quality_runs LIMIT 1`).all();
   }
 

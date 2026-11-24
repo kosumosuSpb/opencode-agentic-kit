@@ -4,6 +4,7 @@ import type {
   QualityCoverageEvidence,
   QualityLevel,
   QualityMetricEvidence,
+  QualityMutationEvidence,
   QualityRepository,
   QualityRun,
   QualityRunStatus,
@@ -35,6 +36,7 @@ interface SqlQualityRun {
   coverageJson: string;
   crapperJson: string;
   dryerJson: string;
+  mutationJson: string;
   wheelJson: string;
   failure: string | null;
 }
@@ -117,6 +119,56 @@ function parseMetric(value: string, runId: string, field: string): QualityMetric
   }
 }
 
+function parseMutation(value: string, runId: string): QualityMutationEvidence | null {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null) return null;
+    if (typeof parsed !== "object" || parsed === null) throw new Error("invalid");
+    const evidence = parsed as Record<string, unknown>;
+    if (evidence.status !== "verified" && evidence.status !== "failed") throw new Error("invalid");
+    if (evidence.status === "failed") {
+      const validCount = (value: unknown): boolean =>
+        value === null || (Number.isSafeInteger(value) && (value as number) >= 0);
+      if (
+        evidence.runId !== runId ||
+        evidence.coverageRunId !== runId ||
+        typeof evidence.coverageSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(evidence.coverageSha256) ||
+        !Array.isArray(evidence.command) ||
+        evidence.command.length === 0 ||
+        !evidence.command.every((part: unknown) => typeof part === "string" && part.length > 0) ||
+        (evidence.exitCode !== null && !Number.isSafeInteger(evidence.exitCode)) ||
+        !["exit", "signal", "timeout", "cancelled", "spawn-error"].includes(String(evidence.termination)) ||
+        typeof evidence.outputSha256 !== "string" ||
+        !/^[0-9a-f]{64}$/u.test(evidence.outputSha256) ||
+        evidence.policy !== "all_executed_killed" ||
+        typeof evidence.reason !== "string" ||
+        evidence.reason.length === 0 ||
+        !validCount(evidence.processed) ||
+        !validCount(evidence.killed) ||
+        !validCount(evidence.survived) ||
+        !validCount(evidence.uncovered) ||
+        (evidence.score !== null && (typeof evidence.score !== "number" || evidence.score < 0 || evidence.score > 1))
+      ) {
+        throw new Error("invalid");
+      }
+      const counts = [evidence.processed, evidence.killed, evidence.survived, evidence.uncovered];
+      if (counts.some((item) => item === null) !== counts.every((item) => item === null)) {
+        throw new Error("partial mutation counts");
+      }
+      if (
+        evidence.processed !== null &&
+        evidence.processed !== (evidence.killed as number) + (evidence.survived as number)
+      ) {
+        throw new Error("contradictory mutation counts");
+      }
+    }
+    return parsed as QualityMutationEvidence;
+  } catch (error) {
+    throw new WorkflowError("INVALID_STATE", "Stored Quality Mutation Evidence is corrupt", { runId }, error);
+  }
+}
+
 export class SqliteQualityRepository implements QualityRepository {
   readonly database: SqliteDatabase;
   readonly #tasks: SqliteTaskRepository;
@@ -163,9 +215,9 @@ export class SqliteQualityRepository implements QualityRepository {
         `INSERT INTO quality_runs(id, project_id, task_id, approval_revision_id, spec_sha256,
           plan_sha256, level, owner_id, owner_pid, status, fingerprint, started_at, completed_at,
           commands_json, sources_json, tests_json, coverage_json, crapper_json, dryer_json,
-          wheel_json, failure)
+          mutation_json, wheel_json, failure)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, '[]', '[]', '[]',
-            'null', 'null', 'null', ?, NULL)`,
+            'null', 'null', 'null', 'null', ?, NULL)`,
         run.id,
         run.projectId,
         run.taskId,
@@ -205,7 +257,7 @@ export class SqliteQualityRepository implements QualityRepository {
           this.database.execute(
             `UPDATE quality_runs SET status = 'aborted', completed_at = ?, commands_json = ?,
               sources_json = ?, tests_json = ?, coverage_json = ?, crapper_json = ?, dryer_json = ?,
-              wheel_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
+              mutation_json = ?, wheel_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
             run.completedAt,
             JSON.stringify(run.commands),
             JSON.stringify(run.sources),
@@ -213,6 +265,7 @@ export class SqliteQualityRepository implements QualityRepository {
             JSON.stringify(run.coverage),
             JSON.stringify(run.crapper),
             JSON.stringify(run.dryer),
+            JSON.stringify(run.mutation),
             JSON.stringify(run.wheel),
             "QUALITY_RUN_SUPERSEDED: a newer run exists",
             run.id,
@@ -223,7 +276,7 @@ export class SqliteQualityRepository implements QualityRepository {
       this.database.execute(
         `UPDATE quality_runs SET status = ?, completed_at = ?, commands_json = ?, sources_json = ?,
           tests_json = ?, coverage_json = ?, crapper_json = ?, dryer_json = ?, wheel_json = ?,
-          failure = ? WHERE id = ? AND status = 'pending'`,
+          mutation_json = ?, failure = ? WHERE id = ? AND status = 'pending'`,
         run.status,
         run.completedAt,
         JSON.stringify(run.commands),
@@ -233,6 +286,7 @@ export class SqliteQualityRepository implements QualityRepository {
         JSON.stringify(run.crapper),
         JSON.stringify(run.dryer),
         JSON.stringify(run.wheel),
+        JSON.stringify(run.mutation),
         run.failure ?? null,
         run.id,
       );
@@ -288,7 +342,7 @@ export class SqliteQualityRepository implements QualityRepository {
       status, fingerprint, started_at AS startedAt, completed_at AS completedAt,
       commands_json AS commandsJson, sources_json AS sourcesJson, tests_json AS testsJson,
       coverage_json AS coverageJson, crapper_json AS crapperJson, dryer_json AS dryerJson,
-      wheel_json AS wheelJson, failure FROM quality_runs`;
+      mutation_json AS mutationJson, wheel_json AS wheelJson, failure FROM quality_runs`;
   }
 
   #map(row: SqlQualityRun): QualityRun {
@@ -312,6 +366,7 @@ export class SqliteQualityRepository implements QualityRepository {
       coverage: parseCoverage(row.coverageJson, row.id),
       crapper: parseMetric(row.crapperJson, row.id, "Crapper"),
       dryer: parseMetric(row.dryerJson, row.id, "Dryer"),
+      mutation: parseMutation(row.mutationJson, row.id),
       wheel: parseWheel(row.wheelJson, row.id),
       ...(row.failure === null ? {} : { failure: row.failure }),
     };
