@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import http.server
 import json
@@ -50,6 +51,16 @@ def project_id(root: Path) -> str:
 
 def database_path(state_root: Path, project: Path) -> Path:
     return state_root / "projects" / project_id(project) / "workflow.sqlite3"
+
+
+@contextmanager
+def sqlite_connection(path: Path):
+    connection = sqlite3.connect(path)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def prepared_quality_tools(root: Path) -> tuple[Path, Path, Path]:
@@ -295,19 +306,17 @@ class OpenCodeServer:
         return result["output"]
 
     def close(self) -> None:
-        subprocess.run(
-            [str(OPENCODE), "service", "stop"],
-            cwd=ROOT,
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        if self.process.poll() is None:
-            self.process.terminate()
-            self.process.wait(timeout=5)
-        self._close_logs()
-        self._temporary.cleanup()
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        finally:
+            self._close_logs()
+            self._temporary.cleanup()
 
 
 class FoundationRuntimeTests(unittest.TestCase):
@@ -351,7 +360,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "transaction", self.request(action="async", taskId="async", captureErrors=True)
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
 
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
@@ -487,7 +496,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 database = database_path(self.state, self.project)
                 while time.monotonic() < deadline:
                     try:
-                        with sqlite3.connect(database) as connection:
+                        with sqlite_connection(database) as connection:
                             pending = connection.execute(
                                 "SELECT COUNT(*) FROM approval_revisions WHERE status = 'pending'"
                             ).fetchone()[0]
@@ -536,7 +545,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             second.close()
         status = self.server.rpc("approvalStatus", self.request())
         self.assertEqual(len(status["history"]), 1)
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT COUNT(*) FROM approval_revisions WHERE status = 'pending'"
@@ -592,7 +601,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(recovered_full["status"], "passed")
         self.assertEqual(recovered_full["level"], "full")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT status, failure FROM quality_runs WHERE id = 'crashed-quality-run'"
@@ -661,13 +670,13 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("recoverQualityReservation", self.request(mode="verify"))
         path = database_path(self.state, self.project)
         tables = ("metadata", "tasks", "active_task", "approval_revisions", "tdd_operations", "quality_runs")
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             before = {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
             database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("PRAGMA user_version = 6")
         self.server.rpc("storageInfo", self.request())
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
@@ -682,12 +691,12 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.server.rpc("reviewReservation", self.request(taskId="v7-review", action=action))
         path = database_path(self.state, self.project)
         tables = ("metadata", "tasks", "active_task", "approval_revisions", "tdd_operations", "quality_runs", "review_runs")
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             before = {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
             database.execute("DROP TABLE acceptance_receipts")
             database.execute("PRAGMA user_version = 7")
         self.server.rpc("storageInfo", self.request())
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(database.execute("SELECT count(*) FROM acceptance_receipts").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
@@ -739,7 +748,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         foundation_a_state = self.base / "foundation-a-state"
         foundation_a_db = database_path(foundation_a_state, self.project)
         foundation_a_db.parent.mkdir(parents=True)
-        with sqlite3.connect(foundation_a_db) as database:
+        with sqlite_connection(foundation_a_db) as database:
             database.executescript(
                 """
                 CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -770,7 +779,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_a_state))
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
-        with sqlite3.connect(foundation_a_db) as database:
+        with sqlite_connection(foundation_a_db) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
@@ -799,7 +808,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         foundation_b_db = database_path(foundation_b_state, self.project)
-        with sqlite3.connect(foundation_b_db) as database:
+        with sqlite_connection(foundation_b_db) as database:
             database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE tdd_operations")
@@ -808,7 +817,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc(
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
-        with sqlite3.connect(foundation_b_db) as database:
+        with sqlite_connection(foundation_b_db) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
@@ -821,13 +830,13 @@ class FoundationRuntimeTests(unittest.TestCase):
         quality_state = self.base / "quality-migration-state"
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         quality_db = database_path(quality_state, self.project)
-        with sqlite3.connect(quality_db) as database:
+        with sqlite_connection(quality_db) as database:
             database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("DROP TABLE quality_runs")
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
-        with sqlite3.connect(quality_db) as database:
+        with sqlite_connection(quality_db) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
@@ -866,7 +875,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "applicable": None, "status": "not_run",
             "reason": "FAST does not run wheel verification",
         })
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             database.executescript(
                 """
                 DROP TABLE acceptance_receipts;
@@ -929,7 +938,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
@@ -947,7 +956,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("approve", request)
         recovered = self.server.rpc("recoverQualityReservation", request)
         path = database_path(state, self.project)
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             database.execute("DROP TABLE acceptance_receipts")
             database.execute("DROP TABLE review_runs")
             database.execute("ALTER TABLE quality_runs DROP COLUMN mutation_json")
@@ -955,7 +964,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         self.server.rpc("storageInfo", request)
 
-        with sqlite3.connect(path) as database:
+        with sqlite_connection(path) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 database.execute(
@@ -1082,7 +1091,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             ),
         )
         self.assertEqual(recovered["status"], "completed")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             recovered_rows = database.execute(
                 "SELECT status FROM tdd_operations WHERE cycle_id = 'recovered' ORDER BY sequence"
             ).fetchall()
@@ -1122,7 +1131,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             switched = recording.result()
         self.assertEqual(switched["error"]["code"], "TDD_APPROVAL_CHANGED")
         self.assertNotEqual(replacement["revisionId"], old_revision)
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT COUNT(*) FROM tdd_operations WHERE approval_revision_id = ?",
@@ -1194,7 +1203,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.server.rpc("createTask", self.request(taskId="other-task"))
             switched = recording.result()
         self.assertEqual(switched["error"]["code"], "TDD_TASK_CHANGED")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT status FROM tdd_operations WHERE cycle_id = 'task-switch'"
@@ -1224,7 +1233,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             ),
         )
         self.assertEqual(rejected["error"]["code"], "TDD_RED_RUNNER_ERROR")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             aborted = database.execute(
                 "SELECT status, exit_code, termination, output_excerpt "
                 "FROM tdd_operations WHERE cycle_id = 'import-error'"
@@ -1262,7 +1271,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             ),
         )
         self.assertEqual(denied["error"]["code"], "TDD_COMMAND_DENIED")
-        with sqlite3.connect(database_path(self.state, self.project)) as database:
+        with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT COUNT(*) FROM tdd_operations WHERE cycle_id = 'fake-uv'"
@@ -1283,7 +1292,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         database_path_value = database_path(self.state, self.project)
         while time.monotonic() < deadline:
             try:
-                with sqlite3.connect(database_path_value) as database:
+                with sqlite_connection(database_path_value) as database:
                     status = database.execute(
                         "SELECT status FROM tdd_operations WHERE cycle_id = ? ORDER BY sequence DESC",
                         (cycle_id,),
@@ -1516,7 +1525,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
             approve_with_human_reply("", "reject")
             command_state = production.state_home / "opencode-agentic-kit" / "v0.9"
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(),
                     (0,),
@@ -1531,7 +1540,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ),
                 expect_failure=True,
             )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(),
                     (0,),
@@ -1606,7 +1615,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertIn("FAST READY: CURRENT", serialized)
             self.assertTrue((self.project / "specs/tasks/alpha/approved.md").is_file())
 
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute("SELECT id FROM tasks ORDER BY id").fetchall(),
                     [("alpha",), ("beta",)],
@@ -1691,7 +1700,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     older.result(timeout=15)
 
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute(
                         "SELECT status FROM quality_runs ORDER BY sequence DESC LIMIT 2"
@@ -1774,7 +1783,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "review", "text": ""}), timeout=90,
             )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 native_review = database.execute(
                     "SELECT id, session_id, status, result_json, quality_run_id FROM review_runs "
                     "ORDER BY sequence DESC LIMIT 1"
@@ -1814,7 +1823,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("QUALITY GATE FULL: PASS", serialized)
             self.assertIn("FULL READY: CURRENT", serialized)
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 full = database.execute(
                     "SELECT commands_json, mutation_json FROM quality_runs "
                     "WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
@@ -1839,7 +1848,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "--data", json.dumps({"name": "gate", "text": "full"}),
                 timeout=20,
             )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 verify = database.execute(
                     "SELECT status, commands_json, coverage_json, crapper_json, dryer_json, wheel_json "
                     "FROM quality_runs WHERE level = 'verify' ORDER BY sequence DESC LIMIT 1"
@@ -1863,7 +1872,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "session.command", "--param", f"sessionID={session_id}",
                     "--data", json.dumps({"name": "ready", "text": "verify"}),
                 )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 database.execute(
                     "UPDATE quality_runs SET commands_json = ? WHERE level = 'verify'",
                     (original_commands,),
@@ -1893,13 +1902,13 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "session.command", "--param", f"sessionID={session_id}",
                     "--data", json.dumps({"name": "review", "text": ""}), timeout=90,
                 )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 failed_review = database.execute(
                     "SELECT status, result_json FROM review_runs ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
             self.assertEqual(failed_review, ("aborted", None))
 
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 latest = database.execute(
                     "SELECT coverage_json FROM quality_runs WHERE level = 'verify' "
                     "ORDER BY sequence DESC LIMIT 1"
@@ -1916,7 +1925,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "--data", json.dumps({"name": "gate", "text": "verify"}),
                 timeout=20,
             )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 database.execute(
                     "UPDATE quality_runs SET wheel_json = ? WHERE id = "
                     "(SELECT id FROM quality_runs WHERE level = 'verify' "
@@ -1970,7 +1979,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
                 with self.assertRaises(subprocess.CalledProcessError):
                     older_verify.result(timeout=20)
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
                     database.execute(
                         "SELECT status FROM quality_runs WHERE level = 'verify' "
@@ -1999,7 +2008,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "--data", json.dumps({"name": "gate", "text": "full"}),
                     timeout=20,
                 )
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 failed_full = database.execute(
                     "SELECT status, mutation_json FROM quality_runs WHERE level = 'full' "
                     "ORDER BY sequence DESC LIMIT 1"
@@ -2044,7 +2053,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
 
             def completion():
-                with sqlite3.connect(database_path(command_state, self.project)) as database:
+                with sqlite_connection(database_path(command_state, self.project)) as database:
                     return (
                         database.execute("SELECT completed_at FROM tasks WHERE id = 'alpha'").fetchone()[0],
                         database.execute("SELECT count(*) FROM acceptance_receipts").fetchone()[0],
@@ -2062,7 +2071,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             model.mode = "pass"
             workflow("finalize")
             self.assertEqual(completion(), (None, 0))
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 final_review = database.execute(
                     "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
@@ -2091,7 +2100,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 workflow("accept")
             workflow("finalize")
             self.assertEqual(completion(), (None, 0))
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 final_review = database.execute(
                     "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
@@ -2099,7 +2108,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             accepted_at, count = completion()
             self.assertIsNotNone(accepted_at)
             self.assertEqual(count, 1)
-            with sqlite3.connect(database_path(command_state, self.project)) as database:
+            with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(database.execute(
                     "SELECT task_id, review_id, quality_run_id, accepted_at, session_id FROM acceptance_receipts"
                 ).fetchone(), ("alpha", final_review[0], final_review[1], accepted_at, session_id))
