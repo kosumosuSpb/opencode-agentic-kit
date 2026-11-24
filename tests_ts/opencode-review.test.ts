@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { Plugin } from "@opencode/plugin";
+import type { ReviewContext, ReviewRecord } from "../src/core/review.ts";
+import { OpenCodeReview } from "../src/infrastructure/opencode-review.ts";
+import { REVIEW_FILES, REVIEW_READ, REVIEW_SUBMIT } from "../src/infrastructure/review-session.ts";
+
+type SessionContext = Parameters<Parameters<Plugin.Context["session"]["hook"]>[1]>[0];
+
+test("OpenCode adapter filters tool exposure and requires successful matching transcript", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ak-native-review-")));
+  try {
+    execFileSync("git", ["init", "-q", root]);
+    await writeFile(join(root, "source.py"), "VALUE = 1\n");
+    const hooks = new Map<string, (value: unknown) => Promise<void>>();
+    const tools = new Map<string, { execute: (input: unknown, context: unknown) => Promise<unknown> }>();
+    const registration = { dispose: async () => {} };
+    const hook = async (name: string, callback: (value: unknown) => Promise<void>) => {
+      hooks.set(name, callback);
+      return registration;
+    };
+    const model: { id: string; providerID: string; variant?: string } = { id: "fixture", providerID: "fixture" };
+    let sessionModel = { ...model, variant: "default" };
+    let transcriptModel = { ...sessionModel };
+    const agent = { id: "reviewer", mode: "primary", model };
+    const output = { verdict: "pass", summary: "fixture", findings: [], criteria: [] };
+    let session: Record<string, unknown> = {};
+    let promptId = "";
+    let failed = false;
+    const call = { messageID: "message", id: "call", signal: new AbortController().signal };
+    const ctx = {
+      agent: { get: async () => ({ data: agent }) },
+      permission: { hook },
+      tool: {
+        hook,
+        transform: async (transform: (editor: unknown) => void) => {
+          transform({
+            add: (tool: { name: string; execute: (input: unknown, context: unknown) => Promise<unknown> }) =>
+              tools.set(tool.name, tool),
+          });
+          return registration;
+        },
+      },
+      session: {
+        hook,
+        get: async ({ sessionID }: { sessionID: string }) => (sessionID === session.id ? session : { id: sessionID }),
+        create: async (input: Record<string, unknown>) => {
+          session = { ...input, model: sessionModel, outcome: "succeeded", time: { idle: 2 } };
+          return session;
+        },
+        prompt: async (input: { sessionID: string; id: string }) => {
+          promptId = input.id;
+          await hooks.get("prompt")?.({ sessionID: input.sessionID, messageID: input.id });
+          const context = {
+            sessionID: input.sessionID,
+            tools: { shell: {}, mcp_write: {}, [REVIEW_FILES]: {}, [REVIEW_READ]: {}, [REVIEW_SUBMIT]: {} },
+          };
+          await hooks.get("context")?.(context);
+          assert.deepEqual(Object.keys(context.tools), [REVIEW_FILES, REVIEW_READ, REVIEW_SUBMIT]);
+          const permission = { sessionID: input.sessionID, action: "shell", effect: "allow" };
+          await hooks.get("evaluate")?.(permission);
+          assert.equal(permission.effect, "deny");
+          await assert.rejects(
+            hooks.get("execute.before")?.({ sessionID: input.sessionID, tool: "shell" }) ?? Promise.resolve(),
+          );
+          const tool = tools.get(REVIEW_SUBMIT);
+          assert.ok(tool);
+          await assert.rejects(tool.execute(output, { ...call, sessionID: "developer" }));
+          await tool.execute(output, { ...call, sessionID: input.sessionID });
+          return { id: input.id };
+        },
+        wait: async () => {
+          if (failed) session.outcome = "interrupted";
+        },
+        context: async () => [
+          { type: "user", id: promptId },
+          {
+            type: "assistant",
+            id: call.messageID,
+            agent: agent.id,
+            model: transcriptModel,
+            time: { created: 1 },
+            content: [{ type: "tool", name: REVIEW_SUBMIT, id: call.id, state: { status: "completed" } }],
+          },
+          {
+            type: "assistant",
+            agent: agent.id,
+            model: transcriptModel,
+            time: { created: 2, completed: 3 },
+            finish: "stop",
+            content: [],
+          },
+        ],
+        interrupt: async () => {},
+      },
+    } as unknown as Plugin.Context;
+    const adapter = new OpenCodeReview(ctx);
+    const dispose = await adapter.register();
+    const developer = {
+      sessionID: "developer",
+      tools: { shell: {}, [REVIEW_SUBMIT]: {} },
+    } as unknown as SessionContext;
+    await hooks.get("context")?.(developer);
+    assert.deepEqual((developer as unknown as { tools: unknown }).tools, { shell: {} });
+    const context = {
+      binding: { taskId: "task" },
+      criteria: [],
+      tdd: { completed: [], audit: [] },
+    } as unknown as ReviewContext;
+    const record = { id: "review", status: "pending" } as ReviewRecord;
+    let completed = false;
+    let aborted = false;
+    const service = {
+      begin: async () => ({ record, context }),
+      assignSession: () => record,
+      complete: async () => {
+        completed = true;
+        return { ...record, status: "passed" as const };
+      },
+      abort: () => {
+        aborted = true;
+        return record;
+      },
+    };
+    await adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000);
+    assert.ok(completed);
+    await assert.rejects(adapter.assertCommandAllowed(String(session.id)));
+    failed = true;
+    completed = false;
+    await assert.rejects(adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000));
+    assert.ok(aborted);
+    assert.ok(!completed);
+    failed = false;
+    // A default variant is not a wildcard: other models/providers/variants must fail.
+    const defaultModel = { ...model, variant: "default" };
+    for (const changed of [
+      { ...defaultModel, id: "other" },
+      { ...defaultModel, providerID: "other" },
+      { ...defaultModel, variant: "high" },
+    ]) {
+      for (const atSession of [true, false]) {
+        sessionModel = atSession ? changed : defaultModel;
+        transcriptModel = atSession ? defaultModel : changed;
+        completed = false;
+        aborted = false;
+        await assert.rejects(
+          adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000),
+          /REVIEW_RUNTIME|Reviewer/,
+        );
+        assert.ok(aborted);
+        assert.ok(!completed);
+      }
+    }
+    // A configured explicit variant remains mandatory.
+    model.variant = "high";
+    sessionModel = { ...model, variant: "high" };
+    transcriptModel = { ...sessionModel };
+    completed = false;
+    await adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000);
+    assert.ok(completed);
+    transcriptModel = defaultModel;
+    completed = false;
+    aborted = false;
+    await assert.rejects(
+      adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000),
+      /REVIEW_RUNTIME|Reviewer/,
+    );
+    assert.ok(aborted);
+    assert.ok(!completed);
+    await dispose();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

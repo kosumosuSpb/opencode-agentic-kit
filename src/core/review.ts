@@ -141,7 +141,13 @@ export class ReviewService {
   }
 
   /** Called by the trusted adapter after successful completion of the assigned session. */
-  async complete(id: string, sessionId: string, output: unknown): Promise<ReviewRecord> {
+  async complete(
+    id: string,
+    sessionId: string,
+    output: unknown,
+    assertActive: () => void = () => {},
+  ): Promise<ReviewRecord> {
+    assertActive();
     const record = this.#ownedPending(id);
     if (record.sessionId === null || record.sessionId !== sessionId) {
       throw new WorkflowError("REVIEW_SESSION_MISMATCH", "Result must originate in the assigned Review session");
@@ -151,7 +157,10 @@ export class ReviewService {
     const result = validateReviewResult(output, context.criteria);
     const status = { pass: "passed", reject: "rejected", exception: "exception" } as const;
     const next: ReviewRecord = { ...record, result, status: status[result.verdict], completedAt: this.#now() };
-    this.#options.repository.replace(record, next, () => this.#assertCurrent(record));
+    this.#options.repository.replace(record, next, () => {
+      this.#assertCurrent(record);
+      assertActive();
+    });
     return next;
   }
 

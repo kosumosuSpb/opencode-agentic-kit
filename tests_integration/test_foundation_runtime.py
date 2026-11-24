@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -89,6 +91,98 @@ def prepared_quality_tools(root: Path) -> tuple[Path, Path, Path]:
     return crapper, dryer, mutator
 
 
+class ReviewModelServer:
+    """Local Chat Completions fixture; OpenCode still owns all actual model/tool/session execution."""
+
+    def __init__(self) -> None:
+        self.mode = "pass"
+        self.review_requests: list[dict] = []
+        self.tool_names = {
+            "agentic_review_files", "agentic_review_read", "agentic_review_submit",
+        }
+        fixture = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                messages = body.get("messages", [])
+                tools = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
+                calls = [
+                    call["function"]["name"]
+                    for message in messages if message.get("role") == "assistant"
+                    for call in message.get("tool_calls", [])
+                ]
+                name = None
+                arguments = {}
+                if fixture.tool_names & tools:
+                    fixture.review_requests.append(body)
+                    if fixture.mode == "pass":
+                        if "agentic_review_files" not in calls:
+                            name, arguments = "agentic_review_files", {"offset": 0}
+                        elif "agentic_review_read" not in calls:
+                            name, arguments = "agentic_review_read", {"path": "quality_sample.py", "offset": 0}
+                        elif "agentic_review_submit" not in calls:
+                            name = "agentic_review_submit"
+                            arguments = {
+                                "verdict": "pass", "summary": "Runtime fixture conclusion", "findings": [],
+                                "criteria": [{"id": "AC1", "status": "satisfied", "evidence": ["quality_sample.py and VERIFY"]}],
+                            }
+                if name:
+                    delta = {"role": "assistant", "tool_calls": [{
+                        "index": 0, "id": f"call_{name}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)},
+                    }]}
+                    finish = "tool_calls"
+                else:
+                    delta = {"role": "assistant", "content": "Review finished."}
+                    finish = "stop"
+                chunks = [
+                    {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+                    {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}},
+                ]
+                payload = "".join(
+                    "data: " + json.dumps({
+                        "id": "fixture", "object": "chat.completion.chunk", "created": 1,
+                        "model": body.get("model", "review-fixture"), **chunk,
+                    }) + "\n\n" for chunk in chunks
+                ) + "data: [DONE]\n\n"
+                data = payload.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def config(self) -> dict:
+        return {
+            "model": "review-fixture/review-fixture",
+            "agents": {"reviewer": {"mode": "primary", "model": "review-fixture/review-fixture"}},
+            "providers": {"review-fixture": {
+                "name": "Local Review fixture",
+                "package": "@ai-sdk/openai-compatible",
+                "env": ["AGENTIC_TEST_MODEL_KEY"],
+                "settings": {"baseURL": f"http://127.0.0.1:{self.server.server_port}/v1"},
+                "models": {"review-fixture": {
+                    "name": "Review fixture", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+                    "limit": {"context": 128000, "output": 4096},
+                }},
+            }},
+        }
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+
 class OpenCodeServer:
     def __init__(
         self,
@@ -96,6 +190,7 @@ class OpenCodeServer:
         plugins: list[Path] | None = None,
         expected_plugin: str = "agentic-kit-foundation-test-wrapper",
         extra_environment: dict[str, str] | None = None,
+        extra_config: dict | None = None,
     ):
         self._temporary = tempfile.TemporaryDirectory(prefix="ak-foundation-opencode-")
         base = Path(self._temporary.name)
@@ -121,7 +216,7 @@ class OpenCodeServer:
         config = base / "config" / "opencode"
         config.mkdir(parents=True)
         (config / "opencode.json").write_text(
-            json.dumps({"plugins": [str(path) for path in (plugins or [PLUGIN])]}),
+            json.dumps({"plugins": [str(path) for path in (plugins or [PLUGIN])], **(extra_config or {})}),
             encoding="utf-8",
         )
         self.process = subprocess.Popen(
@@ -1255,11 +1350,16 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(other_status, {"activeTask": None, "tasks": []})
 
         crapper, dryer, mutator = prepared_quality_tools(self.base)
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
         production = OpenCodeServer(
             self.project,
             plugins=[ROOT],
             expected_plugin="agentic-kit.workflow.v0.9",
+            extra_config=model.config(),
             extra_environment={
+                "AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key",
+                "AGENTIC_REVIEWER_AGENT": "reviewer",
                 "PATH": "/usr/bin:/bin",
                 "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
                 "AGENTIC_DRYER_EXECUTABLE": str(dryer),
@@ -1643,6 +1743,36 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.server.rpc("reviewLifecycle", {**review_request, "action": "ready"}),
                 review_record,
             )
+            # Native command: real session, real tool dispatch, real Core publication.
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "review", "text": ""}), timeout=90,
+            )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                native_review = database.execute(
+                    "SELECT id, session_id, status, result_json, quality_run_id FROM review_runs "
+                    "ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            self.assertEqual(native_review[2], "passed")
+            self.assertNotEqual(native_review[1], session_id)
+            self.assertNotEqual(native_review[4], review_record["qualityRunId"])
+            self.assertEqual(json.loads(native_review[3])["summary"], "Runtime fixture conclusion")
+            self.assertGreaterEqual(len(model.review_requests), 4)
+            for body in model.review_requests:
+                names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
+                self.assertEqual(names, model.tool_names)
+            reviewer = production.request("session.get", "--param", f"sessionID={native_review[1]}")
+            reviewer = reviewer.get("data", reviewer)
+            self.assertIsNone(reviewer.get("parentID"))
+            self.assertTrue(reviewer["metadata"]["agenticKitReviewer"])
+            for name, text in [("task", "new forbidden"), ("gate", "verify"), ("approve", ""), ("review", "")]:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    production.request(
+                        "session.command", "--param", f"sessionID={native_review[1]}",
+                        "--data", json.dumps({"name": name, "text": text}),
+                    )
+            messages = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+            self.assertIn("REVIEW PASSED", json.dumps(messages))
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "gate", "text": "full"}),
@@ -1731,6 +1861,18 @@ class FoundationRuntimeTests(unittest.TestCase):
                 **review_request, "action": "ready", "captureErrors": True,
             })
             self.assertEqual(stale_review["error"]["code"], "STALE_REVIEW")
+            model.mode = "missing"
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "review", "text": ""}), timeout=90,
+                )
+            with sqlite3.connect(database_path(command_state, self.project)) as database:
+                failed_review = database.execute(
+                    "SELECT status, result_json FROM review_runs ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+            self.assertEqual(failed_review, ("aborted", None))
+
             with sqlite3.connect(database_path(command_state, self.project)) as database:
                 latest = database.execute(
                     "SELECT coverage_json FROM quality_runs WHERE level = 'verify' "

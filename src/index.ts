@@ -4,10 +4,12 @@ import { describeError } from "./core/errors.ts";
 import { fingerprint } from "./core/fingerprint.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
+import { ReviewService } from "./core/review.ts";
 import { TaskService, type TaskStatus } from "./core/tasks.ts";
 import { TDDService } from "./core/tdd.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
+import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
 import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
@@ -96,6 +98,43 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
   });
 }
 
+function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
+  const tasks = new TaskService(project, store);
+  const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
+  const profile = new PythonTestCommandProfile(project.root, {
+    trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
+  });
+  return new TDDService({
+    project,
+    repository: store.tdd,
+    executor: new ProcessExecutor(),
+    resolveCommand: (command) => profile.resolve(command),
+    activeContext: () => {
+      const taskId = tasks.getActiveContext().taskId;
+      if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
+      const baseline = approval.validateCurrent();
+      return { taskId, approvalRevisionId: baseline.revisionId };
+    },
+    fingerprint: () => fingerprint(project.root),
+  });
+}
+
+function reviewService(project: ProjectIdentity, store: SqliteStore, quality: QualityService): ReviewService {
+  const tasks = new TaskService(project, store.tasks);
+  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
+  const tdd = tddService(project, store);
+  return new ReviewService({
+    project,
+    repository: store.reviews,
+    activeContext: () => approval.validateCurrent(),
+    currentApproval: (taskId) => store.approvals.currentApproval(taskId),
+    readyQuality: (level) => (level === "verify" ? quality.readyVerify() : quality.readyFull()),
+    latestQuality: (level) => store.quality.latest(project.id, level),
+    tddEvidence: () => tdd.evidence(),
+    fingerprint: () => fingerprint(project.root),
+  });
+}
+
 async function showResult(ctx: Plugin.Context, sessionID: string, result: string): Promise<void> {
   await ctx.session.synthetic({
     sessionID,
@@ -109,6 +148,8 @@ async function showResult(ctx: Plugin.Context, sessionID: string, result: string
 export default Plugin.define({
   id: "agentic-kit.workflow.v0.9",
   async setup(ctx) {
+    const review = new OpenCodeReview(ctx);
+    const disposeReview = await review.register();
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
       if (evaluation.action !== "agentic.approve") return;
       if (evaluation.effect !== "deny") evaluation.effect = "ask";
@@ -123,6 +164,7 @@ export default Plugin.define({
         name: "task",
         description: "Task management: status, new <id>, use <id>",
         execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
           const project = await currentProject(ctx, sessionID);
           const words = String(prompt?.text ?? "status")
             .trim()
@@ -149,6 +191,7 @@ export default Plugin.define({
         name: "approve",
         description: "Human approval for the active task: /approve [--replace]",
         execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
           const argument = String(prompt?.text ?? "").trim();
           if (argument !== "" && argument !== "--replace") {
             throw new Error("APPROVE_USAGE: /approve | /approve --replace");
@@ -191,27 +234,11 @@ export default Plugin.define({
         name: "tdd",
         description: "Record native TDD evidence: RED, GREEN, or REFACTOR",
         execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
           const project = await currentProject(ctx, sessionID);
           const store = await SqliteStore.open(project.id);
           try {
-            const tasks = new TaskService(project, store);
-            const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
-            const profile = new PythonTestCommandProfile(project.root, {
-              trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
-            });
-            const service = new TDDService({
-              project,
-              repository: store,
-              executor: new ProcessExecutor(),
-              resolveCommand: async (command) => await profile.resolve(command),
-              activeContext: () => {
-                const taskId = tasks.getActiveContext().taskId;
-                if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
-                const baseline = approval.validateCurrent();
-                return { taskId, approvalRevisionId: baseline.revisionId };
-              },
-              fingerprint: async () => await fingerprint(project.root),
-            });
+            const service = tddService(project, store);
             const evidence = await service.record(parseTddCommand(String(prompt?.text ?? "")));
             await showResult(
               ctx,
@@ -235,6 +262,7 @@ export default Plugin.define({
         name: "gate",
         description: "Run a native Quality Gate: /gate fast | /gate verify | /gate full",
         execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
           const level = String(prompt?.text ?? "").trim();
           if (level !== "fast" && level !== "verify" && level !== "full") {
             throw new Error("GATE_USAGE: /gate fast | /gate verify | /gate full");
@@ -258,9 +286,39 @@ export default Plugin.define({
         },
       });
       editor.add({
+        name: "review",
+        description: "Run fresh VERIFY and independent read-only Review",
+        execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
+          if (String(prompt?.text ?? "").trim() !== "") throw new Error("REVIEW_USAGE: /review");
+          const project = await currentProject(ctx, sessionID);
+          const store = await SqliteStore.open(project.id);
+          const cancellation = review.watchCancellation(sessionID);
+          try {
+            const runtime = await review.runtime(project);
+            const quality = qualityService(project, store);
+            await quality.runVerify(cancellation.signal);
+            const result = await review.sessions.run(
+              reviewService(project, store, quality),
+              "verify",
+              runtime,
+              20 * 60_000,
+              cancellation.signal,
+            );
+            await showResult(ctx, sessionID, renderReview(result));
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          } finally {
+            cancellation.close();
+            store.close();
+          }
+        },
+      });
+      editor.add({
         name: "ready",
         description: "Check current native Quality evidence: /ready fast | /ready verify | /ready full",
         execute: async ({ sessionID, prompt }) => {
+          await review.assertCommandAllowed(sessionID);
           const level = String(prompt?.text ?? "").trim();
           if (level !== "fast" && level !== "verify" && level !== "full") {
             throw new Error("READY_USAGE: /ready fast | /ready verify | /ready full");
@@ -287,6 +345,7 @@ export default Plugin.define({
     return async () => {
       await registration.dispose();
       await permissionRegistration.dispose();
+      await disposeReview();
     };
   },
 });

@@ -80,6 +80,11 @@ async function listedPaths(projectRoot: string): Promise<Array<{ raw: Buffer; re
   return parsePaths(output).filter(({ relativePath }) => !generated(relativePath));
 }
 
+/** The same non-generated Git paths included in the worktree fingerprint. */
+export async function fingerprintPaths(projectRoot: string): Promise<string[]> {
+  return (await listedPaths(projectRoot)).map(({ relativePath }) => relativePath);
+}
+
 function managedPath(projectRoot: string, relativePath: string): string {
   if (isAbsolute(relativePath) || relativePath.split("/").includes("..")) {
     throw new WorkflowError("UNSAFE_GIT_PATH", "Git returned a path outside the worktree", { relativePath });

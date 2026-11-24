@@ -344,3 +344,18 @@ test("pending TDD invalidates readiness of an earlier successful Review", async 
   state.evidence.audit.push(pendingTdd());
   await assert.rejects(service.ready("verify"), code("REVIEW_TDD_PENDING"));
 });
+
+test("cancellation immediately before the durable write prevents publishing Review PASS", async () => {
+  const { service, repo } = fixture();
+  const { record } = await service.begin("verify");
+  service.assignSession(record.id, "reviewer");
+  const cancellation = new AbortController();
+  repo.beforeWrite = () => cancellation.abort();
+  await assert.rejects(
+    service.complete(record.id, "reviewer", result, () => cancellation.signal.throwIfAborted()),
+    {
+      name: "AbortError",
+    },
+  );
+  assert.equal(repo.get(record.id)?.status, "pending");
+});
