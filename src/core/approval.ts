@@ -48,7 +48,18 @@ export interface ApprovalRepository {
   currentApproval(taskId: string): ApprovalRevision | undefined;
   pendingApproval(taskId: string): ApprovalRevision | undefined;
   approvalRevision(taskId: string, revisionId: string): ApprovalRevision | undefined;
-  beginApproval(draft: ApprovalDraft): { kind: "existing" | "pending"; revision: ApprovalRevision };
+  beginApproval(
+    draft: ApprovalDraft,
+    preflight: (current: ApprovalRevision | undefined) => void,
+  ): { kind: "existing" | "pending"; revision: ApprovalRevision };
+  claimApprovalRecovery(
+    taskId: string,
+    revisionId: string,
+    expectedOwnerId: string,
+    expectedOwnerPid: number,
+    ownerId: string,
+    ownerPid: number,
+  ): ApprovalRevision | undefined;
   finalizeApproval(taskId: string, revisionId: string): ApprovalRevision;
   abortApproval(taskId: string, revisionId: string): void;
   approvalHistory(taskId: string): ApprovalRevision[];
@@ -223,20 +234,17 @@ export class ApprovalService {
     const interrupted = this.#repository.pendingApproval(target.taskId);
     if (interrupted) {
       assertSnapshotIntegrity(interrupted);
-      if (interrupted.ownerId === this.#ownerId || this.#ownerAlive(interrupted.ownerPid)) {
-        throw new WorkflowError("APPROVAL_IN_PROGRESS", "Another approval is already in progress", {
-          taskId: target.taskId,
-        });
-      }
-      await this.#recoverRevision(target, interrupted);
+      await this.#recoverRevision(target, this.#claimRecovery(interrupted));
     }
-    const current = this.#repository.currentApproval(target.taskId);
-    if (current) {
-      assertSnapshotIntegrity(current);
-      this.#files.verifyPublished(target, current);
-    } else this.#files.assertVacant(target);
     this.#assertConfirmedDrafts(target, draft);
-    const operation = this.#repository.beginApproval(draft);
+    let current: ApprovalRevision | undefined;
+    const operation = this.#repository.beginApproval(draft, (reservedCurrent) => {
+      current = reservedCurrent;
+      if (current) {
+        assertSnapshotIntegrity(current);
+        this.#files.verifyPublished(target, current);
+      } else this.#files.assertVacant(target);
+    });
     assertSnapshotIntegrity(operation.revision);
     if (operation.kind === "existing") {
       return { kind: "existing", revision: operation.revision };
@@ -298,13 +306,32 @@ export class ApprovalService {
     const pending = this.#repository.pendingApproval(target.taskId);
     if (!pending) return;
     assertSnapshotIntegrity(pending);
+    await this.#recoverRevision(target, this.#claimRecovery(pending));
+  }
+
+  #claimRecovery(pending: ApprovalRevision): ApprovalRevision {
     if (pending.ownerId === this.#ownerId || this.#ownerAlive(pending.ownerPid)) {
       throw new WorkflowError("APPROVAL_IN_PROGRESS", "The pending approval owner is still active", {
         taskId: pending.taskId,
         revisionId: pending.id,
       });
     }
-    await this.#recoverRevision(target, pending);
+    const claimed = this.#repository.claimApprovalRecovery(
+      pending.taskId,
+      pending.id,
+      pending.ownerId,
+      pending.ownerPid,
+      this.#ownerId,
+      this.#ownerPid,
+    );
+    if (!claimed) {
+      throw new WorkflowError("APPROVAL_IN_PROGRESS", "Another process claimed approval recovery", {
+        taskId: pending.taskId,
+        revisionId: pending.id,
+      });
+    }
+    assertSnapshotIntegrity(claimed);
+    return claimed;
   }
 
   async #recoverRevision(target: ActiveTaskContext, pending: ApprovalRevision): Promise<void> {
@@ -318,9 +345,9 @@ export class ApprovalService {
     }
     if (previous) assertSnapshotIntegrity(previous);
     this.#files.rollback(target, pending, previous);
-    this.#repository.abortApproval(pending.taskId, pending.id);
     if (previous) this.#files.verifyPublished(target, previous);
     else this.#files.assertVacant(target);
+    this.#repository.abortApproval(pending.taskId, pending.id);
   }
 
   #assertConfirmedDrafts(target: ActiveTaskContext, draft: ApprovalDraft): void {

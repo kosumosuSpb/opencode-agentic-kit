@@ -40,7 +40,10 @@ export class SqliteApprovalRepository implements ApprovalRepository {
     return revision?.taskId === taskId ? revision : undefined;
   }
 
-  beginApproval(draft: ApprovalDraft): { kind: "existing" | "pending"; revision: ApprovalRevision } {
+  beginApproval(
+    draft: ApprovalDraft,
+    preflight: (current: ApprovalRevision | undefined) => void,
+  ): { kind: "existing" | "pending"; revision: ApprovalRevision } {
     return this.database.transaction(() => {
       const active = this.#tasks.activeOpen();
       if (active?.id !== draft.taskId) {
@@ -61,6 +64,7 @@ export class SqliteApprovalRepository implements ApprovalRepository {
         current.specContent === draft.specContent &&
         current.planContent === draft.planContent
       ) {
+        preflight(current);
         return { kind: "existing", revision: current };
       }
       if (current && !draft.replace) {
@@ -84,6 +88,7 @@ export class SqliteApprovalRepository implements ApprovalRepository {
             "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM approval_revisions WHERE task_id = ?",
           )
           .get(draft.taskId)?.sequence ?? 0) + 1;
+      preflight(current);
       this.database.execute(
         `INSERT INTO approval_revisions(id, task_id, sequence, spec_content, plan_content, spec_sha256,
           plan_sha256, approved_at, owner_id, owner_pid, previous_revision_id, status)
@@ -103,6 +108,38 @@ export class SqliteApprovalRepository implements ApprovalRepository {
       const revision = this.#byId(draft.id);
       if (!revision) throw new WorkflowError("TRANSACTION_FAILED", "Pending approval was not persisted");
       return { kind: "pending", revision };
+    });
+  }
+
+  claimApprovalRecovery(
+    taskId: string,
+    revisionId: string,
+    expectedOwnerId: string,
+    expectedOwnerPid: number,
+    ownerId: string,
+    ownerPid: number,
+  ): ApprovalRevision | undefined {
+    return this.database.transaction(() => {
+      this.database.execute(
+        `UPDATE approval_revisions SET owner_id = ?, owner_pid = ?
+          WHERE id = ? AND task_id = ? AND status = 'pending' AND owner_id = ? AND owner_pid = ?`,
+        ownerId,
+        ownerPid,
+        revisionId,
+        taskId,
+        expectedOwnerId,
+        expectedOwnerPid,
+      );
+      const claimed = this.#byId(revisionId);
+      if (
+        claimed?.taskId !== taskId ||
+        claimed.status !== "pending" ||
+        claimed.ownerId !== ownerId ||
+        claimed.ownerPid !== ownerPid
+      ) {
+        return undefined;
+      }
+      return claimed;
     });
   }
 

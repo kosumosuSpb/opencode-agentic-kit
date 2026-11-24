@@ -82,8 +82,29 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
     return this.approvals.approvalRevision(taskId, revisionId);
   }
 
-  beginApproval(draft: ApprovalDraft): { kind: "existing" | "pending"; revision: ApprovalRevision } {
-    return this.approvals.beginApproval(draft);
+  beginApproval(
+    draft: ApprovalDraft,
+    preflight: (current: ApprovalRevision | undefined) => void,
+  ): { kind: "existing" | "pending"; revision: ApprovalRevision } {
+    return this.approvals.beginApproval(draft, preflight);
+  }
+
+  claimApprovalRecovery(
+    taskId: string,
+    revisionId: string,
+    expectedOwnerId: string,
+    expectedOwnerPid: number,
+    ownerId: string,
+    ownerPid: number,
+  ): ApprovalRevision | undefined {
+    return this.approvals.claimApprovalRecovery(
+      taskId,
+      revisionId,
+      expectedOwnerId,
+      expectedOwnerPid,
+      ownerId,
+      ownerPid,
+    );
   }
 
   finalizeApproval(taskId: string, revisionId: string): ApprovalRevision {

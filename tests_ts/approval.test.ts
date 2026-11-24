@@ -22,6 +22,7 @@ class MemoryStore implements TaskRepository, ApprovalRepository {
   readonly revisions = new Map<string, ApprovalRevision>();
   activeId: string | null = null;
   finalizeFailure: "before" | "after" | null = null;
+  afterAbort?: (revision: ApprovalRevision) => void;
 
   list(): TaskRecord[] {
     return [...this.tasks.values()].sort((left, right) => left.id.localeCompare(right.id));
@@ -57,12 +58,16 @@ class MemoryStore implements TaskRepository, ApprovalRepository {
     return revision?.taskId === taskId ? revision : undefined;
   }
 
-  beginApproval(draft: ApprovalDraft): { kind: "existing" | "pending"; revision: ApprovalRevision } {
+  beginApproval(
+    draft: ApprovalDraft,
+    preflight: (current: ApprovalRevision | undefined) => void,
+  ): { kind: "existing" | "pending"; revision: ApprovalRevision } {
     const active = this.active();
     if (!active || active.id !== draft.taskId) throw new WorkflowError("APPROVAL_TASK_CHANGED", "changed");
     if (this.pendingApproval(draft.taskId)) throw new WorkflowError("APPROVAL_IN_PROGRESS", "pending");
     const current = this.currentApproval(draft.taskId);
     if (current?.specSha256 === draft.specSha256 && current.planSha256 === draft.planSha256) {
+      preflight(current);
       return { kind: "existing", revision: current };
     }
     if (current && !draft.replace) throw new WorkflowError("APPROVAL_REPLACE_REQUIRED", "replace required");
@@ -88,6 +93,7 @@ class MemoryStore implements TaskRepository, ApprovalRepository {
       previousRevisionId: current?.id ?? null,
       status: "pending",
     };
+    preflight(current);
     this.revisions.set(revision.id, revision);
     return { kind: "pending", revision };
   }
@@ -108,7 +114,32 @@ class MemoryStore implements TaskRepository, ApprovalRepository {
   abortApproval(taskId: string, revisionId: string): void {
     const revision = this.revisions.get(revisionId);
     if (!revision || revision.taskId !== taskId || revision.status !== "pending") return;
-    this.revisions.set(revisionId, { ...revision, status: "aborted" });
+    const aborted = { ...revision, status: "aborted" as const };
+    this.revisions.set(revisionId, aborted);
+    this.afterAbort?.(aborted);
+  }
+
+  claimApprovalRecovery(
+    taskId: string,
+    revisionId: string,
+    expectedOwnerId: string,
+    expectedOwnerPid: number,
+    ownerId: string,
+    ownerPid: number,
+  ): ApprovalRevision | undefined {
+    const revision = this.revisions.get(revisionId);
+    if (
+      !revision ||
+      revision.taskId !== taskId ||
+      revision.status !== "pending" ||
+      revision.ownerId !== expectedOwnerId ||
+      revision.ownerPid !== expectedOwnerPid
+    ) {
+      return undefined;
+    }
+    const claimed = { ...revision, ownerId, ownerPid };
+    this.revisions.set(revisionId, claimed);
+    return claimed;
   }
 
   approvalHistory(taskId: string): ApprovalRevision[] {
@@ -356,7 +387,7 @@ test("a concurrent approval cannot create a second pending revision", async (con
   context.after(f.cleanup);
   writeDrafts(f, "# Spec\n", "# Plan\n");
   const draft = await f.approval.prepare();
-  const first = f.store.beginApproval(draft);
+  const first = f.store.beginApproval(draft, () => undefined);
   assert.equal(first.kind, "pending");
 
   await assert.rejects(
@@ -364,6 +395,24 @@ test("a concurrent approval cannot create a second pending revision", async (con
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_IN_PROGRESS",
   );
   assert.equal([...f.store.revisions.values()].filter(({ status }) => status === "pending").length, 1);
+});
+
+test("filesystem preflight runs atomically before the pending revision is persisted", async (context) => {
+  const f = fixture();
+  context.after(f.cleanup);
+  writeDrafts(f, "# Spec\n", "# Plan\n");
+  class ReservationAwareFiles extends ApprovalFiles {
+    override assertVacant(target: Parameters<ApprovalFiles["assertVacant"]>[0]): void {
+      assert.equal(f.store.pendingApproval(target.taskId), undefined);
+      super.assertVacant(target);
+    }
+  }
+  const approval = new ApprovalService(f.tasks, f.store, new ReservationAwareFiles(f.root), {
+    now: () => CLOCK,
+    revisionId: () => "reserved-before-preflight",
+  });
+
+  assert.equal((await approval.approve()).kind, "created");
 });
 
 test("human confirmation snapshot cannot approve a task selected later", async (context) => {
@@ -464,7 +513,7 @@ test("public recovery refuses a live owner but concurrent dead-owner recovery is
   context.after(live.cleanup);
   writeDrafts(live, "# Live spec\n", "# Live plan\n");
   const liveDraft = await live.approval.prepare();
-  live.store.beginApproval({ ...liveDraft, ownerId: "other-runtime", ownerPid: 4242 });
+  live.store.beginApproval({ ...liveDraft, ownerId: "other-runtime", ownerPid: 4242 }, () => undefined);
   const guarded = new ApprovalService(live.tasks, live.store, live.files, {
     ownerId: "local-runtime",
     ownerPid: 4343,
@@ -480,7 +529,10 @@ test("public recovery refuses a live owner but concurrent dead-owner recovery is
   context.after(dead.cleanup);
   writeDrafts(dead, "# Dead spec\n", "# Dead plan\n");
   const deadDraft = await dead.approval.prepare();
-  const operation = dead.store.beginApproval({ ...deadDraft, ownerId: "dead-runtime", ownerPid: 4444 });
+  const operation = dead.store.beginApproval(
+    { ...deadDraft, ownerId: "dead-runtime", ownerPid: 4444 },
+    () => undefined,
+  );
   assert.equal(operation.kind, "pending");
   dead.files.publish(dead.tasks.getActiveContext(), operation.revision);
   const first = new ApprovalService(dead.tasks, dead.store, dead.files, {
@@ -494,6 +546,143 @@ test("public recovery refuses a live owner but concurrent dead-owner recovery is
   await Promise.all([first.recover(), second.recover()]);
   assert.equal(dead.store.pendingApproval("task-a"), undefined);
   dead.files.assertVacant(dead.tasks.getActiveContext());
+});
+
+test("stale recovery cannot cross an ownership handoff and remove a later publication", async (context) => {
+  const f = fixture();
+  context.after(f.cleanup);
+  writeDrafts(f, "# Stable spec\n", "# Stable plan\n");
+  const draft = await f.approval.prepare();
+  const crashed = f.store.beginApproval({ ...draft, ownerId: "dead-runtime", ownerPid: 4444 }, () => undefined);
+  assert.equal(crashed.kind, "pending");
+  f.files.publish(f.tasks.getActiveContext(), crashed.revision);
+
+  let competingRecovery: Promise<void> | undefined;
+  const plainFiles = new ApprovalFiles(f.root);
+  class InterleavingRecoveryFiles extends ApprovalFiles {
+    #interleaved = false;
+
+    override rollback(
+      target: Parameters<ApprovalFiles["rollback"]>[0],
+      pending: ApprovalRevision,
+      previous?: ApprovalRevision,
+    ): void {
+      if (!this.#interleaved) {
+        this.#interleaved = true;
+        const competitor = new ApprovalService(f.tasks, f.store, plainFiles, {
+          ownerId: "recover-two",
+          ownerPid: 202,
+          ownerAlive: (pid) => pid === 101,
+        });
+        competingRecovery = competitor.recover();
+        if (!f.store.pendingApproval(target.taskId)) {
+          const later = f.store.beginApproval(
+            {
+              ...draft,
+              id: "later-publication",
+              ownerId: "later-runtime",
+              ownerPid: 303,
+            },
+            () => undefined,
+          );
+          assert.equal(later.kind, "pending");
+          plainFiles.publish(target, later.revision);
+          f.store.finalizeApproval(target.taskId, later.revision.id);
+        }
+      }
+      super.rollback(target, pending, previous);
+    }
+  }
+  const recovery = new ApprovalService(f.tasks, f.store, new InterleavingRecoveryFiles(f.root), {
+    ownerId: "recover-one",
+    ownerPid: 101,
+    ownerAlive: () => false,
+  });
+
+  await recovery.recover();
+  assert.ok(competingRecovery);
+  await assert.rejects(
+    competingRecovery,
+    (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_IN_PROGRESS",
+  );
+  if (!f.store.currentApproval("task-a")) {
+    const retry = new ApprovalService(f.tasks, f.store, plainFiles, {
+      now: () => CLOCK,
+      revisionId: () => "later-publication",
+    });
+    assert.equal((await retry.approve()).kind, "created");
+  }
+  assert.equal(recovery.validateCurrent().revisionId, "later-publication");
+});
+
+test("recovery verifies initial and replacement rollback before releasing its reservation", async (context) => {
+  for (const replacement of [false, true]) {
+    const f = fixture();
+    context.after(f.cleanup);
+    let previous: ApprovalRevision | undefined;
+    if (replacement) {
+      writeDrafts(f, "# Original spec\n", "# Original plan\n");
+      previous = (await f.approval.approve()).revision;
+    }
+    writeDrafts(f, "# Recovered spec\n", "# Recovered plan\n");
+    const draft = await f.approval.prepare({ replace: replacement });
+    const crashed = f.store.beginApproval({ ...draft, ownerId: "dead-runtime", ownerPid: 404 }, () => undefined);
+    assert.equal(crashed.kind, "pending");
+    const target = f.tasks.getActiveContext();
+    const files = new ApprovalFiles(f.root);
+    files.publish(target, crashed.revision, previous);
+    f.store.afterAbort = () => {
+      f.store.afterAbort = undefined;
+      const later = f.store.beginApproval(
+        {
+          ...draft,
+          id: `later-${replacement ? "replacement" : "initial"}`,
+          ownerId: "later-runtime",
+          ownerPid: 505,
+        },
+        () => undefined,
+      );
+      assert.equal(later.kind, "pending");
+      files.publish(target, later.revision, previous);
+      f.store.finalizeApproval(target.taskId, later.revision.id);
+    };
+    const recovery = new ApprovalService(f.tasks, f.store, files, {
+      ownerId: "recovery-runtime",
+      ownerPid: 606,
+      ownerAlive: () => false,
+    });
+
+    await recovery.recover();
+
+    assert.equal(recovery.validateCurrent().revisionId, `later-${replacement ? "replacement" : "initial"}`);
+  }
+});
+
+test("a reservation rejected by preflight cannot make recovery delete a matching user file", async (context) => {
+  const f = fixture();
+  context.after(f.cleanup);
+  writeDrafts(f, "# User spec\n", "# User plan\n");
+  const draft = await f.approval.prepare();
+  const target = f.tasks.getActiveContext();
+  mkdirSync(join(f.root, "specs", "tasks", target.taskId), { recursive: true });
+  writeFileSync(target.approvedSpec, draft.specContent);
+  let reservationError: unknown;
+  try {
+    f.store.beginApproval({ ...draft, ownerId: "dead-runtime", ownerPid: 707 }, () => f.files.assertVacant(target));
+  } catch (error) {
+    reservationError = error;
+  }
+  if (f.store.pendingApproval(target.taskId)) {
+    await new ApprovalService(f.tasks, f.store, f.files, {
+      ownerId: "recovery-runtime",
+      ownerPid: 808,
+      ownerAlive: () => false,
+    }).recover();
+  }
+
+  assert.equal(readFileSync(target.approvedSpec, "utf8"), draft.specContent);
+  assert.ok(reservationError instanceof WorkflowError && reservationError.code === "EXISTING_APPROVED_PATH");
+  assert.equal(f.store.pendingApproval(target.taskId), undefined);
 });
 
 test("revision hashes are verified against stored snapshots", async (context) => {
