@@ -112,3 +112,18 @@ test("missing and completed active tasks cannot be treated as open", () => {
   );
   assert.equal(tasks.use("done"), "ACTIVE TASK: done (completed)");
 });
+
+test("design reuses an open task and allocates a new ID after acceptance", () => {
+  const repository = new MemoryTasks();
+  const tasks = service(repository);
+  assert.equal(tasks.ensureDesignTask().taskId, "task-1");
+  assert.equal(tasks.ensureDesignTask().taskId, "task-1");
+  assert.equal(repository.records.size, 1);
+  tasks.create("task-2");
+  tasks.use("task-1");
+  const first = repository.records.get("task-1");
+  assert.ok(first);
+  first.completedAt = "2026-11-22T11:00:00.000Z";
+  assert.equal(tasks.ensureDesignTask().taskId, "task-3");
+  assert.equal(repository.records.size, 3);
+});

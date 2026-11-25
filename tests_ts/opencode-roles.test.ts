@@ -42,6 +42,12 @@ test("register all roles by upsert, replace default permissions, preserve native
     assert.equal(typeof agent?.system, "string");
     assert.deepEqual(agent?.permissions, rolePermissions(id));
   }
+  const architectSystem = String(agents.get("architect")?.system);
+  assert.match(architectSystem, /unittest RED.*assertion failures.*no test errors/);
+  assert.match(architectSystem, /\/env prepare/);
+  assert.match(architectSystem, /FAST, VERIFY and FULL/);
+  assert.match(architectSystem, /runtime dependencies.*development tools/);
+  assert.match(architectSystem, /unanswered.*ask again/);
   assert.deepEqual(agents.get("developer")?.model, model);
   assert.equal(agents.get("architect")?.model, undefined);
   assert.equal(agents.get("reviewer")?.model, undefined);
@@ -56,7 +62,7 @@ test("register all roles by upsert, replace default permissions, preserve native
   assert.equal(disposed, 2);
 });
 
-test("role hook rejects session overrides, checks current drafts, and preserves human confirmation", async () => {
+test("role hook rejects session overrides, checks drafts, and distinguishes approval from other confirmations", async () => {
   const root = await mkdtemp(join(tmpdir(), "ak-roles-"));
   try {
     let agent = "architect";
@@ -98,7 +104,8 @@ test("role hook rejects session overrides, checks current drafts, and preserves 
     assert.equal(await effect("edit", "src/app.py"), "deny");
     assert.equal(await effect("shell", "touch src/app.py"), "deny");
     assert.equal(await effect("agentic.approve", "one"), "deny");
-    assert.equal(await effect("agentic.approve", "one", { source: undefined }), "ask");
+    assert.equal(await effect("agentic.approve", "one", { source: undefined }), "deny");
+    assert.equal(await effect("agentic.accept", "one", { source: undefined }), "ask");
     active = "two";
     assert.equal(await effect("edit", ".agentic/tasks/one/drafts/spec.md"), "deny");
     assert.equal(await effect("edit", ".agentic/tasks/two/drafts/spec.md"), "allow");

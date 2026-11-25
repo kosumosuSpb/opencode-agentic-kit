@@ -36,12 +36,12 @@ host's default model) does not by itself mean that a role has a configured model
 
 The current role registration preserves native model settings. Independent
 Review already requires an explicit Reviewer model because the Review adapter
-binds the session and transcript to that model. Until `/design` and `/implement`
-are implemented, Architect and Developer can still be selected manually with
-OpenCode's normal model fallback.
+binds the session and transcript to that model. The native `/design` command
+also requires the configured Architect model.
+Manual role selection in the TUI still follows OpenCode's normal model fallback.
+The same explicit model requirement will apply to `/implement`.
 
-The workflow contract for the upcoming commands requires a configured model for
-the role about to be invoked. A missing model must produce a clear, actionable
+The workflow contract requires a configured model for the role about to be invoked. A missing model must produce a clear, actionable
 message naming the role and the `agents.<role>.model` setting, without invoking
 a model or advancing workflow state. Do not block task management or environment
 inspection merely because another role has no configured model. Kit must not
@@ -58,11 +58,30 @@ managed state, Git internals or approved documents. Architect has no shell
 access; Developer's shell requires human confirmation and explicitly denies
 common commit/push/publish commands. Reviewer keeps the existing independent
 session and dedicated source/submission tools. Unassigned Review sessions do
-not receive those tools. Human approval and acceptance still require separate
-confirmation.
+not receive those tools. The native `/approve` or `/approve --replace` command
+is itself the human approval; it does not prompt again and is not an agent tool.
+The former `agentic.approve` permission is no longer consulted by that command.
+Acceptance and environment preparation still require separate confirmation.
 
 These restrictions are not OS-level sandbox isolation. A user-approved shell
 command may run arbitrary project code, and filesystem checks cannot prevent
-races against external processes. The role registration alone is not the
-`/design` or `/implement` workflow: those commands and Developer's native TDD
-and Quality tools are separate increments.
+races against external processes.
+
+## Starting design
+
+Use `/design <requirements>` or `/design` to continue the active open task in
+its current session. If no open task is active, Kit creates the first unused
+`task-N` ID; use `/task new <id>` first to choose an ID yourself. The command
+selects Architect and the configured model (including variant). It writes no
+approved documents. A missing model is reported before task creation.
+
+The Architect prepares `.agentic/tasks/<id>/drafts/spec.md` and `plan.md`.
+When the current draft validation succeeds, Kit suggests `/approve` (or
+`/approve --replace` for changed drafts of an already approved task).
+`/task status` recomputes design hints from persisted task state and the files,
+including after a restart. A hint is not approval or proof of full AC coverage.
+If the task changes while an Architect session is bound to another task, run
+`/design` again to bind that session to the new task. Do not run overlapping
+workflow turns across sessions; this is not a cross-process execution lock.
+The `/implement` command and Developer's native TDD and Quality tools remain
+separate increments.

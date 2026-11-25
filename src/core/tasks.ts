@@ -68,6 +68,17 @@ export class TaskService {
     return `ACTIVE TASK: ${id}${task.completedAt === null ? "" : " (completed)"}`;
   }
 
+  /** The caller serializes selection/allocation with the task repository transaction. */
+  ensureDesignTask(): ActiveTaskContext {
+    const active = this.#repository.active();
+    if (active?.completedAt === null) return this.getActiveContext();
+    const ids = new Set(this.#repository.list().map((task) => task.id));
+    let index = 1;
+    while (ids.has(`task-${index}`)) index += 1;
+    this.create(`task-${index}`);
+    return this.getActiveContext();
+  }
+
   getActive(): TaskRecord {
     const task = this.#repository.active();
     if (!task) {

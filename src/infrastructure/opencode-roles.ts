@@ -21,6 +21,12 @@ const ROLE_TEXT = {
       "Use matching canonical AC identifiers (AC1, AC2, etc.) in both documents.",
       "Use exactly one metadata line **Статус:** DRAFT in each document.",
       "Plan RED, GREEN and REFACTOR with feature and regression runs at each stage, expected exit codes (1 for RED, 0 otherwise), and a concrete expected RED failure.",
+      "For unittest RED, require assertion failures and no test errors (FAILED with failures > 0 and errors = 0).",
+      "Never plan an unhandled import, missing attribute, discovery or setup error as RED. Use a minimal importable skeleton or explicit assertions for missing behavior; do not implement the feature before RED.",
+      "Use supported project test commands. For a new Python project, plan human-confirmed /env prepare before TDD; python -m unittest uses the project .venv, not arbitrary system Python.",
+      "Account for mandatory FAST, VERIFY and FULL Quality Gates at their workflow stages. Distinguish runtime dependencies from development tools; never omit required lint, type checking, coverage, duplication, complexity or mutation checks.",
+      "Resolve material unanswered questions: ask again instead of silently assuming answers or declaring drafts ready.",
+      "Use a shared TDD stage matrix where appropriate; each cycle still needs its exact feature and regression commands and expected RED reason.",
       "Check coverage of every criterion and compatibility with the project's supported test commands before finishing.",
       "Never approve your own design. Ask the user to review the drafts and use /approve.",
       "Communicate in the user's language. Prefer simple designs.",
@@ -50,7 +56,7 @@ const ROLE_TEXT = {
   },
 } as const;
 
-const HUMAN_ACTIONS = ["agentic.approve", "agentic.accept", "agentic.environment.prepare"];
+const HUMAN_ACTIONS = ["agentic.accept", "agentic.environment.prepare"];
 const READ_ACTIONS = ["read", "glob", "grep", "question"];
 const PROTECTED = [".git", ".agentic"];
 const APPROVED_PATTERNS = [

@@ -108,6 +108,7 @@ class ReviewModelServer:
     def __init__(self) -> None:
         self.mode = "pass"
         self.review_requests: list[dict] = []
+        self.design_requests: list[dict] = []
         self.tool_names = {
             "agentic_review_files", "agentic_review_read", "agentic_review_submit",
         }
@@ -141,9 +142,21 @@ class ReviewModelServer:
                                 "verdict": "pass", "summary": "Runtime fixture conclusion", "findings": [],
                                 "criteria": [{"id": "AC1", "status": "satisfied", "evidence": ["quality_sample.py and VERIFY"]}],
                             }
+                call_id = f"call_{name}"
+                if fixture.mode == "design" and "write" in tools and "Active task: task-1." in json.dumps(messages):
+                    fixture.design_requests.append(body)
+                    writes = calls.count("write")
+                    if writes < 2:
+                        document = ("spec", "plan")[writes]
+                        name = "write"
+                        call_id = f"call_design_{document}"
+                        arguments = {
+                            "path": f".agentic/tasks/task-1/drafts/{document}.md",
+                            "content": f"# Fixture {document}\n**Статус:** DRAFT\n\n- AC1: Demonstrate design.\n",
+                        }
                 if name:
                     delta = {"role": "assistant", "tool_calls": [{
-                        "index": 0, "id": f"call_{name}", "type": "function",
+                        "index": 0, "id": call_id, "type": "function",
                         "function": {"name": name, "arguments": json.dumps(arguments)},
                     }]}
                     finish = "tool_calls"
@@ -1346,6 +1359,106 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(linked_file_error["error"]["code"], "INVALID_STATE_FILE")
         self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
 
+    def test_native_design_requires_model_and_creates_only_drafts(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        model.mode = "design"
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                config = model.config()
+                if configured:
+                    config["agents"]["architect"] = {"model": "review-fixture/review-fixture"}
+                production = OpenCodeServer(
+                    self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+                    extra_config=config,
+                    extra_environment={"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key"},
+                )
+                try:
+                    created = production.request("session.create", "--data", json.dumps({
+                        "location": {"directory": str(self.project)}, "agent": "build",
+                    }))
+                    session_id = created.get("data", created)["id"]
+
+                    def command(name, text=""):
+                        return production.request("session.command", "--param", f"sessionID={session_id}",
+                                                  "--data", json.dumps({"name": name, "text": text}))
+
+                    def session():
+                        result = production.request("session.get", "--param", f"sessionID={session_id}")
+                        return result.get("data", result)
+
+                    def messages():
+                        result = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+                        return json.dumps(result, ensure_ascii=False)
+
+                    command("task", "status")
+                    db = database_path(production.state_home / "opencode-agentic-kit" / "v0.9", self.project)
+                    if not configured:
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            command("design", "Add a feature")
+                        self.assertIn("MODEL_NOT_CONFIGURED", str(error.exception.stderr))
+                        self.assertIn("agents.architect.model", str(error.exception.stderr))
+                        with sqlite_connection(db) as database:
+                            self.assertEqual(database.execute("SELECT COUNT(*) FROM tasks").fetchone(), (0,))
+                        self.assertEqual(session()["agent"], "build")
+                        self.assertFalse(model.design_requests)
+                        continue
+
+                    command("design", "Add a feature")
+                    production.request("experimental.session.wait", "--param", f"sessionID={session_id}", timeout=45)
+                    selected = session()
+                    self.assertEqual(selected["agent"], "architect")
+                    self.assertEqual(selected["model"]["id"], "review-fixture")
+                    self.assertEqual(selected["model"]["providerID"], "review-fixture")
+                    self.assertEqual(selected["outcome"], "succeeded")
+                    self.assertTrue(model.design_requests)
+                    self.assertIn("Add a feature", json.dumps(model.design_requests[0]))
+                    # Verify instructions actually reach the provider, not just agent.list.
+                    for body in model.design_requests:
+                        instructions = json.dumps([
+                            message for message in body["messages"]
+                            if message.get("role") in ("system", "developer")
+                        ], ensure_ascii=False)
+                        for requirement in (
+                            "require assertion failures and no test errors",
+                            "Never plan an unhandled import",
+                            "human-confirmed /env prepare before TDD",
+                            "mandatory FAST, VERIFY and FULL Quality Gates",
+                            "Distinguish runtime dependencies from development tools",
+                            "Resolve material unanswered questions",
+                        ):
+                            self.assertIn(requirement, instructions)
+                    for document in ("spec", "plan"):
+                        draft = self.project / ".agentic" / "tasks" / "task-1" / "drafts" / f"{document}.md"
+                        self.assertIn("**Статус:** DRAFT", draft.read_text(encoding="utf-8"))
+                    self.assertFalse((self.project / "specs/tasks/task-1/approved.md").exists())
+                    self.assertFalse((self.project / "plans/tasks/task-1/approved.md").exists())
+                    command("task", "status")
+                    self.assertIn("DRAFTS READY FOR HUMAN REVIEW", messages())
+                    command("task", "new another")
+                    self.assertIn("DESIGN INCOMPLETE", messages())
+                    command("task", "use task-1")
+                    command("task", "status")
+                    self.assertIn("DRAFTS READY FOR HUMAN REVIEW", messages())
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM tasks").fetchone(), (2,))
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
+                    # The explicit slash command is the human approval, even while Architect is selected.
+                    command("approve")
+                    self.assertEqual(session()["agent"], "architect")
+                    for directory in ("specs", "plans"):
+                        published = self.project / directory / "tasks/task-1/approved.md"
+                        self.assertIn("**Статус:** APPROVED", published.read_text(encoding="utf-8"))
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (1,))
+                    pending = production.request("session.permission.list", "--param", f"sessionID={session_id}")
+                    self.assertFalse(any(entry.get("action") == "agentic.approve" for entry in pending.get("data", pending)))
+                    command("approve")
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (1,))
+                finally:
+                    production.close()
+
     def test_native_roles_registered_without_installer_and_preserve_models(self) -> None:
         roles = {"architect", "developer", "reviewer"}
         model = ReviewModelServer()
@@ -1416,6 +1529,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                             self.assertIn("error", permission("architect", "edit", f".agentic/tasks/{inactive}/drafts/spec.md"))
                             self.assertIn("error", permission("architect", "edit", "app.py"))
                             self.assertIn("error", permission("architect", "shell", "pwd"))
+                            for role in roles:
+                                self.assertIn("error", permission(role, "agentic.approve", "*"))
                             self.assertEqual(permission("developer", "edit", "app.py"), {"allowed": True})
                             self.assertIn("error", permission("developer", "edit", f"specs/tasks/{active}/approved.md"))
                             self.assertIn("error", permission("developer", "edit", f".agentic/tasks/{active}/drafts/spec.md"))
@@ -1680,12 +1795,12 @@ class FoundationRuntimeTests(unittest.TestCase):
             drafts = self.project / ".agentic" / "tasks" / "alpha" / "drafts"
             drafts.mkdir(parents=True, exist_ok=True)
 
-            def approve_with_human_reply(
+            def accept_with_human_reply(
                 text: str,
                 decision: str = "once",
                 before_reply=None,
                 expect_failure: bool = False,
-                name: str = "approve",
+                name: str = "accept",
             ) -> None:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     command = pool.submit(
@@ -1736,50 +1851,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                         if expect_failure or decision == "reject":
                             self.fail(f"/{name} unexpectedly succeeded")
 
-            def assert_denied_without_prompt() -> None:
-                created = production.request(
-                    "session.create", "--data",
-                    json.dumps({"location": {"directory": str(self.project)}}),
-                )
-                denied_session = created.get("data", created)
-                denied_id = denied_session["id"]
-                production.request(
-                    "session.update",
-                    "--param",
-                    f"sessionID={denied_id}",
-                    "--data",
-                    json.dumps({
-                        "permissions": [
-                            {"action": "agentic.approve", "resource": "*", "effect": "deny"}
-                        ]
-                    }),
-                )
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    command = pool.submit(
-                        production.request,
-                        "session.command",
-                        "--param",
-                        f"sessionID={denied_id}",
-                        "--data",
-                        json.dumps({"name": "approve", "text": ""}),
-                    )
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline and not command.done():
-                        pending = production.request(
-                            "session.permission.list", "--param", f"sessionID={denied_id}"
-                        )
-                        entries = pending.get("data", pending)
-                        self.assertFalse(any(
-                            entry.get("action") == "agentic.approve" for entry in entries
-                        ), "explicit deny must not become ask")
-                        time.sleep(0.05)
-                    self.assertTrue(command.done(), "explicit deny did not terminate /approve")
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        command.result()
-
             (drafts / "spec.md").write_text("# Native spec A\n", encoding="utf-8")
             (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
-            approve_with_human_reply("", "reject")
             command_state = production.state_home / "opencode-agentic-kit" / "v0.9"
             with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
@@ -1788,24 +1861,19 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
             self.assertFalse((self.project / "specs/tasks/alpha/approved.md").exists())
             self.assertFalse((self.project / "plans/tasks/alpha/approved.md").exists())
-            assert_denied_without_prompt()
-            approve_with_human_reply(
-                "",
-                before_reply=lambda: (drafts / "plan.md").write_text(
-                    "# Native plan changed after confirmation\n", encoding="utf-8"
-                ),
-                expect_failure=True,
-            )
-            with sqlite_connection(database_path(command_state, self.project)) as database:
-                self.assertEqual(
-                    database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(),
-                    (0,),
+
+            def approve_command(text: str = "") -> None:
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "approve", "text": text}),
                 )
-            (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
-            approve_with_human_reply("")
+
+            approve_command()
             (drafts / "spec.md").write_text("# Native spec B\n- AC1: sample behavior\n", encoding="utf-8")
             (drafts / "plan.md").write_text("# Native plan B\n- AC1: test sample behavior\n", encoding="utf-8")
-            approve_with_human_reply("--replace")
+            with self.assertRaises(subprocess.CalledProcessError):
+                approve_command()
+            approve_command("--replace")
 
             backend = self.project / ".venv" / "bin"
             backend.mkdir(parents=True)
@@ -2339,7 +2407,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     {"action": "agentic.accept", "resource": "*", "effect": "allow"},
                 ]}),
             )
-            approve_with_human_reply("", "reject", name="accept")
+            accept_with_human_reply("", "reject", name="accept")
             self.assertEqual(completion(), (None, 0))
             with self.assertRaises(subprocess.CalledProcessError):
                 workflow("accept", "wrong-review-id")
@@ -2347,10 +2415,10 @@ class FoundationRuntimeTests(unittest.TestCase):
             workflow("gate", "verify")
             pending_request = self.request(stateRoot=str(command_state), taskId="pending-accept")
             self.server.rpc("reviewReservation", {**pending_request, "action": "reserve"})
-            approve_with_human_reply("", expect_failure=True, name="accept")
+            accept_with_human_reply("", expect_failure=True, name="accept")
             self.assertEqual(completion(), (None, 0))
             self.server.rpc("reviewReservation", {**pending_request, "action": "abort"})
-            approve_with_human_reply("", before_reply=lambda: workflow("gate", "full"), expect_failure=True, name="accept")
+            accept_with_human_reply("", before_reply=lambda: workflow("gate", "full"), expect_failure=True, name="accept")
             self.assertEqual(completion(), (None, 0))
             with self.assertRaises(subprocess.CalledProcessError):
                 workflow("accept")
@@ -2360,7 +2428,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 final_review = database.execute(
                     "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
-            approve_with_human_reply(final_review[0], name="accept")
+            accept_with_human_reply(final_review[0], name="accept")
             accepted_at, count = completion()
             self.assertIsNotNone(accepted_at)
             self.assertEqual(count, 1)

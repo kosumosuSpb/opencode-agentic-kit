@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin";
 import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
-import { type ApprovalDraft, type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
+import { type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
 import { describeError, WorkflowError } from "./core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
@@ -15,6 +15,7 @@ import {
   reserveEnvironment,
   workflowFingerprint,
 } from "./infrastructure/environment-state.ts";
+import { designNextHint, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { OpenCodeRoles } from "./infrastructure/opencode-roles.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
@@ -178,14 +179,26 @@ async function showResult(ctx: Plugin.Context, sessionID: string, result: string
   });
 }
 
+async function currentDesignHint(project: ProjectIdentity, store: SqliteStore): Promise<string | undefined> {
+  const tasks = new TaskService(project, store.tasks);
+  const active = store.tasks.active();
+  if (!active || active.completedAt !== null) return "NEXT: /task new <id> or /design to start a task";
+  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
+  return await designNextHint(() => approval.prepare(), store.approvals.currentApproval(active.id));
+}
+
 export default Plugin.define({
   id: "agentic-kit.workflow.v0.9",
   async setup(ctx) {
+    const design = new OpenCodeDesign(ctx);
     const roles = new OpenCodeRoles(ctx, async (sessionID) => {
       const project = await currentProject(ctx, sessionID);
       const store = await SqliteStore.open(project.id);
       try {
         const task = new TaskService(project, store.tasks).getActiveContext();
+        const boundTask = design.taskForSession(sessionID);
+        if (boundTask !== undefined && boundTask !== task.taskId)
+          throw new WorkflowError("DESIGN_TASK_CHANGED", "Run /design for the newly selected task");
         return { root: project.root, paths: [task.draftSpec, task.draftPlan] };
       } finally {
         store.close();
@@ -195,12 +208,6 @@ export default Plugin.define({
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
-      if (
-        evaluation.action !== "agentic.approve" &&
-        evaluation.action !== "agentic.accept" &&
-        evaluation.action !== "agentic.environment.prepare"
-      )
-        return;
       if (evaluation.action === "agentic.environment.prepare") {
         if (evaluation.effect !== "deny") evaluation.effect = "ask";
         evaluation.message = `Prepare Python environment? These commands may install or remove dependencies:\n${JSON.stringify(evaluation.metadata?.commands)}${evaluation.metadata?.recover ? "\nRecovery: confirm the previous installer and its subprocesses are no longer running." : ""}`;
@@ -209,16 +216,56 @@ export default Plugin.define({
       if (evaluation.action === "agentic.accept") {
         if (evaluation.effect !== "deny") evaluation.effect = "ask";
         evaluation.message = `Accept and complete task ${String(evaluation.metadata?.taskId)} after FULL Review ${String(evaluation.metadata?.reviewId)}?`;
-        return;
       }
-      if (evaluation.effect !== "deny") evaluation.effect = "ask";
-      const taskId = evaluation.metadata?.taskId;
-      evaluation.message =
-        typeof taskId === "string"
-          ? `Approve Spec and Plan for task ${taskId}?`
-          : "Approve Spec and Plan for the active task?";
+    });
+    const designIdle = await ctx.session.hook("experimental.idle", async ({ sessionID, background }) => {
+      if (background.length !== 0) return;
+      const boundTask = design.taskForSession(sessionID);
+      if (boundTask === undefined) return;
+      try {
+        const session = await ctx.session.get({ sessionID });
+        if (session.agent !== "architect" || (await review.isReviewer(sessionID))) return;
+        const project = await currentProject(ctx, sessionID);
+        const store = await SqliteStore.open(project.id);
+        try {
+          const hint =
+            store.tasks.active()?.id === boundTask
+              ? await currentDesignHint(project, store)
+              : "DESIGN TASK CHANGED: use /design for the currently selected task";
+          if (hint && design.shouldShowHint(sessionID, hint)) await showResult(ctx, sessionID, hint);
+        } finally {
+          store.close();
+        }
+      } catch {
+        // A hint is advisory; failure to inspect it must not fail the Architect's model turn.
+        // /task status can still report the current persisted state.
+      }
     });
     const registration = await ctx.command.transform((editor) => {
+      editor.add({
+        name: "design",
+        description: "Start or continue task design with the configured Architect: /design [requirements]",
+        execute: async (invocation) => {
+          await review.assertCommandAllowed(invocation.sessionID);
+          const project = await currentProject(ctx, invocation.sessionID);
+          try {
+            await design.start(invocation, project, async () => {
+              const store = await SqliteStore.open(project.id);
+              try {
+                return store.transaction(() => {
+                  const tasks = new TaskService(project, store.tasks);
+                  const target = tasks.ensureDesignTask();
+                  return { target, hasApproval: store.approvals.currentApproval(target.taskId) !== undefined };
+                });
+              } finally {
+                store.close();
+              }
+            });
+          } catch (error) {
+            throw new Error(describeError(error), { cause: error });
+          }
+        },
+      });
       editor.add({
         name: "env",
         description: "Inspect or explicitly prepare the Python environment: /env inspect | /env prepare",
@@ -297,7 +344,8 @@ export default Plugin.define({
             else if (operation === "new" && words.length === 2) result = tasks.create(words[1]);
             else if (operation === "use" && words.length === 2) result = tasks.use(words[1]);
             else throw new Error("TASK_USAGE: /task status | /task new <id> | /task use <id>");
-            await showResult(ctx, sessionID, result);
+            const hint = await currentDesignHint(project, store);
+            await showResult(ctx, sessionID, hint ? `${result}\n${hint}` : result);
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {
@@ -319,27 +367,14 @@ export default Plugin.define({
           try {
             const tasks = new TaskService(project, store);
             const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
-            let draft: ApprovalDraft;
+            // The explicit native command is the human approval, not an agent tool call.
+            // ApprovalService still validates the task, draft hashes and publication transaction.
             try {
-              draft = await approval.prepare({ replace: argument === "--replace" });
-            } catch (error) {
-              throw new Error(describeError(error), { cause: error });
-            }
-            await ctx.permission.assert({
-              sessionID,
-              action: "agentic.approve",
-              resources: [tasks.getActiveContext().approvedSpec, tasks.getActiveContext().approvedPlan],
-              save: [],
-              metadata: {
-                taskId: draft.taskId,
-                revisionId: draft.id,
-                replace: draft.replace,
-                specSha256: draft.specSha256,
-                planSha256: draft.planSha256,
-              },
-            });
-            try {
-              await showResult(ctx, sessionID, renderApproval(await approval.approvePrepared(draft)));
+              await showResult(
+                ctx,
+                sessionID,
+                renderApproval(await approval.approve({ replace: argument === "--replace" })),
+              );
             } catch (error) {
               throw new Error(describeError(error), { cause: error });
             }
@@ -557,6 +592,7 @@ export default Plugin.define({
     });
     return async () => {
       await registration.dispose();
+      await designIdle.dispose();
       await permissionRegistration.dispose();
       await disposeReview();
       await disposeRoles();

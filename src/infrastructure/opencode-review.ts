@@ -4,6 +4,7 @@ import type { Plugin } from "@opencode/plugin";
 import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import type { ReviewContext, ReviewRecord } from "../core/review.ts";
+import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import {
   REVIEW_FILES,
   REVIEW_MARKER,
@@ -260,7 +261,7 @@ export class OpenCodeReview {
     const ctx = this.#ctx;
     const name = process.env.AGENTIC_REVIEWER_AGENT ?? "reviewer";
     const { data: agent } = await ctx.agent.get({ agentID: name, location: { directory: project.root } });
-    if (!agent.model || agent.mode === "subagent") fail("Configure a primary Reviewer agent with an explicit model");
+    const model = requireWorkflowModel("reviewer", agent);
     let promptId: string | undefined;
     return {
       create: async (id, context) => {
@@ -271,7 +272,7 @@ export class OpenCodeReview {
           id,
           title: `Agentic Review: ${context.binding.taskId}`,
           agent: agent.id,
-          model: agent.model,
+          model,
           location: { directory: project.root },
           metadata: { [REVIEW_MARKER]: true },
           permissions: REVIEW_PERMISSIONS,
