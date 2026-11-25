@@ -3,7 +3,7 @@ import { access, lstat, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 
-import { WorkflowError } from "../core/errors.ts";
+import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import type {
   QualityCommand,
   QualityCommandRecord,
@@ -34,9 +34,9 @@ const EXCLUDED_DIRECTORIES = new Set([
 ]);
 const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
 const DEFAULT_PYTHON_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3"];
-const DEFAULT_CRAPPER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "crapper", "crapper");
-const DEFAULT_DRYER_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "dryer", "dryer");
-const DEFAULT_MUTATOR_PATH = join(homedir(), ".local", "share", "opencode-agentic", "tools", "mutator", "mutator");
+export const COMPANION_NAMES = ["crapper", "dryer", "mutator"] as const;
+export type CompanionName = (typeof COMPANION_NAMES)[number];
+
 const PYTHON_FAST_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
   { kind: "tool", tool: "python" },
   { kind: "tool", tool: "ruff" },
@@ -157,9 +157,7 @@ export class PythonQualityProfile implements QualityProfile {
   readonly #root: string;
   readonly #uvCandidates: string[];
   readonly #pythonCandidates: string[];
-  readonly #crapper: string;
-  readonly #dryer: string;
-  readonly #mutator: string;
+  readonly #companionOverrides: Record<CompanionName, string | undefined>;
 
   constructor(projectRoot: string, options: PythonQualityProfileOptions = {}) {
     this.#root = resolve(projectRoot);
@@ -167,16 +165,54 @@ export class PythonQualityProfile implements QualityProfile {
       options.trustedUvExecutable === undefined ? DEFAULT_UV_PATHS : [resolve(options.trustedUvExecutable)];
     this.#pythonCandidates =
       options.trustedPythonExecutable === undefined ? DEFAULT_PYTHON_PATHS : [resolve(options.trustedPythonExecutable)];
-    this.#crapper = resolve(options.trustedCrapperExecutable ?? DEFAULT_CRAPPER_PATH);
-    this.#dryer = resolve(options.trustedDryerExecutable ?? DEFAULT_DRYER_PATH);
-    this.#mutator = resolve(options.trustedMutatorExecutable ?? DEFAULT_MUTATOR_PATH);
+    this.#companionOverrides = {
+      crapper: options.trustedCrapperExecutable,
+      dryer: options.trustedDryerExecutable,
+      mutator: options.trustedMutatorExecutable,
+    };
   }
 
-  async companionExecutable(tool: "crapper" | "dryer" | "mutator"): Promise<string> {
-    return await trustedExecutable(
-      tool === "crapper" ? this.#crapper : tool === "dryer" ? this.#dryer : this.#mutator,
-      tool,
-    );
+  get companionEnvironment(): string {
+    return join(this.#root, ".agentic", "tools", ".venv");
+  }
+
+  get managedCompanionNames(): readonly CompanionName[] {
+    return COMPANION_NAMES.filter((name) => this.#companionOverrides[name] === undefined);
+  }
+
+  /** Inspect only: never follow a symlink in the managed environment's directory chain. */
+  async managedCompanionPython(): Promise<string | undefined> {
+    for (const path of [
+      join(this.#root, ".agentic"),
+      join(this.#root, ".agentic", "tools"),
+      this.companionEnvironment,
+      join(this.companionEnvironment, "bin"),
+    ]) {
+      try {
+        const metadata = await lstat(path);
+        if (!metadata.isDirectory() || metadata.isSymbolicLink())
+          throw new WorkflowError(
+            "INVALID_PYTHON_ENVIRONMENT",
+            `Companion environment requires a real directory: ${path}`,
+          );
+      } catch (error) {
+        if (hasErrorCode(error, "ENOENT") && path !== join(this.companionEnvironment, "bin")) return undefined;
+        throw error;
+      }
+    }
+    return await safeExecutable(join(this.companionEnvironment, "bin", "python"), "INVALID_PYTHON_ENVIRONMENT", true);
+  }
+
+  async companionExecutable(tool: CompanionName): Promise<string> {
+    const override = this.#companionOverrides[tool];
+    if (override !== undefined) return await trustedExecutable(resolve(override), tool);
+    const python = await this.managedCompanionPython();
+    const path = join(this.companionEnvironment, "bin", tool);
+    if (!python) throw new WorkflowError("MISSING_QUALITY_TOOL", `Missing ${tool}; run /env prepare`, { path });
+    const executable = await trustedExecutable(path, tool);
+    if (executable !== path)
+      throw new WorkflowError("UNSAFE_QUALITY_EXECUTABLE", `Managed ${tool} must not be a symlink: ${path}`);
+    return executable;
   }
 
   async prepareFast(): Promise<QualityPlan> {

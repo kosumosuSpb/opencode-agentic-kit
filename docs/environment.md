@@ -40,9 +40,29 @@ recognized manifest hashes are checked again. No shell interpretation is used.
   explicit project configuration.
 
 Trusted executable lookup is shared with `PythonQualityProfile`. The existing
-`AGENTIC_*_EXECUTABLE` overrides are supported. Crapper, Dryer and Mutator are
-reported, not installed from unpinned sources. See [development.md](development.md)
-for their expected paths. Install missing companion executables separately.
+`AGENTIC_*_EXECUTABLE` overrides are supported. Crapper, Dryer and Mutator are installed by confirmed `prepare` into a separate
+project-local `.agentic/tools/.venv`. They do not enter the project's dependency
+solver or uv lock. The temporary v0.9 source is pip VCS requirements pinned to
+verified upstream commits, with pinned Tree-sitter dependencies. Git and access
+to GitHub/PyPI are required for the first installation. The Python grammar is
+preloaded in the Tree-sitter user cache during preparation. Inspection checks
+managed package provenance, pinned dependency versions, cached grammar and CLI
+paths. Existing complete managed installations are reused. Explicit executable
+overrides remain supported; if all three are set, managed installation is skipped.
+The old v0.8 global tool installation is not used implicitly. Add
+`.agentic/tools/` to the project's `.gitignore`; never commit virtual environments.
+If the managed environment is structurally damaged, remove its `.venv` after
+checking no workflow operations are running, then repeat confirmed preparation.
+Upstream tools can still download a grammar if their cache is removed externally.
+Re-run inspection and preparation before gates in that case. A supported upstream
+package source is a post-release follow-up.
+
+During confirmed preparation, the session receives a numbered progress message
+before each command and a verification message before the final inspection.
+Failed subprocesses report the step, termination/exit code and a bounded output
+excerpt. Missing or rejected companion executables include the lookup reason.
+Managed pip installs run with a subprocess-local umask that prevents group/world
+writable CLI files; an existing rejected installation can be repaired by prepare.
 
 A second inspection reports remaining missing tools/dependencies after the
 commands. `INCOMPLETE` is not success readiness; run Quality Gates independently.

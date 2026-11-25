@@ -1167,13 +1167,15 @@ export async function trustedExecutable(path: string, label: string): Promise<st
   try {
     const canonical = await realpath(path);
     const metadata = await lstat(canonical);
-    if (!metadata.isFile() || (metadata.mode & 0o022) !== 0) throw new Error("unsafe executable");
+    if (!metadata.isFile()) throw new Error("not a regular file");
+    if ((metadata.mode & 0o022) !== 0)
+      throw new Error(`group/world writable (mode ${(metadata.mode & 0o777).toString(8)})`);
     await access(canonical, constants.X_OK);
     return canonical;
   } catch (error) {
     throw new WorkflowError(
       "MISSING_QUALITY_TOOL",
-      `Trusted ${label} executable is unavailable: ${path}`,
+      `Trusted ${label} executable is unavailable: ${path} (${error instanceof Error ? error.message : String(error)})`,
       { path },
       error,
     );

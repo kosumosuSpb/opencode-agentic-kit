@@ -6,10 +6,48 @@ import { isDeepStrictEqual } from "node:util";
 import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import { fingerprint } from "../core/fingerprint.ts";
 import type { ProcessExecutorContract } from "../core/tdd.ts";
-import type { PythonQualityProfile } from "./python-quality-profile.ts";
+import { COMPANION_NAMES, type PythonQualityProfile } from "./python-quality-profile.ts";
 
 const QUALITY_PACKAGES = ["ruff", "mypy", "pytest", "pytest-cov", "coverage", "packaging"] as const;
-const COMPANIONS = ["crapper", "dryer", "mutator"] as const;
+// Temporary v0.9 distribution until upstream publishes supported packages.
+const COMPANION_COMMITS = {
+  crapper: "c757ec79a6c15dc815238bbd9c2f4601eb54d3cc",
+  dryer: "66ff6d21a42c04afcad89c78a80066176d1294b0",
+  mutator: "830ec7e9c39664d753f8699015bc796df67727b9",
+};
+const COMPANION_DEPENDENCIES = { "tree-sitter": "0.26.1", "tree-sitter-language-pack": "1.25.0" };
+const COMPANION_PACKAGES = [
+  ...Object.entries(COMPANION_COMMITS).map(
+    ([name, commit]) => `${name} @ git+https://github.com/unclebob/${name}.git@${commit}`,
+  ),
+  ...Object.entries(COMPANION_DEPENDENCIES).map(([name, version]) => `${name}==${version}`),
+];
+const COMPANION_PROBE = `
+import importlib.metadata as md, json, os, sys
+assert os.path.realpath(sys.prefix) == sys.argv[1] and sys.prefix != sys.base_prefix
+commits, versions = json.loads(sys.argv[2]), json.loads(sys.argv[3])
+try:
+    for name, commit in commits.items():
+        origin = json.loads(md.distribution(name).read_text('direct_url.json') or '{}')
+        assert origin.get('url') == f'https://github.com/unclebob/{name}.git'
+        assert origin.get('vcs_info', {}).get('commit_id') == commit
+    for name, version in versions.items():
+        assert md.version(name) == version
+    import crapper, dryer, mutator
+    from tree_sitter_language_pack import downloaded_languages
+    ready = 'python' in downloaded_languages()
+except Exception:
+    ready = False
+print(json.dumps({'ready': ready}))
+`;
+// pip creates console scripts using the process umask. Preserve stricter bits, but
+// never create managed executables writable by the group or other users.
+const MANAGED_INSTALL =
+  "import os, runpy, sys; os.umask(os.umask(0o077) | 0o022); module = sys.argv.pop(1); runpy.run_module(module, run_name='__main__', alter_sys=True)";
+const COMPANION_PREFIX_PROBE =
+  "import os,sys; assert os.path.realpath(sys.prefix)==sys.argv[1] and sys.prefix!=sys.base_prefix; import pip";
+const PREPARE_PARSER =
+  "from tree_sitter_language_pack import download, get_parser; download(['python']); get_parser('python').parse(b'x = 1')";
 const MANIFESTS = ["uv.lock", "pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.py", "setup.cfg"];
 const PROBE = `
 import configparser, importlib.metadata as md, json, os, pathlib, sys, tomllib
@@ -62,6 +100,8 @@ export interface EnvironmentInspection {
   companions: Record<string, string | null>;
   missing: string[];
   dependencyCheck: "passed" | "failed" | "not_run";
+  managedCompanionsReady?: boolean;
+  companionDiagnostics?: Record<string, string>;
 }
 export interface EnvironmentPlan {
   inspection: EnvironmentInspection;
@@ -213,14 +253,61 @@ export class PythonEnvironment {
       }
     }
     const companions: Record<string, string | null> = {};
-    for (const name of COMPANIONS) {
-      companions[name] = await optional(() => this.profile.companionExecutable(name), "MISSING_QUALITY_TOOL");
-      if (!companions[name]) missing.push(name);
+    const companionDiagnostics: Record<string, string> = {};
+    for (const name of COMPANION_NAMES) {
+      try {
+        companions[name] = await this.profile.companionExecutable(name);
+      } catch (error) {
+        if (!hasErrorCode(error, "MISSING_QUALITY_TOOL") && !hasErrorCode(error, "UNSAFE_QUALITY_EXECUTABLE"))
+          throw error;
+        companions[name] = null;
+        missing.push(name);
+        companionDiagnostics[name] = error instanceof Error ? error.message : String(error);
+      }
+    }
+    let managedCompanionsReady: boolean | undefined;
+    if (this.profile.managedCompanionNames.length > 0) {
+      const toolsPython = await this.profile.managedCompanionPython();
+      managedCompanionsReady = false;
+      if (toolsPython) {
+        const result = await this.executor.execute(
+          [
+            toolsPython,
+            "-I",
+            "-B",
+            "-c",
+            COMPANION_PROBE,
+            this.profile.companionEnvironment,
+            JSON.stringify(COMPANION_COMMITS),
+            JSON.stringify(COMPANION_DEPENDENCIES),
+          ],
+          { cwd: this.root, env: environment(this.root), timeoutMs: 15_000, signal },
+        );
+        if (result.termination === "exit" && result.exitCode === 0) {
+          try {
+            managedCompanionsReady = JSON.parse(result.stdout).ready === true;
+          } catch {
+            /* unverified */
+          }
+        }
+      }
+      if (!managedCompanionsReady) missing.push("managed Quality Tools or Python grammar");
     }
     signal?.throwIfAborted();
     if (!isDeepStrictEqual(files, await manifests(this.root)))
       throw new WorkflowError("ENVIRONMENT_CHANGED", "Project manifests changed during inspection");
-    return { backend, manifests: files, python, probe, uv, companions, missing, dependencyCheck };
+    return {
+      backend,
+      manifests: files,
+      python,
+      probe,
+      uv,
+      companions,
+      missing,
+      dependencyCheck,
+      companionDiagnostics,
+      ...(managedCompanionsReady === undefined ? {} : { managedCompanionsReady }),
+    };
   }
 
   async plan(signal?: AbortSignal): Promise<EnvironmentPlan> {
@@ -260,6 +347,29 @@ export class PythonEnvironment {
         ...(inspection.probe.packaged ? [this.root] : []),
       ]);
     }
+    if (
+      this.profile.managedCompanionNames.length > 0 &&
+      (!inspection.managedCompanionsReady ||
+        this.profile.managedCompanionNames.some((name) => !inspection.companions[name]))
+    ) {
+      const tools = this.profile.companionEnvironment;
+      const toolsPython = join(tools, "bin", "python");
+      if (!(await this.profile.managedCompanionPython()))
+        commands.push([await this.profile.systemPython(), "-I", "-c", MANAGED_INSTALL, "venv", tools]);
+      commands.push([
+        toolsPython,
+        "-I",
+        "-c",
+        MANAGED_INSTALL,
+        "pip",
+        "--require-virtualenv",
+        "install",
+        "--force-reinstall",
+        "--",
+        ...COMPANION_PACKAGES,
+      ]);
+      commands.push([toolsPython, "-I", "-B", "-c", PREPARE_PARSER]);
+    }
     signal?.throwIfAborted();
     if (worktree !== (await fingerprint(this.root)))
       throw new WorkflowError("ENVIRONMENT_CHANGED", "Worktree changed while preparing the plan");
@@ -271,6 +381,7 @@ export class PythonEnvironment {
     plan: EnvironmentPlan,
     reserve: () => () => void,
     signal?: AbortSignal,
+    onProgress?: (message: string) => Promise<void>,
   ): Promise<EnvironmentInspection> {
     if (!isDeepStrictEqual(plan, await this.plan(signal)))
       throw new WorkflowError(
@@ -281,12 +392,48 @@ export class PythonEnvironment {
     const release = reserve();
     let safeToRelease = true;
     try {
-      for (const command of plan.commands) {
+      for (const [index, command] of plan.commands.entries()) {
+        const tools = this.profile.companionEnvironment;
+        const step = `${index + 1}/${plan.commands.length}`;
+        let label = "prepare Python grammar";
+        if (command.includes("venv")) {
+          label =
+            command.at(-1) === tools
+              ? "create managed Quality Tools environment"
+              : "create project virtual environment";
+        } else if (command.includes("install")) {
+          label =
+            command[0] === join(tools, "bin", "python")
+              ? "install managed Quality Tools"
+              : "install project dependencies";
+        } else if (command.includes("sync")) {
+          label = "synchronize locked project dependencies";
+        }
+        signal?.throwIfAborted();
+        await onProgress?.(`ENVIRONMENT PREPARATION ${step}: RUNNING — ${label}`);
         signal?.throwIfAborted();
         if (!isDeepStrictEqual(plan.inspection.manifests, await manifests(this.root)))
           throw new WorkflowError("ENVIRONMENT_CHANGED", "Dependency manifests changed during preparation");
         // Never fall back to system pip; revalidate the newly created project interpreter.
-        if (command[0] === join(this.root, ".venv", "bin", "python")) {
+        if (command[0] === join(tools, "bin", "python")) {
+          if ((await this.profile.managedCompanionPython()) !== command[0])
+            throw new WorkflowError("ENVIRONMENT_PREPARE_BLOCKED", "Companion environment is unavailable");
+          const probe = await this.executor.execute([command[0], "-I", "-B", "-c", COMPANION_PREFIX_PROBE, tools], {
+            cwd: this.root,
+            env: environment(this.root),
+            timeoutMs: 15_000,
+            signal,
+          });
+          signal?.throwIfAborted();
+          if (probe.termination !== "exit" || probe.exitCode !== 0)
+            throw new WorkflowError("ENVIRONMENT_PREPARE_BLOCKED", "Companion Python or pip is invalid");
+        } else if (command.at(-1) === tools && command.includes("venv")) {
+          if (
+            (await this.profile.systemPython()) !== command[0] ||
+            (await this.profile.managedCompanionPython()) !== undefined
+          )
+            throw new WorkflowError("ENVIRONMENT_CHANGED", "Companion environment changed");
+        } else if (command[0] === join(this.root, ".venv", "bin", "python")) {
           const current = await this.inspect(signal);
           if (current.backend !== "venv" || current.python !== command[0] || !current.probe?.packages.pip)
             throw new WorkflowError("ENVIRONMENT_PREPARE_BLOCKED", "Project virtual environment or pip is unavailable");
@@ -313,9 +460,11 @@ export class PythonEnvironment {
         if (result.termination !== "exit" || result.exitCode !== 0)
           throw new WorkflowError(
             "ENVIRONMENT_PREPARE_FAILED",
-            `Preparation failed: ${command[0]} (${result.termination}, exit ${result.exitCode}); environment may be partially changed`,
+            `Preparation failed at step ${step} (${label}; ${result.termination}, exit ${result.exitCode}); environment may be partially changed` +
+              `\n${(result.stderr.trim() || result.stdout.trim() || "No subprocess output").slice(-4000).replace(/(https?:\/\/)[^\s/@]+@/gu, "$1[redacted]@")}`,
           );
       }
+      await onProgress?.("ENVIRONMENT PREPARATION: verifying installed environment");
       const inspection = await this.inspect(signal);
       if (!isDeepStrictEqual(plan.inspection.manifests, inspection.manifests))
         throw new WorkflowError("ENVIRONMENT_CHANGED", "Dependency manifests changed during preparation");
@@ -342,8 +491,14 @@ export function renderEnvironment(result: EnvironmentInspection, prepared = fals
     `declared dependency verification: ${result.probe?.declaredUnverified === false ? "checked static metadata" : "partial; requirements files, dynamic metadata or unavailable packaging"}`,
     `installed dependency check: ${result.dependencyCheck}`,
     `companions (executable paths): ${JSON.stringify(result.companions)}`,
+    ...Object.entries(result.companionDiagnostics ?? {}).map(([name, reason]) => `  ${name}: ${reason}`),
+    ...(result.managedCompanionsReady === undefined
+      ? []
+      : [
+          `managed Quality Tools and Python grammar: ${result.managedCompanionsReady ? "verified" : "missing or unverified"}`,
+        ]),
     `missing or unverified: ${result.missing.join(", ") || "none detected"}`,
-    `ENVIRONMENT: ${result.missing.length === 0 ? "OK" : "NOT OK"}`,
     "Inspection is not Quality readiness; companion behavior, complete project dependency resolution, and build/test checks are verified separately.",
+    `ENVIRONMENT: ${result.missing.length === 0 ? "OK" : "NOT OK"}`,
   ].join("\n");
 }

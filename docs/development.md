@@ -45,7 +45,7 @@ VERIFY дополнительно требует `pytest_cov` и `coverage`, с�
 запускает Crapper с порогом CRAP ≤ 10 и Dryer с порогом similarity 0.8. FULL добавляет
 Mutator с максимум двумя workers.
 
-Внешние инструменты ищутся по layout:
+Legacy Python Runner ищет внешние инструменты по layout:
 
 ```text
 ${AGENTIC_TOOLS_DIR:-$HOME/.local/share/opencode-agentic/tools}/crapper/crapper
@@ -53,7 +53,8 @@ ${AGENTIC_TOOLS_DIR:-$HOME/.local/share/opencode-agentic/tools}/dryer/dryer
 ${AGENTIC_TOOLS_DIR:-$HOME/.local/share/opencode-agentic/tools}/mutator/mutator
 ```
 
-Kit не устанавливает их автоматически. Исходные проекты инструментов указаны в
+Нативный v0.9 устанавливает инструменты через `/env prepare` в `.agentic/tools/.venv`
+(см. [environment.md](environment.md)). Legacy Runner использует старый layout. Исходные проекты инструментов указаны в
 [оригинальном ub-mode](https://github.com/unclebob/ub-mode#companion-tool-repositories).
 Сообщение `MISSING_QUALITY_TOOL` — блокер Gate, а не разрешение пропустить проверку.
 

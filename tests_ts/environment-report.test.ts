@@ -15,7 +15,7 @@ const inspection: EnvironmentInspection = {
 
 test("environment report explicitly identifies detected prerequisite status", () => {
   for (const prepared of [false, true]) {
-    assert.match(renderEnvironment(inspection, prepared), /^ENVIRONMENT: OK$/mu);
-    assert.match(renderEnvironment({ ...inspection, missing: ["ruff"] }, prepared), /^ENVIRONMENT: NOT OK$/mu);
+    assert.match(renderEnvironment(inspection, prepared), /\nENVIRONMENT: OK$/u);
+    assert.match(renderEnvironment({ ...inspection, missing: ["ruff"] }, prepared), /\nENVIRONMENT: NOT OK$/u);
   }
 });

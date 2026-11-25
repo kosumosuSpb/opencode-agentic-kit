@@ -81,9 +81,9 @@ function pythonProfile(project: ProjectIdentity): PythonQualityProfile {
   return new PythonQualityProfile(project.root, {
     trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
     trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
-    trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE,
-    trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE,
-    trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE,
+    trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE || undefined,
+    trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE || undefined,
+    trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE || undefined,
   });
 }
 
@@ -243,12 +243,19 @@ export default Plugin.define({
               });
               if ((await currentProject(ctx, sessionID)).root !== project.root)
                 throw new WorkflowError("ENVIRONMENT_CHANGED", "Session project changed after confirmation");
-              const result = await service.prepare(
-                plan,
-                () => reserveEnvironment(store.database, state, recover),
-                cancellation.signal,
-              );
-              await showResult(ctx, sessionID, renderEnvironment(result, true));
+              try {
+                const result = await service.prepare(
+                  plan,
+                  () => reserveEnvironment(store.database, state, recover),
+                  cancellation.signal,
+                  (message) => showResult(ctx, sessionID, message),
+                );
+                await showResult(ctx, sessionID, renderEnvironment(result, true));
+              } catch (error) {
+                if (!cancellation.signal.aborted)
+                  await showResult(ctx, sessionID, `ENVIRONMENT PREPARATION FAILED\n${describeError(error)}`);
+                throw error;
+              }
             } finally {
               store.close();
             }

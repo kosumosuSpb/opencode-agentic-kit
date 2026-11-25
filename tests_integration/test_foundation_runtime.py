@@ -1351,11 +1351,16 @@ class FoundationRuntimeTests(unittest.TestCase):
         (self.project / "pyproject.toml").write_text("[project]\nname = 'fixture'\nversion = '0.1'\n", encoding="utf-8")
         (self.project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
         uv = self.base / "uv-fixture"
+        started = self.base / "uv-started"
+        release = self.base / "uv-release"
         uv.write_text(
             '#!/bin/sh\nset -eu\n'
             'test "$1" = sync\n'
             'test "$4" = --locked\n'
             'test "$UV_PROJECT_ENVIRONMENT" = "$3/.venv"\n'
+            f'touch "{started}"\n'
+            f'for i in $(seq 1 200); do test ! -f "{release}" || break; sleep 0.05; done\n'
+            f'test -f "{release}"\n'
             '/usr/bin/python3 -m venv --without-pip "$3/.venv"\n'
             'touch "$3/.venv/prepared"\n',
             encoding="utf-8",
@@ -1407,11 +1412,23 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.assertFalse((self.project / ".venv" / "prepared").exists())
                 if change:
                     (self.project / "uv.lock").write_text("version = 2\n", encoding="utf-8")
+                started.unlink(missing_ok=True)
+                release.unlink(missing_ok=True)
                 production.request("session.permission.reply", "--param", f"sessionID={session_id}", "--param", f"requestID={permission['id']}", "--data", json.dumps({"decision": decision}))
                 if fail:
                     with self.assertRaises(subprocess.CalledProcessError):
                         future.result()
                 else:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not started.exists() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        self.assertTrue(started.exists())
+                        self.assertFalse(future.done())
+                        inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+                        self.assertIn("ENVIRONMENT PREPARATION 1/1: RUNNING", json.dumps(inbox))
+                    finally:
+                        release.touch()
                     future.result()
 
         confirmed("reject", fail=True)
@@ -1443,6 +1460,51 @@ class FoundationRuntimeTests(unittest.TestCase):
         with sqlite_connection(db) as connection:
             self.assertNotEqual(connection.execute("SELECT value FROM metadata WHERE key='environment_revision'").fetchone()[0], revision)
             self.assertIsNone(connection.execute("SELECT value FROM metadata WHERE key='environment_prepare'").fetchone())
+
+    def test_managed_companion_plan_requires_confirmation(self) -> None:
+        # Real plugin registration and permission flow; do not contact remote package indexes.
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_environment={
+                "PATH": "/usr/bin:/bin", "AGENTIC_PYTHON_EXECUTABLE": "/usr/bin/python3",
+                "AGENTIC_CRAPPER_EXECUTABLE": "", "AGENTIC_DRYER_EXECUTABLE": "", "AGENTIC_MUTATOR_EXECUTABLE": "",
+            },
+        )
+        self.addCleanup(production.close)
+        created = production.request("session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}))
+        session_id = created.get("data", created)["id"]
+
+        def command(text: str):
+            return production.request("session.command", "--param", f"sessionID={session_id}", "--data", json.dumps({"name": "env", "text": text}), timeout=45)
+
+        command("inspect")
+        inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+        self.assertIn("managed Quality Tools and Python grammar: missing or unverified", json.dumps(inbox))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(command, "prepare")
+            deadline = time.monotonic() + 15
+            permission = None
+            while time.monotonic() < deadline:
+                pending = production.request("session.permission.list", "--param", f"sessionID={session_id}")
+                permission = next((entry for entry in pending.get("data", pending) if entry.get("action") == "agentic.environment.prepare"), None)
+                if permission is not None:
+                    break
+                if future.done():
+                    future.result()
+                    self.fail("prepare did not request permission")
+                time.sleep(0.05)
+            self.assertIsNotNone(permission)
+            inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+            output = json.dumps(inbox)
+            for name in ("crapper", "dryer", "mutator"):
+                self.assertIn(f"git+https://github.com/unclebob/{name}.git@", output)
+            self.assertIn(".agentic/tools/.venv", output)
+            self.assertFalse((self.project / ".agentic" / "tools").exists())
+            production.request("session.permission.reply", "--param", f"sessionID={session_id}", "--param", f"requestID={permission['id']}", "--data", json.dumps({"decision": "reject"}))
+            with self.assertRaises(subprocess.CalledProcessError):
+                future.result()
+        self.assertFalse((self.project / ".venv").exists())
+        self.assertFalse((self.project / ".agentic" / "tools").exists())
 
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
         version = subprocess.run(
