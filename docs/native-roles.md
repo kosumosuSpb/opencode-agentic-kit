@@ -5,8 +5,20 @@ through the OpenCode 2.4.1 agent editor. No installer or copied agent Markdown
 files are needed. The native agent configuration remains the source of model
 selection; Kit does not hardcode a provider or model.
 
-Example fragment of the user's `opencode.json` (replace each placeholder with
-an available `provider/model`):
+## Required model setup before the first workflow task
+
+Explicitly assign a model to each of `architect`, `developer` and `reviewer`.
+Kit has no default role models. A model displayed in the TUI (for example, the
+host's default model) does not by itself mean that a role has a configured model.
+
+1. Connect the providers you intend to use with `/connect` in OpenCode.
+2. Use `/models` to find the available models and their exact `provider/model`
+   identifiers.
+3. Merge the following fragment into your OpenCode configuration, replacing all
+   three placeholders with available model IDs. For a global configuration on
+   Linux, edit `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json`; for a
+   project-specific configuration, use `opencode.json` in the project root.
+   Preserve any existing configuration, including `plugins` and other agents.
 
 ```json
 {
@@ -18,9 +30,22 @@ an available `provider/model`):
 }
 ```
 
-Architect and Developer may use OpenCode's normal model selection when no role
-model is configured. Independent Review requires an explicit Reviewer model,
-as the Review adapter binds the session and transcript to that model.
+4. Restart OpenCode after editing the configuration. Check that all three roles
+   are available. The same model may be assigned to several roles; independent
+   Review requires a separate session, not a different provider or model.
+
+The current role registration preserves native model settings. Independent
+Review already requires an explicit Reviewer model because the Review adapter
+binds the session and transcript to that model. Until `/design` and `/implement`
+are implemented, Architect and Developer can still be selected manually with
+OpenCode's normal model fallback.
+
+The workflow contract for the upcoming commands requires a configured model for
+the role about to be invoked. A missing model must produce a clear, actionable
+message naming the role and the `agents.<role>.model` setting, without invoking
+a model or advancing workflow state. Do not block task management or environment
+inspection merely because another role has no configured model. Kit must not
+write model settings to user configuration or choose a provider automatically.
 
 The role registration replaces inherited permission rules with explicit rules.
 OpenCode may append rules from later transforms, including native agent

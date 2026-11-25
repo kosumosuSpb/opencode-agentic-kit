@@ -18,6 +18,11 @@
   `update` is an upsert in OpenCode 2.4.1, verified against the real runtime and
   upstream source. Do not look for a separate `add` or require a config-writing
   installer. See `docs/development.md` for the source link and permissions caveat.
+- Require an explicit native `agents.<role>.model` before invoking a workflow
+  role. Missing models must produce an actionable configuration hint, without
+  silently falling back to the host model or advancing workflow state. Do not
+  block unrelated task/environment commands; do not write user configuration.
+  See `docs/native-roles.md`.
 - Workflow hints should reflect the actual current task and valid next user actions;
   do not require users to memorize internal TDD and Quality Gate commands.
 

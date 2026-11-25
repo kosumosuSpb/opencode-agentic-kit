@@ -68,6 +68,10 @@ opencode
 
 ## Подготовка моделей
 
+> **Для разрабатываемой v0.9:** назначь модели всем трём ролям через нативный
+> `agents.<role>.model` в `opencode.json`. Инструкция: [Настройка моделей v0.9](docs/native-roles.md#required-model-setup-before-the-first-workflow-task).
+> Описанные ниже defaults и переменные окружения относятся к legacy v0.8.2.
+
 По умолчанию Kit выбирает:
 
 - Architect: `openai/gpt-5.6-sol`;

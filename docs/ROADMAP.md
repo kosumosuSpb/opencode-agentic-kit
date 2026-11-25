@@ -25,6 +25,11 @@ Python, virtual environment, тестового toolchain и зависимос�
 Завершить перенос Architect, Developer, Reviewer и команд `/design`, `/implement`
 на нативный Plugin API. Регистрировать роли через `AgentEditor.update` (upsert,
 см. [development.md](development.md#native-opencode-241-регистрация-агентов)).
+Перед первым запуском каждой роли требовать явно назначенную модель через
+нативный `agents.<role>.model`; при отсутствии настройки показать инструкцию
+из [native-roles.md](native-roles.md#required-model-setup-before-the-first-workflow-task)
+и не запускать роль. Не блокировать несвязанные команды управления задачами и
+окружением.
 Проверить сквозной workflow на чистой установке до дальнейших UX-изменений.
 
 ### Организация `.agentic/`
