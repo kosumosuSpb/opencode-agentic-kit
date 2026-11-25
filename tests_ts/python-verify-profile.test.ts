@@ -235,11 +235,15 @@ test("VERIFY receipt rejects substituted argv and an unstructured Python probe",
   await profile.assertVerifyEvidence(plan, run);
 
   const argv = structuredClone(run);
-  argv.commands[7].command = ["/bin/true"];
+  const step = argv.commands[7];
+  assert.ok(step);
+  step.command = ["/bin/true"];
   await assert.rejects(profile.assertVerifyEvidence(plan, argv), /command argv differs/u);
 
   const probe = structuredClone(run);
-  probe.commands[0].outputExcerpt = "AGENTIC_PYTHON_PROBE={}";
+  const [python] = probe.commands;
+  assert.ok(python);
+  python.outputExcerpt = "AGENTIC_PYTHON_PROBE={}";
   await assert.rejects(profile.assertVerifyEvidence(plan, probe), /valid interpreter/u);
 });
 

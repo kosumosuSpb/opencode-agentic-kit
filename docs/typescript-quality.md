@@ -14,7 +14,10 @@ npm --prefix quality/depcruise ci --ignore-scripts
 ```
 
 The second tree isolates dependency-cruiser's TypeScript 6 compiler. The
-project still typechecks with TypeScript 7.0.2.
+project still typechecks with TypeScript 7.0.2. The shared `tsconfig.json`
+enables `strict`, `noImplicitReturns`, `noFallthroughCasesInSwitch`,
+`noImplicitOverride`, `noUncheckedIndexedAccess`, and `exactOptionalPropertyTypes`
+for production code, unit tests, and the OpenCode runtime fixtures.
 
 | Command | Checks |
 | --- | --- |

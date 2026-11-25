@@ -440,7 +440,9 @@ export default Plugin.define({
                   }
                 },
               });
-              const outcome = await new ApprovalService(tasks, store, files).approve({ replace: raw.replace });
+              const outcome = await new ApprovalService(tasks, store, files).approve(
+                raw.replace === undefined ? {} : { replace: raw.replace },
+              );
               return {
                 kind: outcome.kind,
                 revisionId: outcome.revision.id,
@@ -491,7 +493,9 @@ export default Plugin.define({
             if (index === 0) process.kill(process.pid, "SIGKILL");
           },
         });
-        await new ApprovalService(tasks, store, files).approve({ replace: raw.replace });
+        await new ApprovalService(tasks, store, files).approve(
+          raw.replace === undefined ? {} : { replace: raw.replace },
+        );
         return {};
       }),
       recordTdd: withRequest(
@@ -592,8 +596,8 @@ export default Plugin.define({
           await capture(raw, () =>
             useStore(raw, async (store, project) => {
               const { review } = reviewFixtureService(project, store, {
-                trustedCrapperExecutable: raw.crapperPath,
-                trustedDryerExecutable: raw.dryerPath,
+                ...(raw.crapperPath === undefined ? {} : { trustedCrapperExecutable: raw.crapperPath }),
+                ...(raw.dryerPath === undefined ? {} : { trustedDryerExecutable: raw.dryerPath }),
               });
               if (raw.action === "ready") return await review.ready("verify");
               if (raw.action !== "complete") throw new Error("Unknown Review lifecycle action");

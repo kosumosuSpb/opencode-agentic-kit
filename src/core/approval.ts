@@ -120,11 +120,10 @@ export function acceptanceCriterionIds(text: string, label: string): string[] {
   const ids = new Set<string>();
   let activeFence: string | undefined;
   const lines = text.split(/\r?\n/u);
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
+  for (const [index, line] of lines.entries()) {
     if (activeFence !== undefined) {
       const closing = FENCE_CLOSE.exec(line)?.groups?.fence;
-      if (closing?.[0] === activeFence[0] && closing.length >= activeFence.length) activeFence = undefined;
+      if (closing?.startsWith(activeFence.charAt(0)) && closing.length >= activeFence.length) activeFence = undefined;
       continue;
     }
     const opening = FENCE_OPEN.exec(line);

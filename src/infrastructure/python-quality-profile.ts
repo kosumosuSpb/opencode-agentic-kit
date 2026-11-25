@@ -251,8 +251,10 @@ export class PythonQualityProfile implements QualityProfile {
       ? join(this.#root, ".venv")
       : null;
     assertPythonProbe(commands[0]?.outputExcerpt ?? "", expectedPrefix, "INVALID_QUALITY_TOOL_OUTPUT");
-    for (let index = 1; index <= 3 && index < commands.length; index += 1) {
-      if (!VERSION_PATTERNS[index - 1].test(commands[index]?.outputExcerpt ?? "")) {
+    for (const [offset, pattern] of VERSION_PATTERNS.entries()) {
+      const index = offset + 1;
+      if (index >= commands.length) break;
+      if (!pattern.test(commands[index]?.outputExcerpt ?? "")) {
         throw new WorkflowError(
           "INVALID_QUALITY_TOOL_OUTPUT",
           `${PYTHON_FAST_STEPS[index]?.tool ?? "quality tool"} returned an unrecognized version`,
@@ -298,16 +300,9 @@ export class PythonQualityProfile implements QualityProfile {
       throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY source or test targets changed");
     }
     assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_VERIFY_RECEIPT");
-    const versions = [
-      VERSION_PATTERNS[0],
-      VERSION_PATTERNS[1],
-      VERSION_PATTERNS[2],
-      /^Coverage\.py, version\s+\d+/imu,
-      /Usage:\s+crapper/iu,
-      /Usage:\s+dryer/iu,
-    ];
-    for (let index = 0; index < versions.length; index += 1) {
-      if (!versions[index].test(run.commands[index + 1]?.outputExcerpt ?? "")) {
+    const versions = [...VERSION_PATTERNS, /^Coverage\.py, version\s+\d+/imu, /Usage:\s+crapper/iu, /Usage:\s+dryer/iu];
+    for (const [index, pattern] of versions.entries()) {
+      if (!pattern.test(run.commands[index + 1]?.outputExcerpt ?? "")) {
         throw new WorkflowError("INVALID_VERIFY_RECEIPT", `VERIFY tool probe is invalid at step ${index + 1}`);
       }
     }
@@ -326,16 +321,14 @@ export class PythonQualityProfile implements QualityProfile {
     }
     assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_FULL_RECEIPT");
     const versions = [
-      VERSION_PATTERNS[0],
-      VERSION_PATTERNS[1],
-      VERSION_PATTERNS[2],
+      ...VERSION_PATTERNS,
       /^Coverage\.py, version\s+\d+/imu,
       /Usage:\s+crapper/iu,
       /Usage:\s+dryer/iu,
       /Usage:\s+mutator/iu,
     ];
-    for (let index = 0; index < versions.length; index += 1) {
-      if (!versions[index].test(run.commands[index + 1]?.outputExcerpt ?? "")) {
+    for (const [index, pattern] of versions.entries()) {
+      if (!pattern.test(run.commands[index + 1]?.outputExcerpt ?? "")) {
         throw new WorkflowError("INVALID_FULL_RECEIPT", `FULL tool probe is invalid at step ${index + 1}`);
       }
     }
@@ -356,7 +349,7 @@ export class PythonQualityProfile implements QualityProfile {
     ].join(";");
   }
 
-  async #pythonPrefix(): Promise<string[]> {
+  async #pythonPrefix(): Promise<[string, ...string[]]> {
     try {
       const lock = await lstat(join(this.#root, "uv.lock"));
       if (lock.isFile() && !lock.isSymbolicLink()) {

@@ -306,7 +306,7 @@ export class OpenCodeReview {
         const last = assistant.sort((a, b) => a.time.created - b.time.created).at(-1);
         if (
           users.length !== 1 ||
-          users[0].id !== promptId ||
+          !users.some(({ id }) => id === promptId) ||
           !last ||
           last.finish !== "stop" ||
           last.error ||
@@ -322,9 +322,10 @@ export class OpenCodeReview {
         );
         if (
           calls.length !== 1 ||
-          calls[0].message.id !== submission.messageId ||
-          calls[0].part.id !== submission.callId ||
-          calls[0].part.state.status !== "completed"
+          !calls.some(
+            ({ message, part }) =>
+              message.id === submission.messageId && part.id === submission.callId && part.state.status === "completed",
+          )
         ) {
           fail("Reviewer transcript does not confirm the trusted submission");
         }

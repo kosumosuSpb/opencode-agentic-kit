@@ -47,12 +47,13 @@ function sameStat(left: BigIntStats, right: BigIntStats): boolean {
 
 function generated(relativePath: string): boolean {
   const parts = relativePath.split("/");
+  const [root = relativePath, nested] = parts;
   return (
-    GENERATED_ROOTS.has(parts[0]) ||
+    GENERATED_ROOTS.has(root) ||
     parts.includes("__pycache__") ||
     relativePath === ".coverage" ||
-    parts[0].endsWith(".egg-info") ||
-    (parts[0] === "src" && parts.length > 1 && parts[1].endsWith(".egg-info"))
+    root.endsWith(".egg-info") ||
+    (root === "src" && nested?.endsWith(".egg-info") === true)
   );
 }
 

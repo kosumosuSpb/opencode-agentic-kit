@@ -120,7 +120,9 @@ test("non-uv preparation creates a local venv and installs only after reservatio
   writeFileSync(join(f.root, "requirements.txt"), "example==1\n");
   const plan = await f.service.plan();
   assert.deepEqual(plan.commands[0], [f.python, "-I", "-m", "venv", join(f.root, ".venv")]);
-  assert.deepEqual(plan.commands[1].slice(0, 8), [
+  const install = plan.commands[1];
+  assert.ok(install);
+  assert.deepEqual(install.slice(0, 8), [
     join(f.root, ".venv", "bin", "python"),
     "-I",
     "-m",
@@ -264,5 +266,7 @@ test("prepare reports each step before execution and identifies subprocess failu
     /fixture: pip download failed/u,
   );
   assert.equal(progress.length, 1);
-  assert.match(progress[0], /1\/1.*install/u);
+  const [message] = progress;
+  assert.ok(message);
+  assert.match(message, /1\/1.*install/u);
 });

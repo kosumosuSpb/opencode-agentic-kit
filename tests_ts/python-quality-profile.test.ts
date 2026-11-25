@@ -45,7 +45,9 @@ test("profile discovers flat/src projects, excludes generated and symlinked path
   assert.deepEqual(plan.commands.at(-1)?.command.slice(-3), ["-q", "--", "tests/test_core.py"]);
   assert.ok(plan.commands.every(({ command }) => command[0] === join(root, ".venv", "bin", "python")));
 
-  [plan.commands[4], plan.commands[5]] = [plan.commands[5], plan.commands[4]];
+  const [ruffCheck, ruffFormat] = plan.commands.slice(4, 6);
+  assert.ok(ruffCheck && ruffFormat);
+  plan.commands.splice(4, 2, ruffFormat, ruffCheck);
   assert.throws(
     () => new PythonQualityProfile(root).assertFastPlan(plan),
     (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_QUALITY_PLAN",

@@ -7,7 +7,7 @@ export interface WorkflowErrorRecord {
 /** A stable boundary error that adapters can render without parsing prose. */
 export class WorkflowError extends Error {
   readonly code: string;
-  readonly details?: Readonly<Record<string, unknown>>;
+  readonly details: Readonly<Record<string, unknown>> | undefined;
 
   constructor(code: string, message: string, details?: Readonly<Record<string, unknown>>, cause?: unknown) {
     super(message, cause === undefined ? undefined : { cause });

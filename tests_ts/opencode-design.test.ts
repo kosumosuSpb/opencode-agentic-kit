@@ -71,12 +71,46 @@ test("design checks explicit model before task creation and switches both agent 
   const [, prompt] = f.calls[4] as [string, { text: string; delivery: string; resume: boolean }];
   assert.equal(prompt.delivery, "steer");
   assert.equal(prompt.resume, true);
+  for (const key of ["files", "agents", "skills"]) assert.equal(Object.hasOwn(prompt, key), false);
   assert.equal(f.design.taskForSession("session"), task.taskId);
   assert.equal(f.design.shouldShowHint("session", "hint"), true);
   assert.equal(f.design.shouldShowHint("session", "hint"), false);
   for (const value of [task.taskId, task.draftSpec, task.draftPlan, "Add a feature", "/approve"]) {
     assert.ok(prompt.text.includes(value), value);
   }
+});
+
+test("design forwards attachments and mentions in the Session SDK shape", async () => {
+  const f = fixture();
+  const uri = "file:///work/project/requirements.md";
+  const promptWithAttachments: typeof f.invocation.prompt = {
+    ...f.invocation.prompt,
+    files: [
+      { uri, source: { type: "uri", uri }, name: "requirements.md", description: undefined },
+      { uri: "file:///work/project/notes.md", description: "", mention: undefined },
+    ],
+    agents: [
+      { name: "reviewer", mention: undefined },
+      { name: "architect", mention: { start: 0, end: 1, text: "@" } },
+    ],
+    skills: undefined,
+  };
+  await f.design.start({ ...f.invocation, prompt: promptWithAttachments }, project, f.prepare);
+  const call = f.calls.at(-1);
+  assert.ok(Array.isArray(call));
+  const [method, prompt]: unknown[] = call;
+  assert.equal(method, "prompt");
+  assert.ok(prompt && typeof prompt === "object" && "files" in prompt && "agents" in prompt);
+  assert.deepEqual(prompt.files, [
+    { uri, source: { type: "uri", uri }, name: "requirements.md" },
+    { uri: "file:///work/project/notes.md", description: "" },
+  ]);
+  assert.ok("skills" in prompt);
+  assert.equal(prompt.skills, undefined);
+  assert.deepEqual(prompt.agents, [
+    { name: "reviewer" },
+    { name: "architect", mention: { start: 0, end: 1, text: "@" } },
+  ]);
 });
 
 test("design refuses a busy session and describes replacement without approving", async () => {

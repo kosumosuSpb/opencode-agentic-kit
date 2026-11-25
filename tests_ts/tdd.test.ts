@@ -138,7 +138,8 @@ class MemoryTddRepository implements TddRepository {
     operation.status = "aborted";
     operation.failure = reason;
     operation.completedAt = completedAt;
-    operation.result = result;
+    if (result === undefined) delete operation.result;
+    else operation.result = result;
     operation.fingerprintAfter = fingerprintAfter ?? null;
   }
 
@@ -399,6 +400,7 @@ test("Python profile resolves only project toolchain commands and rejects arbitr
     join(root, ".venv", "bin", "pytest"),
     "tests/test_math.py",
   ]);
+  await assert.rejects(profile.resolve([]), { code: "EMPTY_TDD_COMMAND" });
   await assert.rejects(profile.resolve(["python", "-c", "print(1)"]), { code: "TDD_COMMAND_DENIED" });
   await assert.rejects(profile.resolve(["python", "-m", "pytest;", "touch", "nope"]), {
     code: "TDD_COMMAND_DENIED",
@@ -483,6 +485,14 @@ test("ProcessExecutor reports an executable launch failure instead of an exit", 
   });
   assert.equal(result.termination, "spawn-error");
   assert.equal(result.exitCode, null);
+});
+
+test("ProcessExecutor reports a spawn error for an empty command", async () => {
+  const result = await new ProcessExecutor().execute([], { cwd: process.cwd(), timeoutMs: 5_000 });
+  assert.deepEqual(result.command, []);
+  assert.equal(result.exitCode, null);
+  assert.equal(result.termination, "spawn-error");
+  assert.match(result.stderr, /"file".*string.*undefined/u);
 });
 
 test("ProcessExecutor SIGKILLs a group child that ignores SIGTERM after the leader exits", async () => {

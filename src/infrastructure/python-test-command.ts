@@ -42,8 +42,8 @@ export class PythonTestCommandProfile {
   }
 
   async resolve(command: readonly string[]): Promise<string[]> {
-    if (command.length === 0) throw new WorkflowError("EMPTY_TDD_COMMAND", "A test command is required");
-    const invoked = command[0];
+    const [invoked] = command;
+    if (invoked === undefined) throw new WorkflowError("EMPTY_TDD_COMMAND", "A test command is required");
     const name = basename(invoked);
     let selected: string;
     if (name === "python" || name === "python3") {
@@ -52,7 +52,7 @@ export class PythonTestCommandProfile {
     } else if (name === "pytest" || name === "py.test") {
       selected = await this.#projectExecutable(invoked, name);
     } else if (name === "uv") {
-      return await this.#resolveUv(command);
+      return await this.#resolveUv(invoked, command);
     } else return this.#denied();
     return [selected, ...command.slice(1)];
   }
@@ -77,13 +77,12 @@ export class PythonTestCommandProfile {
     }
   }
 
-  async #resolveUv(command: readonly string[]): Promise<string[]> {
+  async #resolveUv(invoked: string, command: readonly string[]): Promise<string[]> {
     const shape =
       command[1] === "run" &&
       command[2] === "--locked" &&
       (command[3] === "pytest" || (command[3] === "python" && command[4] === "-m" && MODULES.has(command[5] ?? "")));
     if (!shape) return this.#denied();
-    const invoked = command[0];
     const requested = invoked.includes("/") ? resolve(invoked) : undefined;
     const candidates =
       requested === undefined ? this.#trustedUvPaths : this.#trustedUvPaths.filter((path) => path === requested);

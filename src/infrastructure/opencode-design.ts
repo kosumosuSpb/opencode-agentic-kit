@@ -6,7 +6,32 @@ import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 
 type CommandEditor = Parameters<Parameters<Plugin.Context["command"]["transform"]>[0]>[0];
 type CommandInput = Parameters<Parameters<CommandEditor["add"]>[0]["execute"]>[0];
+type CommandPrompt = CommandInput["prompt"];
+type PromptFile = NonNullable<CommandPrompt["files"]>[number];
 type Hashes = { specSha256: string; planSha256: string };
+
+function definedMention<T extends { readonly mention?: PromptFile["mention"] }>({ mention, ...item }: T) {
+  return { ...item, ...(mention === undefined ? {} : { mention }) };
+}
+
+function promptFile({ source, name, description, ...file }: PromptFile) {
+  return {
+    ...definedMention(file),
+    ...(source === undefined ? {} : { source }),
+    ...(name === undefined ? {} : { name }),
+    ...(description === undefined ? {} : { description }),
+  };
+}
+
+function sessionPromptContent(prompt: CommandPrompt) {
+  const { files, agents, skills, ...content } = prompt;
+  return {
+    ...content,
+    ...("files" in prompt ? { files: files?.map(promptFile) } : {}),
+    ...("agents" in prompt ? { agents: agents?.map(definedMention) } : {}),
+    ...("skills" in prompt ? { skills: skills?.map(definedMention) } : {}),
+  };
+}
 
 /** A hint, not a new approval or a readiness receipt. */
 export async function designNextHint(prepare: () => Promise<Hashes>, current?: Hashes): Promise<string | undefined> {
@@ -65,7 +90,7 @@ export class OpenCodeDesign {
       await this.#ctx.session.switchAgent({ sessionID, agent: agent.id });
       await this.#ctx.session.switchModel({ sessionID, model });
       await this.#ctx.session.prompt({
-        ...prompt,
+        ...sessionPromptContent(prompt),
         sessionID,
         delivery,
         resume: true,

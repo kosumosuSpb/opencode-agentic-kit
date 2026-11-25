@@ -250,7 +250,7 @@ raise SystemExit(pytest.main(['-q', str(tests), '-c', '/dev/null']))
 
 interface PythonVerifyRunnerOptions {
   root: string;
-  python: string[];
+  python: [string, ...string[]];
   crapper: string;
   dryer: string;
   mutator?: string;
@@ -301,12 +301,17 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
-function mutationTotals(output: string): MutationTotals {
+function mutationTotalLine(output: string): string {
   const lines = output.split(/\r?\n/u).filter((line) => /^Total\s+/u.test(line));
-  if (lines.length !== 1) {
+  const [total, duplicate] = lines;
+  if (total === undefined || duplicate !== undefined) {
     throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator returned no unique Total evidence");
   }
-  const match = lines[0].match(/\s(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(n\/a|\d+(?:\.\d+)?)%?\s*$/u);
+  return total;
+}
+
+function mutationTotals(output: string): MutationTotals {
+  const match = mutationTotalLine(output).match(/\s(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(n\/a|\d+(?:\.\d+)?)%?\s*$/u);
   if (match === null) throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator Total evidence is malformed");
   const [, killedRaw, survivedRaw, uncoveredRaw, sitesRaw, scoreRaw] = match;
   const killed = Number(killedRaw);
@@ -501,8 +506,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         this.#options.root,
       ]),
     ];
-    for (let index = 0; index < expected.length; index += 1)
-      this.#assertCommand(commands[index], expected[index], index, run.level);
+    for (const [index, step] of expected.entries()) this.#assertCommand(commands[index], step, index, run.level);
     if (run.wheel.status === "verified") this.#assertWheelCommands(run, expected.length);
   }
 
@@ -510,10 +514,10 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     if (run.wheel.status !== "verified" || run.wheel.artifact === undefined || run.wheel.imports === undefined) return;
     const build = run.commands[offset]?.command;
     if (build === undefined) this.#invalidCommand(offset + 1, run.level);
-    const uv = basename(this.#options.python[0] ?? "") === "uv";
+    const uv = basename(this.#options.python[0]) === "uv";
     const distIndex = build.indexOf(uv ? "--out-dir" : "--wheel-dir");
-    if (distIndex < 0 || build[distIndex + 1] === undefined) this.#invalidCommand(offset + 1, run.level);
     const dist = build[distIndex + 1];
+    if (distIndex < 0 || dist === undefined) this.#invalidCommand(offset + 1, run.level);
     const scratch = dirname(dist);
     if (dirname(scratch) !== tmpdir() || !basename(scratch).startsWith("agentic-wheel-"))
       this.#invalidCommand(offset + 1, run.level);
@@ -572,8 +576,8 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         join(scratch, "test-tools"),
       ]),
     ];
-    for (let index = 0; index < expected.length; index += 1) {
-      this.#assertCommand(run.commands[offset + index], expected[index], offset + index, run.level);
+    for (const [index, step] of expected.entries()) {
+      this.#assertCommand(run.commands[offset + index], step, offset + index, run.level);
     }
   }
 
@@ -980,7 +984,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       await mkdir(dist);
       await mkdir(site);
       await this.#stageBuildSource(buildSource);
-      const uv = basename(this.#options.python[0] ?? "") === "uv";
+      const uv = basename(this.#options.python[0]) === "uv";
       const build = uv
         ? [
             this.#options.python[0],
@@ -1006,10 +1010,11 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
           ];
       await journal.run(command("check", "wheel-build", build), { cwd: scratch });
       const wheels = (await readdir(dist)).filter((name) => name.endsWith(".whl"));
-      if (wheels.length !== 1) {
+      const [wheelName, extraWheel] = wheels;
+      if (wheelName === undefined || extraWheel !== undefined) {
         throw new WorkflowError("WHEEL_COUNT", `Expected exactly one wheel, got ${wheels.length}`);
       }
-      const wheel = join(dist, wheels[0]);
+      const wheel = join(dist, wheelName);
       const inspection = await journal.run(
         command("check", "wheel-inspect", [...this.#options.python, "-I", "-c", WHEEL_INSPECTOR, wheel]),
         { cwd: scratch },

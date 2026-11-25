@@ -124,8 +124,8 @@ function fixture() {
     },
     assertVerifyEvidence(_plan, run) {
       assert.equal(run.commands.length, VERIFY_STEPS.length);
-      for (let index = 0; index < VERIFY_STEPS.length; index += 1) {
-        if (run.commands[index].command.join("\0") !== VERIFY_STEPS[index][1]) {
+      for (const [index, [, command]] of VERIFY_STEPS.entries()) {
+        if (run.commands[index]?.command.join("\0") !== command) {
           throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY command argv differs");
         }
       }
@@ -195,7 +195,11 @@ test("VERIFY readiness rejects missing commands, substituted argv, and tampered 
     const run = f.repository.runs.at(-1);
     assert.ok(run);
     if (corrupt === "commands") run.commands.splice(12, 1);
-    if (corrupt === "argv") run.commands[7].command = ["/bin/true"];
+    if (corrupt === "argv") {
+      const step = run.commands[7];
+      assert.ok(step);
+      step.command = ["/bin/true"];
+    }
     if (corrupt === "coverage" && run.coverage) run.coverage.fingerprint = "d".repeat(64);
     if (corrupt === "wheel") run.wheel = { applicable: true, status: "verified", reason: "forged" };
 

@@ -455,6 +455,12 @@ function assertFastPlan(plan: QualityPlan): void {
   }
 }
 
+function matchesCommand(expected: QualityCommand, actual: QualityCommandRecord | undefined): boolean {
+  return (
+    expected.kind === actual?.kind && expected.tool === actual.tool && sameStrings(expected.command, actual.command)
+  );
+}
+
 function assertFastReceipt(plan: QualityPlan, run: QualityRun): void {
   assertQualityRunIntegrity(run);
   if (
@@ -464,14 +470,8 @@ function assertFastReceipt(plan: QualityPlan, run: QualityRun): void {
   ) {
     invalidQuality("INVALID_FAST_RECEIPT", "FAST receipt does not match the current profile plan");
   }
-  for (let index = 0; index < plan.commands.length; index += 1) {
-    const expected = plan.commands[index];
-    const actual = run.commands[index];
-    if (
-      expected.kind !== actual.kind ||
-      expected.tool !== actual.tool ||
-      !sameStrings(expected.command, actual.command)
-    ) {
+  for (const [index, expected] of plan.commands.entries()) {
+    if (!matchesCommand(expected, run.commands[index])) {
       invalidQuality("INVALID_FAST_RECEIPT", `FAST command journal differs at step ${index + 1}`);
     }
   }
@@ -502,7 +502,7 @@ export class CommandJournal {
   readonly #executor: ProcessExecutorContract;
   readonly #cwd: string;
   readonly #timeoutMs: number;
-  readonly #signal?: AbortSignal;
+  readonly #signal: AbortSignal | undefined;
   readonly #entries: QualityCommandRecord[] = [];
 
   constructor(executor: ProcessExecutorContract, cwd: string, timeoutMs: number, signal?: AbortSignal) {

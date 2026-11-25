@@ -20,7 +20,7 @@ async function waitFor(path: string): Promise<void> {
   assert.fail(`Timed out waiting for ${path}`);
 }
 
-function project(mutatorBody: string): { root: string; options: Record<string, string> } {
+function project(mutatorBody: string) {
   const root = mkdtempSync(join(tmpdir(), "agentic-full-profile-"));
   mkdirSync(join(root, "tests"));
   writeFileSync(join(root, "app.py"), "def value():\n    return 1\n");
@@ -108,6 +108,7 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
   assert.ok(mutationCommand);
   assert.deepEqual(result.mutation.command, mutationCommand.command);
   const scratch = mutationCommand.command[mutationCommand.command.indexOf("--root") + 1];
+  assert.ok(scratch);
   assert.throws(() => readFileSync(scratch), /ENOENT/u);
   const receipt: QualityRun = {
     id: "full-private",
@@ -136,7 +137,9 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
   await profile.assertFullEvidence(plan, receipt);
   const substituted = structuredClone(receipt);
   const mutationIndex = substituted.commands.findIndex(({ kind, tool }) => kind === "check" && tool === "mutator");
-  substituted.commands[mutationIndex].command[0] = "/bin/true";
+  const substitutedMutation = substituted.commands[mutationIndex];
+  assert.ok(substitutedMutation);
+  substitutedMutation.command[0] = "/bin/true";
   await assert.rejects(profile.assertFullEvidence(plan, substituted), /command argv differs/u);
 });
 
@@ -297,6 +300,7 @@ test("FULL mutation timeout is journaled and removes the private workspace", asy
   assert.equal(evidence.termination, "timeout");
   assert.equal(evidence.outputSha256, mutationCommand.outputSha256);
   const scratch = mutationCommand.command[mutationCommand.command.indexOf("--root") + 1];
+  assert.ok(scratch);
   assert.throws(() => readFileSync(scratch), /ENOENT/u);
 });
 
@@ -333,6 +337,7 @@ test("FULL mutation cancellation terminates Mutator and removes the private work
   assert.equal(evidence.termination, "cancelled");
   assert.equal(evidence.outputSha256, mutationCommand.outputSha256);
   const scratch = mutationCommand.command[mutationCommand.command.indexOf("--root") + 1];
+  assert.ok(scratch);
   assert.throws(() => readFileSync(scratch), /ENOENT/u);
 });
 
@@ -378,6 +383,7 @@ test("concurrent FULL runs keep source, Coverage, and Mutation workspaces separa
   };
   const scratchA = rootOf(journalA);
   const scratchB = rootOf(journalB);
+  assert.ok(scratchA && scratchB);
   assert.notEqual(scratchA, scratchB);
   assert.throws(() => readFileSync(scratchA), /ENOENT/u);
   assert.throws(() => readFileSync(scratchB), /ENOENT/u);

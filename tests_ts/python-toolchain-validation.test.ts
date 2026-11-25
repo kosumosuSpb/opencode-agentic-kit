@@ -82,9 +82,11 @@ test("trusted system Python executes a valid probe when the project has no envir
 
   assert.equal(receipt.status, "passed");
   assert.equal(receipt.commands.length, 8);
-  assert.equal(receipt.commands[0].command[0], realpathSync("/usr/bin/python3"));
-  assert.match(receipt.commands[0].outputExcerpt, /^AGENTIC_PYTHON_PROBE=/mu);
-  assert.match(receipt.commands[0].outputExcerpt, /"prefix": "\/usr"/u);
+  const [python] = receipt.commands;
+  assert.ok(python);
+  assert.equal(python.command[0], realpathSync("/usr/bin/python3"));
+  assert.match(python.outputExcerpt, /^AGENTIC_PYTHON_PROBE=/mu);
+  assert.match(python.outputExcerpt, /"prefix": "\/usr"/u);
 });
 
 test("an exit-zero shell masquerading as .venv Python cannot publish FAST", async (context) => {
@@ -166,7 +168,9 @@ test("a real venv with its standard Python symlink passes the eight-step FAST co
 
   const persisted = repository.runs.at(-1);
   assert.ok(persisted);
-  persisted.commands[1].outputExcerpt = "";
+  const ruff = persisted.commands[1];
+  assert.ok(ruff);
+  ruff.outputExcerpt = "";
   await assert.rejects(
     quality.readyFast(),
     (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_QUALITY_TOOL_OUTPUT",

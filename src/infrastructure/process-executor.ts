@@ -110,6 +110,21 @@ async function terminateLinuxProcessGroup(processGroup: number, graceMs: number)
   }
 }
 
+function spawnCommand(command: readonly string[], { cwd, env }: ProcessExecutionOptions): ChildProcess {
+  const [file, ...args] = command;
+  if (file === undefined) {
+    throw new TypeError('The "file" argument must be of type string. Received undefined');
+  }
+  return spawn(file, args, {
+    cwd,
+    env,
+    shell: false,
+    detached: process.platform === "linux",
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
 export class ProcessExecutor implements ProcessExecutorContract {
   readonly #outputLimitBytes: number;
   readonly #excerptLimitBytes: number;
@@ -131,14 +146,7 @@ export class ProcessExecutor implements ProcessExecutorContract {
     let terminationTask: Promise<void> | undefined;
     let child: ChildProcess;
     try {
-      child = spawn(command[0], command.slice(1), {
-        cwd: options.cwd,
-        env: options.env,
-        shell: false,
-        detached: process.platform === "linux",
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
+      child = spawnCommand(command, options);
     } catch (error) {
       return this.#spawnError(command, started, error);
     }

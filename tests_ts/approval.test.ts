@@ -180,7 +180,7 @@ function fixture(afterPublish?: (index: number) => void): Fixture {
   const store = new MemoryStore();
   const tasks = new TaskService({ id: "0123456789abcdef0123", root }, store, () => CLOCK);
   tasks.create("task-a");
-  const files = new ApprovalFiles(root, { afterPublish });
+  const files = new ApprovalFiles(root, afterPublish === undefined ? {} : { afterPublish });
   let revision = 0;
   const approval = new ApprovalService(tasks, store, files, {
     now: () => CLOCK,
@@ -632,7 +632,7 @@ test("recovery verifies initial and replacement rollback before releasing its re
     const files = new ApprovalFiles(f.root);
     files.publish(target, crashed.revision, previous);
     f.store.afterAbort = () => {
-      f.store.afterAbort = undefined;
+      delete f.store.afterAbort;
       const later = f.store.beginApproval(
         {
           ...draft,

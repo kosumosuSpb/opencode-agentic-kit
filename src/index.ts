@@ -79,13 +79,30 @@ function renderQuality(run: QualityRun, ready = false): string {
   ].join("\n");
 }
 
+function executeTaskCommand(tasks: TaskService, words: readonly string[]): string {
+  const [operation, taskId, extra] = words;
+  if (operation === "status" && taskId === undefined) return renderStatus(tasks.status());
+  if (taskId !== undefined && extra === undefined) {
+    if (operation === "new") return tasks.create(taskId);
+    if (operation === "use") return tasks.use(taskId);
+  }
+  throw new Error("TASK_USAGE: /task status | /task new <id> | /task use <id>");
+}
+
 function pythonProfile(project: ProjectIdentity): PythonQualityProfile {
+  const {
+    AGENTIC_UV_EXECUTABLE: uv,
+    AGENTIC_PYTHON_EXECUTABLE: python,
+    AGENTIC_CRAPPER_EXECUTABLE: crapper,
+    AGENTIC_DRYER_EXECUTABLE: dryer,
+    AGENTIC_MUTATOR_EXECUTABLE: mutator,
+  } = process.env;
   return new PythonQualityProfile(project.root, {
-    trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
-    trustedPythonExecutable: process.env.AGENTIC_PYTHON_EXECUTABLE,
-    trustedCrapperExecutable: process.env.AGENTIC_CRAPPER_EXECUTABLE || undefined,
-    trustedDryerExecutable: process.env.AGENTIC_DRYER_EXECUTABLE || undefined,
-    trustedMutatorExecutable: process.env.AGENTIC_MUTATOR_EXECUTABLE || undefined,
+    ...(uv === undefined ? {} : { trustedUvExecutable: uv }),
+    ...(python === undefined ? {} : { trustedPythonExecutable: python }),
+    ...(crapper ? { trustedCrapperExecutable: crapper } : {}),
+    ...(dryer ? { trustedDryerExecutable: dryer } : {}),
+    ...(mutator ? { trustedMutatorExecutable: mutator } : {}),
   });
 }
 
@@ -114,9 +131,8 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
 function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
   const tasks = new TaskService(project, store);
   const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
-  const profile = new PythonTestCommandProfile(project.root, {
-    trustedUvExecutable: process.env.AGENTIC_UV_EXECUTABLE,
-  });
+  const uv = process.env.AGENTIC_UV_EXECUTABLE;
+  const profile = new PythonTestCommandProfile(project.root, uv === undefined ? {} : { trustedUvExecutable: uv });
   return new TDDService({
     project,
     repository: store.tdd,
@@ -335,15 +351,10 @@ export default Plugin.define({
             .trim()
             .split(/\s+/)
             .filter(Boolean);
-          const operation = words[0] ?? "status";
           const store = await SqliteStore.open(project.id);
           try {
             const tasks = new TaskService(project, store);
-            let result: string;
-            if (operation === "status" && words.length === 1) result = renderStatus(tasks.status());
-            else if (operation === "new" && words.length === 2) result = tasks.create(words[1]);
-            else if (operation === "use" && words.length === 2) result = tasks.use(words[1]);
-            else throw new Error("TASK_USAGE: /task status | /task new <id> | /task use <id>");
+            const result = executeTaskCommand(tasks, words);
             const hint = await currentDesignHint(project, store);
             await showResult(ctx, sessionID, hint ? `${result}\n${hint}` : result);
           } catch (error) {

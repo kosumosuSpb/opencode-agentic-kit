@@ -260,7 +260,7 @@ test("tampered approval snapshots and contradictory stored PASS fail closed", as
   service.assignSession(record.id, "reviewer");
   await service.complete(record.id, "reviewer", result);
   const stored = repo.records[0];
-  assert.ok(stored.result);
+  assert.ok(stored?.result);
   stored.result.verdict = "reject";
   stored.result.findings.push({ severity: "major", description: "broken" });
   await assert.rejects(service.ready("verify"), code("INVALID_REVIEW_RESULT"));
@@ -312,7 +312,7 @@ test("pending TDD blocks Review reservation while historical aborted operations 
   pending.completedAt = "now";
   pending.failure = "earlier test execution aborted";
   const { record, context } = await service.begin("verify");
-  assert.equal(context.tdd.audit[0].status, "aborted");
+  assert.equal(context.tdd.audit[0]?.status, "aborted");
   assert.equal(Object.hasOwn(context, "acceptanceChecks"), false);
   service.assignSession(record.id, "reviewer");
   assert.equal((await service.complete(record.id, "reviewer", result)).status, "passed");
@@ -332,7 +332,7 @@ test("pending TDD blocks session assignment and completion, including the public
   repo.beforeWrite = () => state.evidence.audit.push(pendingTdd());
   await assert.rejects(service.complete(record.id, "reviewer", result), code("REVIEW_TDD_PENDING"));
   assert.equal(repo.get(record.id)?.status, "pending");
-  repo.beforeWrite = undefined;
+  delete repo.beforeWrite;
   assert.equal(service.abort(record.id, "TDD started during Review").status, "aborted");
 });
 

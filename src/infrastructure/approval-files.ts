@@ -26,7 +26,7 @@ export interface ApprovalFileHooks {
 interface Publication {
   path: string;
   content: string;
-  previous?: string;
+  previous: string | undefined;
   temporary: string;
   backup: string;
 }
@@ -86,8 +86,7 @@ export class ApprovalFiles {
   publish(target: ActiveTaskContext, revision: ApprovalRevision, previous?: ApprovalRevision): void {
     const publications = this.#publications(target, revision, previous);
     for (const publication of publications) this.#assertExpected(publication.path, publication.previous);
-    for (let index = 0; index < publications.length; index += 1) {
-      const publication = publications[index];
+    for (const [index, publication] of publications.entries()) {
       this.#writeTemporary(publication);
       this.#assertExpected(publication.path, publication.previous);
       if (publication.previous === undefined) {
