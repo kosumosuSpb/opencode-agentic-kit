@@ -12,6 +12,15 @@
 - Reviewer is read-only and must see current verify receipt.
 - This workflow does NOT constitute OS sandbox isolation; use a separate Linux user/CI runner for hostile code.
 
+## Native OpenCode v0.9
+
+- Register new agents with `ctx.agent.transform(editor => editor.update(id, fn))`:
+  `update` is an upsert in OpenCode 2.4.1, verified against the real runtime and
+  upstream source. Do not look for a separate `add` or require a config-writing
+  installer. See `docs/development.md` for the source link and permissions caveat.
+- Workflow hints should reflect the actual current task and valid next user actions;
+  do not require users to memorize internal TDD and Quality Gate commands.
+
 ## Project checks
 
 - Use the exact Runner command supplied by Agentic Kit. For direct repository

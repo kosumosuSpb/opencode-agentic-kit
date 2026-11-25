@@ -26,6 +26,30 @@ Installer-тесты используют только временные `HOME`
 реальную глобальную установку OpenCode. Изменения installer/upgrade/rollback требуют
 тестов прерывания и idempotent recovery.
 
+## Native OpenCode 2.4.1: регистрация агентов
+
+`ctx.agent.transform(editor => editor.update(id, callback))` создаёт агента,
+если ID отсутствует, и обновляет существующего агента иначе. Отдельный `add`
+не нужен. Это подтверждено [исходником OpenCode v2.4.1, packages/core/src/agent.ts](https://github.com/anomalyco/opencode/blob/v2.4.1/packages/core/src/agent.ts)
+и экспериментом на настоящем OpenCode 2.4.1 с чистой конфигурацией:
+
+```typescript
+await ctx.agent.transform((editor) => {
+  editor.update("agentic-probe", (agent) => {
+    agent.description = "Created with editor.update";
+    agent.mode = "primary";
+  });
+});
+```
+
+`agent.list` возвращает новый ID с заданными свойствами. Это пример только
+регистрации, не безопасная конфигурация роли: новый агент получает разрешения
+по умолчанию от хоста. Architect, Developer и Reviewer должны иметь явно
+заданные ограничения, проверенные на реальном runtime, включая влияние
+пользовательской конфигурации. При переносе ролей требуется regression test
+на чистой конфигурации без предварительно созданных агентов и без legacy installer.
+Не изменять пользовательские файлы конфигурации только ради регистрации ролей.
+
 ## Quality Gates
 
 Runner выбирает backend так:
