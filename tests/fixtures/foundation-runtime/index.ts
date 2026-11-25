@@ -23,6 +23,8 @@ const requestSchema = {
     projectRoot: { type: "string" },
     stateRoot: { type: "string" },
     taskId: { type: "string" },
+    sessionID: { type: "string" },
+    resources: { type: "array", items: { type: "string" } },
     action: { type: "string" },
     version: { type: "integer" },
     mode: { type: "string" },
@@ -47,6 +49,7 @@ const rpcMethod = { input: requestSchema, output: {} } as const;
 const FoundationTestRpc = Rpc.define({
   id: "agentic-kit-foundation-test",
   methods: {
+    rolePermission: rpcMethod,
     storageInfo: rpcMethod,
     environmentFingerprint: rpcMethod,
     createTask: rpcMethod,
@@ -75,6 +78,8 @@ interface Request {
   projectRoot: string;
   stateRoot: string;
   taskId?: string;
+  sessionID?: string;
+  resources?: string[];
   action?: string;
   version?: number;
   mode?: string;
@@ -97,7 +102,7 @@ function parseRequest(value: unknown): Request {
   if (typeof input.projectRoot !== "string" || typeof input.stateRoot !== "string") {
     throw new TypeError("RPC request requires projectRoot and stateRoot");
   }
-  for (const field of ["taskId", "action", "mode", "crapperPath", "dryerPath"] as const) {
+  for (const field of ["taskId", "sessionID", "action", "mode", "crapperPath", "dryerPath"] as const) {
     if (input[field] !== undefined && typeof input[field] !== "string") {
       throw new TypeError(`${field} must be a string`);
     }
@@ -121,6 +126,12 @@ function parseRequest(value: unknown): Request {
     (!Array.isArray(input.command) || !input.command.every((item) => typeof item === "string"))
   ) {
     throw new TypeError("command must be a string array");
+  }
+  if (
+    input.resources !== undefined &&
+    (!Array.isArray(input.resources) || !input.resources.every((item) => typeof item === "string"))
+  ) {
+    throw new TypeError("resources must be a string array");
   }
   return input as unknown as Request;
 }
@@ -279,6 +290,20 @@ export default Plugin.define({
   id: "agentic-kit-foundation-test-wrapper",
   async setup(ctx) {
     const registration = await ctx.rpc.register(FoundationTestRpc, {
+      rolePermission: withRequest(async (raw) => {
+        const { sessionID, action, resources } = raw;
+        if (!sessionID || !action || !resources) throw new Error("Missing permission probe input");
+        // Real OpenCode permission evaluation; this fixture does not execute the requested action.
+        return await capture(raw, async () => {
+          await ctx.permission.assert({
+            sessionID,
+            action,
+            resources,
+            save: [],
+          });
+          return { allowed: true };
+        });
+      }),
       environmentFingerprint: withRequest(
         async (raw) =>
           await capture(raw, () =>

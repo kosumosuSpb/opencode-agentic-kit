@@ -1346,6 +1346,102 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(linked_file_error["error"]["code"], "INVALID_STATE_FILE")
         self.assertEqual(outside.read_text(encoding="utf-8"), "unchanged")
 
+    def test_native_roles_registered_without_installer_and_preserve_models(self) -> None:
+        roles = {"architect", "developer", "reviewer"}
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        configured = model.config()
+        configured["agents"] = {
+            role: {
+                "model": "review-fixture/review-fixture",
+                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            }
+            for role in roles
+        }
+        for extra_config in ({}, configured):
+            with self.subTest(configured=bool(extra_config)):
+                production = OpenCodeServer(
+                    self.project, plugins=[ROOT, PLUGIN] if extra_config else [ROOT],
+                    expected_plugin="agentic-kit.workflow.v0.9",
+                    extra_config=extra_config,
+                    extra_environment={"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key"},
+                )
+                try:
+                    response = production.request("agent.list")
+                    agents = {item["id"]: item for item in response.get("data", response)}
+                    self.assertTrue(roles <= agents.keys(), agents.keys())
+                    blanket_allow = {"action": "*", "resource": "*", "effect": "allow"}
+                    for role in roles:
+                        agent = agents[role]
+                        self.assertEqual(agent["mode"], "primary")
+                        self.assertFalse(agent["hidden"])
+                        self.assertTrue(agent["system"])
+                        self.assertEqual(agent["permissions"][0], {
+                            "action": "*", "resource": "*", "effect": "deny",
+                        })
+                        if extra_config:
+                            self.assertEqual(agent["model"]["providerID"], "review-fixture")
+                            self.assertEqual(agent["model"]["id"], "review-fixture")
+                        else:
+                            self.assertNotIn(blanket_allow, agent["permissions"])
+                    # Other OpenCode transforms append rules (e.g. browser denies).
+                    # Check Kit's own Reviewer allowlist, not the complete host ruleset.
+                    reviewer_rules = agents["reviewer"]["permissions"]
+                    self.assertEqual(
+                        {item["action"] for item in reviewer_rules[1:4]
+                         if item["effect"] == "allow" and item["resource"] == "*"},
+                        {"agentic_review_files", "agentic_review_read", "agentic_review_submit"},
+                    )
+                    if not extra_config:
+                        self.assertTrue(all(item["effect"] == "deny" for item in reviewer_rules[4:]),
+                                        reviewer_rules)
+                    if extra_config:
+                        sessions = {}
+                        for role in roles:
+                            created = production.request("session.create", "--data", json.dumps({
+                                "location": {"directory": str(self.project)},
+                                "agent": role,
+                            }))
+                            session = created.get("data", created)
+                            self.assertEqual(session["agent"], role)
+                            sessions[role] = session["id"]
+
+                        def permission(role, action, resource):
+                            return production.rpc("rolePermission", self.request(
+                                sessionID=sessions[role], action=action, resources=[resource], captureErrors=True,
+                            ))
+
+                        def check_permissions(active, inactive):
+                            self.assertEqual(permission("architect", "edit", f".agentic/tasks/{active}/drafts/spec.md"), {"allowed": True})
+                            self.assertIn("error", permission("architect", "edit", f".agentic/tasks/{inactive}/drafts/spec.md"))
+                            self.assertIn("error", permission("architect", "edit", "app.py"))
+                            self.assertIn("error", permission("architect", "shell", "pwd"))
+                            self.assertEqual(permission("developer", "edit", "app.py"), {"allowed": True})
+                            self.assertIn("error", permission("developer", "edit", f"specs/tasks/{active}/approved.md"))
+                            self.assertIn("error", permission("developer", "edit", f".agentic/tasks/{active}/drafts/spec.md"))
+                            self.assertIn("error", permission("reviewer", "shell", "pwd"))
+                            self.assertIn("error", permission("reviewer", "edit", "app.py"))
+                            self.assertIn("error", permission("reviewer", "agentic_review_read", "*"))
+
+                        production.request("session.command", "--param", f"sessionID={sessions['architect']}",
+                                           "--data", json.dumps({"name": "task", "text": "new one"}))
+                        # First exercise the role-level user config, without a session override.
+                        check_permissions("one", "two")
+                        for role in roles:
+                            production.request(
+                                "session.update", "--param", f"sessionID={sessions[role]}",
+                                "--data", json.dumps({"permissions": [blanket_allow]}),
+                            )
+                            updated = production.request("session.get", "--param", f"sessionID={sessions[role]}")
+                            session = updated.get("data", updated)
+                            self.assertEqual(session["permissions"], [blanket_allow])
+                        # Then exercise session overrides and a changed active task.
+                        production.request("session.command", "--param", f"sessionID={sessions['architect']}",
+                                           "--data", json.dumps({"name": "task", "text": "new two"}))
+                        check_permissions("two", "one")
+                finally:
+                    production.close()
+
     def test_environment_inspection_and_confirmed_preparation(self) -> None:
         # Real OpenCode, permissions, Python probe, and subprocess execution; no package downloads.
         (self.project / "pyproject.toml").write_text("[project]\nname = 'fixture'\nversion = '0.1'\n", encoding="utf-8")

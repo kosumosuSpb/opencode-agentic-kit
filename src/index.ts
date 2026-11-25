@@ -16,6 +16,7 @@ import {
   workflowFingerprint,
 } from "./infrastructure/environment-state.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
+import { OpenCodeRoles } from "./infrastructure/opencode-roles.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
 import { PythonEnvironment, renderEnvironment } from "./infrastructure/python-environment.ts";
 import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
@@ -180,6 +181,17 @@ async function showResult(ctx: Plugin.Context, sessionID: string, result: string
 export default Plugin.define({
   id: "agentic-kit.workflow.v0.9",
   async setup(ctx) {
+    const roles = new OpenCodeRoles(ctx, async (sessionID) => {
+      const project = await currentProject(ctx, sessionID);
+      const store = await SqliteStore.open(project.id);
+      try {
+        const task = new TaskService(project, store.tasks).getActiveContext();
+        return { root: project.root, paths: [task.draftSpec, task.draftPlan] };
+      } finally {
+        store.close();
+      }
+    });
+    const disposeRoles = await roles.register();
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
@@ -547,6 +559,7 @@ export default Plugin.define({
       await registration.dispose();
       await permissionRegistration.dispose();
       await disposeReview();
+      await disposeRoles();
     };
   },
 });
