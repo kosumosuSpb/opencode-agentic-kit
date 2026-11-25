@@ -1,0 +1,425 @@
+{
+  "version": 1,
+  "sources": [
+    "src/core/acceptance.ts",
+    "src/core/approval.ts",
+    "src/core/errors.ts",
+    "src/core/fingerprint.ts",
+    "src/core/project.ts",
+    "src/core/quality.ts",
+    "src/core/review-result.ts",
+    "src/core/review.ts",
+    "src/core/tasks.ts",
+    "src/core/tdd-command.ts",
+    "src/core/tdd.ts",
+    "src/index.ts",
+    "src/infrastructure/approval-files.ts",
+    "src/infrastructure/environment-state.ts",
+    "src/infrastructure/git.ts",
+    "src/infrastructure/opencode-design.ts",
+    "src/infrastructure/opencode-review.ts",
+    "src/infrastructure/opencode-roles.ts",
+    "src/infrastructure/opencode-workflow-model.ts",
+    "src/infrastructure/process-executor.ts",
+    "src/infrastructure/python-environment.ts",
+    "src/infrastructure/python-quality-profile.ts",
+    "src/infrastructure/python-test-command.ts",
+    "src/infrastructure/python-verify-runner.ts",
+    "src/infrastructure/review-session.ts",
+    "src/infrastructure/review-source.ts",
+    "src/infrastructure/sqlite-acceptance-repository.ts",
+    "src/infrastructure/sqlite-approval-repository.ts",
+    "src/infrastructure/sqlite-database.ts",
+    "src/infrastructure/sqlite-quality-repository.ts",
+    "src/infrastructure/sqlite-review-repository.ts",
+    "src/infrastructure/sqlite-store.ts",
+    "src/infrastructure/sqlite-task-repository.ts",
+    "src/infrastructure/sqlite-tdd-repository.ts",
+    "src/infrastructure/state-path.ts"
+  ],
+  "cognitive": {
+    "src/core/approval.ts export function acceptanceCriterionIds(text: string, label: string): string[] {": [
+      17
+    ],
+    "src/core/quality.ts async #runExtended(level: \"verify\" | \"full\", signal?: AbortSignal): Promise<QualityRun> {": [
+      20
+    ],
+    "src/core/tdd-command.ts export function commandWords(input: string): string[] {": [
+      21
+    ],
+    "src/core/tdd-command.ts export function parseTddCommand(input: string): TddRequest {": [
+      25
+    ],
+    "src/index.ts description: \"Inspect or explicitly prepare the Python environment: /env inspect | /env prepare\", / execute: async ({ sessionID, prompt }) => {": [
+      27
+    ],
+    "src/index.ts description: \"Task management: status, new <id>, use <id>\", / execute: async ({ sessionID, prompt }) => {": [
+      20
+    ],
+    "src/index.ts description: \"Run a native Quality Gate: /gate fast | /gate verify | /gate full\", / execute: async ({ sessionID, prompt }) => {": [
+      16
+    ],
+    "src/index.ts description: \"Check current native Quality evidence: /ready fast | /ready verify | /ready full\", / execute: async ({ sessionID, prompt }) => {": [
+      16
+    ],
+    "src/infrastructure/approval-files.ts rollback(target: ActiveTaskContext, pending: ApprovalRevision, previous?: ApprovalRevision): void {": [
+      26
+    ],
+    "src/infrastructure/environment-state.ts const id = randomUUID(); / database.transaction(() => {": [
+      21
+    ],
+    "src/infrastructure/opencode-roles.ts async #effect(": [
+      42
+    ],
+    "src/infrastructure/python-environment.ts async function manifests(root: string): Promise<Record<string, string>> {": [
+      17
+    ],
+    "src/infrastructure/python-environment.ts async inspect(signal?: AbortSignal): Promise<EnvironmentInspection> {": [
+      63
+    ],
+    "src/infrastructure/python-environment.ts async plan(signal?: AbortSignal): Promise<EnvironmentPlan> {": [
+      20
+    ],
+    "src/infrastructure/python-environment.ts async prepare(": [
+      53
+    ],
+    "src/infrastructure/python-quality-profile.ts const files: string[] = []; / const visit = async (directory: string): Promise<void> => {": [
+      21
+    ],
+    "src/infrastructure/python-verify-runner.ts async #mutationCheck(journal: CommandJournal, coverage: CoverageWorkspace): Promise<void> {": [
+      27
+    ],
+    "src/infrastructure/review-source.ts async read(path: string, offset: number): Promise<{ text: string; nextOffset: number | null }> {": [
+      19
+    ],
+    "src/infrastructure/sqlite-approval-repository.ts ): { kind: \"existing\" | \"pending\"; revision: ApprovalRevision } { / return this.database.transaction(() => {": [
+      18
+    ],
+    "src/infrastructure/sqlite-quality-repository.ts function parseMutation(value: string, runId: string): QualityMutationEvidence | null {": [
+      18
+    ],
+    "src/infrastructure/sqlite-review-repository.ts replace(expected: ReviewRecord, next: ReviewRecord, assertCurrent: () => void): void { / this.#database.transaction(() => {": [
+      32
+    ]
+  },
+  "dependencies": {
+    "circular: src/core/approval.ts -> src/infrastructure/approval-files.ts (src/infrastructure/approval-files.ts -> src/core/approval.ts)": [
+      1
+    ],
+    "core-to-infrastructure: src/core/approval.ts -> src/infrastructure/approval-files.ts": [
+      1
+    ],
+    "core-to-infrastructure: src/core/fingerprint.ts -> src/infrastructure/git.ts": [
+      1
+    ],
+    "core-to-infrastructure: src/core/project.ts -> src/infrastructure/git.ts": [
+      1
+    ]
+  },
+  "graph": {
+    "sources": 35,
+    "edges": 187
+  },
+  "duplication": {
+    "percentage": 2.271216485707955,
+    "clones": 18
+  },
+  "coverage": {
+    "lines": {
+      "covered": 2650,
+      "total": 2920
+    },
+    "branches": {
+      "covered": 2104,
+      "total": 2626
+    },
+    "functions": {
+      "covered": 479,
+      "total": 492
+    }
+  },
+  "crap": {
+    "src/core/tdd.ts testRunner": [
+      79.8992023573642
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#copyTests": [
+      72
+    ],
+    "src/core/quality.ts assertVerifyEvidence": [
+      60.51183263824005
+    ],
+    "src/infrastructure/python-environment.ts PythonEnvironment.inspect": [
+      56.77192405687516
+    ],
+    "src/infrastructure/process-executor.ts killTree": [
+      56
+    ],
+    "src/infrastructure/sqlite-quality-repository.ts parseMutation": [
+      54.522396646667225
+    ],
+    "src/infrastructure/opencode-roles.ts OpenCodeRoles.#effect": [
+      52.38044522265383
+    ],
+    "src/infrastructure/python-environment.ts PythonEnvironment.prepare": [
+      50.52771387572886
+    ],
+    "src/infrastructure/sqlite-tdd-repository.ts SqliteTddRepository.#assertContext": [
+      44.3
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.#assertRecoverable": [
+      32.69582118561712
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.rollback": [
+      28.400124999999996
+    ],
+    "src/core/tdd-command.ts parseTddCommand": [
+      27.8876953125
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#mutationCheck": [
+      27.78652708238507
+    ],
+    "src/core/quality.ts assertMutationEvidence": [
+      26
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertWheelCommands": [
+      24.46823374702063
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.publish": [
+      22.5
+    ],
+    "src/core/approval.ts acceptanceCriterionIds": [
+      21
+    ],
+    "src/core/quality.ts QualityService.#runExtended": [
+      20.551661356395076
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#execute": [
+      20.43008345206595
+    ],
+    "src/infrastructure/review-source.ts ReviewSource.read": [
+      20.05761316872428
+    ],
+    "src/core/quality.ts processIsAlive": [
+      20
+    ],
+    "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertFastEvidence": [
+      19.9814453125
+    ],
+    "src/core/review.ts ReviewService.#context": [
+      19.13155976676385
+    ],
+    "src/core/approval.ts ApprovalService.#resolveFinalization": [
+      19.125
+    ],
+    "src/infrastructure/opencode-review.ts checkSession": [
+      18.737039819684448
+    ],
+    "src/core/quality.ts assertQualityRunIntegrity": [
+      18.52017752938276
+    ],
+    "src/infrastructure/python-environment.ts manifests": [
+      18.515625
+    ],
+    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.#resolveUv": [
+      18.515625
+    ],
+    "src/core/tdd.ts assertTddOperationIntegrity": [
+      17.76513427401001
+    ],
+    "src/core/quality.ts assertSuccessfulCommand": [
+      17.732813673929375
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#verifyWheel": [
+      17.563000000000002
+    ],
+    "src/infrastructure/sqlite-quality-repository.ts parseWheel": [
+      17.563000000000002
+    ],
+    "src/core/fingerprint.ts hashFile": [
+      17.233796296296294
+    ],
+    "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertVerifyEvidence": [
+      17.233796296296294
+    ],
+    "src/core/tdd-command.ts commandWords": [
+      17.0625
+    ],
+    "src/infrastructure/python-environment.ts renderEnvironment": [
+      17.01644287664998
+    ],
+    "src/infrastructure/python-environment.ts PythonEnvironment.plan": [
+      16.799999999999997
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.verifyPublished": [
+      16.66666666666667
+    ],
+    "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertFullEvidence": [
+      16.512026239067055
+    ],
+    "src/infrastructure/opencode-review.ts OpenCodeReview.verify": [
+      16.083972282586412
+    ],
+    "src/infrastructure/process-executor.ts ProcessExecutor.execute": [
+      15.533333333333333
+    ],
+    "src/core/tdd.ts validateRequest": [
+      15.481481481481488
+    ],
+    "src/index.ts execute": [
+      15.201506208019541,
+      13.580246913580245,
+      10.5,
+      10.5
+    ],
+    "src/infrastructure/process-executor.ts linuxProcessIdentity": [
+      14.555393586005827
+    ],
+    "src/infrastructure/python-quality-profile.ts assertPythonProbe": [
+      14.3828125
+    ],
+    "src/infrastructure/python-verify-runner.ts mutationTotals": [
+      14.26886145404664
+    ],
+    "src/infrastructure/opencode-roles.ts safeFileTarget": [
+      14.25
+    ],
+    "src/index.ts renderQuality": [
+      13.271484375
+    ],
+    "src/core/quality.ts QualityService.#readyExtended": [
+      13.152
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertMutationReceipt": [
+      12.890625
+    ],
+    "src/core/acceptance.ts AcceptanceService.acceptPrepared": [
+      12.419825072886297
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.#readRegular": [
+      12.332361516034984
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertCommandJournal": [
+      12.197530864197532
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#coverageChecks": [
+      12.06554392353209
+    ],
+    "src/infrastructure/sqlite-database.ts SqliteDatabase.#loadOrInitializeLocked": [
+      12.018
+    ],
+    "src/core/review-result.ts validateReviewResult": [
+      12.015549076773567
+    ],
+    "src/core/approval.ts ApprovalService.#rollbackOwnOperation": [
+      12
+    ],
+    "src/core/review-result.ts finding": [
+      12
+    ],
+    "src/infrastructure/python-environment.ts PythonEnvironment.optional": [
+      12
+    ],
+    "src/infrastructure/sqlite-approval-repository.ts SqliteApprovalRepository.approvalRevision": [
+      12
+    ],
+    "src/infrastructure/python-quality-profile.ts PythonQualityProfile.projectPython": [
+      11.968
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#copyTestToolchain": [
+      11.968
+    ],
+    "src/infrastructure/sqlite-quality-repository.ts SqliteQualityRepository.#assertContext": [
+      11.375
+    ],
+    "src/core/acceptance.ts AcceptanceService.prepare": [
+      11.302666395277836
+    ],
+    "src/infrastructure/approval-files.ts ApprovalFiles.#movePreviousAside": [
+      11.103515625
+    ],
+    "src/infrastructure/sqlite-tdd-repository.ts SqliteTddRepository.#map": [
+      10.6591796875
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.assertEvidence": [
+      10.364132908511607
+    ],
+    "src/infrastructure/sqlite-acceptance-repository.ts SqliteAcceptanceRepository.get": [
+      10.291545189504374
+    ],
+    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.resolve": [
+      10.137174211248286
+    ],
+    "src/infrastructure/python-quality-profile.ts visit": [
+      10.0244140625
+    ]
+  },
+  "knip": {
+    "exports: src/core/approval.ts APPROVED_STATUS": [
+      1
+    ],
+    "exports: src/core/approval.ts approvedDocument": [
+      1
+    ],
+    "types: src/core/approval.ts ApprovalRevisionStatus": [
+      1
+    ],
+    "exports: src/core/project.ts projectId": [
+      1
+    ],
+    "exports: src/core/tdd-command.ts commandWords": [
+      1
+    ],
+    "exports: src/infrastructure/state-path.ts defaultStateRoot": [
+      1
+    ],
+    "types: src/core/quality.ts QualityVerifiedMutationEvidence": [
+      1
+    ],
+    "types: src/core/quality.ts QualityFailedMutationEvidence": [
+      1
+    ],
+    "types: src/core/quality.ts QualityWheelNotRun": [
+      1
+    ],
+    "types: src/core/review.ts ReviewStatus": [
+      1
+    ],
+    "types: src/core/tdd.ts TddOperationStatus": [
+      1
+    ],
+    "types: src/infrastructure/review-session.ts ReviewSubmission": [
+      1
+    ],
+    "types: src/core/review-result.ts ReviewVerdict": [
+      1
+    ],
+    "types: src/core/review-result.ts ReviewSeverity": [
+      1
+    ],
+    "types: src/core/review-result.ts CriterionStatus": [
+      1
+    ],
+    "types: src/core/review-result.ts ReviewFinding": [
+      1
+    ],
+    "types: src/core/review-result.ts CriterionAssessment": [
+      1
+    ]
+  },
+  "mutation": {
+    "sources": [
+      "src/core/tasks.ts"
+    ],
+    "tests": [
+      "tests_ts/tasks.test.ts"
+    ],
+    "covered": 59,
+    "total": 65,
+    "counts": {
+      "Killed": 59,
+      "Timeout": 0,
+      "Survived": 6,
+      "NoCoverage": 0
+    }
+  }
+}

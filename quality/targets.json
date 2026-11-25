@@ -1,0 +1,11 @@
+{
+  "coverage": { "lines": 95, "branches": 90, "functions": 95 },
+  "duplication": 3,
+  "crap": 10,
+  "cognitiveComplexity": 15,
+  "mutation": 90,
+  "dependencyCycles": 0,
+  "forbiddenDependencies": 0,
+  "confirmedUnusedProductionCode": 0,
+  "typecheckErrors": 0
+}

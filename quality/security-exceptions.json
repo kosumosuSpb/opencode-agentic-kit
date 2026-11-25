@@ -1,0 +1,34 @@
+[
+  {
+    "advisory": "GHSA-3g3m-2fjr-6pw4",
+    "package": "glob",
+    "version": "13.0.5",
+    "scope": "production",
+    "justification": "Accept the residual cancellation risk for QG-01 acceptance while @opencode/util 2.4.1 pins glob 13.0.5. The fix requires glob 14, outside that pin.",
+    "expiresOn": "2026-12-25"
+  },
+  {
+    "advisory": "GHSA-3g3m-2fjr-6pw4",
+    "package": "glob",
+    "version": "10.5.0",
+    "scope": "production",
+    "justification": "Accept the residual cancellation risk for QG-01 acceptance on the GCP authentication dependency path. Rimraf 5 requires glob 10, and downgrading gcp-metadata would revert its metadata error handling changes.",
+    "expiresOn": "2026-12-25"
+  },
+  {
+    "advisory": "GHSA-g3hv-75wg-m249",
+    "package": "minimatch",
+    "version": "10.2.5",
+    "scope": "production",
+    "justification": "Accept the residual denial-of-service risk for QG-01 acceptance while @opencode/util 2.4.1 pins minimatch 10.2.5. Stryker shares this installation and its supported range also excludes the minimatch 11 fix.",
+    "expiresOn": "2026-12-25"
+  },
+  {
+    "advisory": "GHSA-g3hv-75wg-m249",
+    "package": "minimatch",
+    "version": "9.0.9",
+    "scope": "production",
+    "justification": "Accept the residual denial-of-service risk for QG-01 acceptance on the GCP authentication dependency path. The glob 10 installation under rimraf requires minimatch 9, outside the patched minimatch 11 line.",
+    "expiresOn": "2026-12-25"
+  }
+]

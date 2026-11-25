@@ -1,7 +1,13 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
   "files": {
-    "includes": ["src/**/*.ts", "tests_ts/**/*.ts", "tests/fixtures/foundation-runtime/**/*.ts"]
+    "includes": [
+      "src/**/*.ts",
+      "tests_ts/**/*.ts",
+      "tests/fixtures/foundation-runtime/**/*.ts",
+      "quality/**/*.mjs",
+      "quality/**/*.cjs"
+    ]
   },
   "formatter": {
     "enabled": true,
