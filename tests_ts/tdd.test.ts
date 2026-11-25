@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,6 +18,7 @@ import {
 import { parseTddCommand } from "../src/core/tdd-command.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../src/infrastructure/python-test-command.ts";
+import { pythonWorkflowExecutor } from "../src/infrastructure/python-toolchain.ts";
 
 interface LinuxProcessState {
   state: string;
@@ -166,7 +167,7 @@ class FakeExecutor implements ProcessExecutorContract {
   }
 }
 
-function fixture() {
+function fixture(resolveCommand: (command: readonly string[]) => Promise<string[]> = async (command) => [...command]) {
   const repository = new MemoryTddRepository();
   const executor = new FakeExecutor();
   let taskId = "task-a";
@@ -177,7 +178,7 @@ function fixture() {
     project: { id: "project-a", root: "/project" },
     repository,
     executor,
-    resolveCommand: async (command) => [...command],
+    resolveCommand,
     activeContext: () => ({ taskId, approvalRevisionId: revisionId }),
     fingerprint: async () => fingerprintValue,
     operationId: () => `operation-${++sequence}`,
@@ -325,6 +326,35 @@ test("unittest import and discovery errors abort RED and do not open GREEN", asy
   );
 });
 
+test("resolved uv unittest commands still reject RED runner errors", async () => {
+  const { executor, service } = fixture(async () => [
+    "/trusted/uv",
+    "run",
+    "--project",
+    "/project",
+    "--locked",
+    "--no-sync",
+    "--no-python-downloads",
+    "--no-active",
+    "--no-env-file",
+    "python",
+    "-m",
+    "unittest",
+    "discover",
+  ]);
+  executor.result = { ...executor.result, stderr: "FAILED (errors=1)\n" };
+  await assert.rejects(
+    service.record({
+      cycleId: "uv-unittest-import",
+      stage: "red",
+      scope: "feature",
+      expectedFailure: "expected assertion failure",
+      command: ["uv", "run", "--locked", "python", "-m", "unittest", "discover"],
+    }),
+    { code: "TDD_RED_RUNNER_ERROR" },
+  );
+});
+
 test("Evidence API separates confirmed records from audit operations and rejects corrupt completed data", async () => {
   const context = fixture();
   await context.service.record({
@@ -428,6 +458,8 @@ test("Python profile rejects an unpinned executable masquerading as uv", async (
     await assert.rejects(new PythonTestCommandProfile(root).resolve([fakeUv, "run", "--locked", "pytest"]), {
       code: "TDD_COMMAND_DENIED",
     });
+    await mkdir(join(root, ".venv", "bin"), { recursive: true });
+    await symlink("/bin/sh", join(root, ".venv", "bin", "python"));
     assert.deepEqual(
       await new PythonTestCommandProfile(root, { trustedUvExecutable: fakeUv }).resolve([
         "uv",
@@ -437,11 +469,49 @@ test("Python profile rejects an unpinned executable masquerading as uv", async (
         "-m",
         "pytest",
       ]),
-      [fakeUv, "run", "--locked", "python", "-m", "pytest"],
+      [
+        fakeUv,
+        "run",
+        "--project",
+        root,
+        "--locked",
+        "--no-sync",
+        "--no-python-downloads",
+        "--no-active",
+        "--no-env-file",
+        "python",
+        "-m",
+        "pytest",
+      ],
     );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("uv TDD requires a prepared project interpreter", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "agentic-uv-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const uv = join(root, "uv");
+  await writeFile(uv, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const profile = new PythonTestCommandProfile(root, { trustedUvExecutable: uv });
+  await assert.rejects(profile.resolve(["uv", "run", "--locked", "pytest"]), {
+    code: "MISSING_PYTHON_ENVIRONMENT",
+  });
+});
+
+test("Python workflow execution pins the prepared environment instead of inherited overrides", async () => {
+  const executor = pythonWorkflowExecutor("/project", new ProcessExecutor());
+  const result = await executor.execute(
+    ["/bin/sh", "-c", 'printf "%s|%s|%s|%s" "$UV_PROJECT_ENVIRONMENT" "$UV_ISOLATED" "$UV_PYTHON" "$CUSTOM"'],
+    {
+      cwd: process.cwd(),
+      timeoutMs: 5_000,
+      env: { UV_PROJECT_ENVIRONMENT: "/other", UV_ISOLATED: "1", UV_PYTHON: "3.99", CUSTOM: "preserved" },
+    },
+  );
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, "/project/.venv|||preserved");
 });
 
 test("ProcessExecutor captures real exits with bounded output", async () => {

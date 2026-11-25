@@ -259,7 +259,7 @@ export class TDDService {
         signal: request.signal,
       });
       fingerprintAfter = await this.#options.fingerprint();
-      assertExpectedResult(request.stage, command, result);
+      assertExpectedResult(request.stage, request.command, result);
       const current = this.#options.activeContext();
       if (current.taskId !== context.taskId) {
         throw new WorkflowError("TDD_TASK_CHANGED", "The active task changed while tests were running");

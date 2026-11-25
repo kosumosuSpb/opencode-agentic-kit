@@ -7,6 +7,7 @@ import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import { fingerprint } from "../core/fingerprint.ts";
 import type { ProcessExecutorContract } from "../core/tdd.ts";
 import { COMPANION_NAMES, type PythonQualityProfile } from "./python-quality-profile.ts";
+import { pythonEnvironment } from "./python-toolchain.ts";
 
 const QUALITY_PACKAGES = ["ruff", "mypy", "pytest", "pytest-cov", "coverage", "packaging"] as const;
 // Temporary v0.9 distribution until upstream publishes supported packages.
@@ -138,34 +139,6 @@ async function manifests(root: string): Promise<Record<string, string>> {
   return result;
 }
 
-function environment(root: string): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const key of [
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "VIRTUAL_ENV",
-    "CONDA_PREFIX",
-    "UV_PROJECT_ENVIRONMENT",
-    "UV_NO_SYNC",
-    "UV_ACTIVE",
-    "PIP_TARGET",
-    "PIP_PREFIX",
-    "PIP_USER",
-    "PIP_ROOT",
-    "PIP_DRY_RUN",
-    "UV_FROZEN",
-    "UV_NO_PROJECT",
-  ])
-    delete env[key];
-  return {
-    ...env,
-    PYTHONDONTWRITEBYTECODE: "1",
-    PIP_DISABLE_PIP_VERSION_CHECK: "1",
-    PIP_CONFIG_FILE: "/dev/null",
-    UV_PROJECT_ENVIRONMENT: join(root, ".venv"),
-  };
-}
-
 export class PythonEnvironment {
   readonly root: string;
   readonly profile: PythonQualityProfile;
@@ -202,7 +175,7 @@ export class PythonEnvironment {
       const names = [...QUALITY_PACKAGES, "pip", "setuptools", "wheel"];
       const result = await this.executor.execute([python, "-I", "-B", "-c", PROBE, this.root, JSON.stringify(names)], {
         cwd: this.root,
-        env: environment(this.root),
+        env: pythonEnvironment(this.root),
         timeoutMs: 15_000,
         signal,
       });
@@ -243,7 +216,7 @@ export class PythonEnvironment {
       if (probe.packages.pip) {
         const check = await this.executor.execute([python, "-I", "-B", "-m", "pip", "check"], {
           cwd: this.root,
-          env: environment(this.root),
+          env: pythonEnvironment(this.root),
           timeoutMs: 15_000,
           signal,
         });
@@ -281,7 +254,7 @@ export class PythonEnvironment {
             JSON.stringify(COMPANION_COMMITS),
             JSON.stringify(COMPANION_DEPENDENCIES),
           ],
-          { cwd: this.root, env: environment(this.root), timeoutMs: 15_000, signal },
+          { cwd: this.root, env: pythonEnvironment(this.root), timeoutMs: 15_000, signal },
         );
         if (result.termination === "exit" && result.exitCode === 0) {
           try {
@@ -420,7 +393,7 @@ export class PythonEnvironment {
             throw new WorkflowError("ENVIRONMENT_PREPARE_BLOCKED", "Companion environment is unavailable");
           const probe = await this.executor.execute([command[0], "-I", "-B", "-c", COMPANION_PREFIX_PROBE, tools], {
             cwd: this.root,
-            env: environment(this.root),
+            env: pythonEnvironment(this.root),
             timeoutMs: 15_000,
             signal,
           });
@@ -451,7 +424,7 @@ export class PythonEnvironment {
         safeToRelease = false;
         const result = await this.executor.execute(command, {
           cwd: this.root,
-          env: environment(this.root),
+          env: pythonEnvironment(this.root),
           timeoutMs: 10 * 60_000,
           signal,
         });

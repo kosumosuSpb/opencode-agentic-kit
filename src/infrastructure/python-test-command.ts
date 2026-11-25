@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { WorkflowError } from "../core/errors.ts";
+import { projectPython, uvRunPrefix } from "./python-toolchain.ts";
 
 const MODULES = new Set(["pytest", "unittest"]);
 const PREDEFINED_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
@@ -83,6 +84,17 @@ export class PythonTestCommandProfile {
       command[2] === "--locked" &&
       (command[3] === "pytest" || (command[3] === "python" && command[4] === "-m" && MODULES.has(command[5] ?? "")));
     if (!shape) return this.#denied();
+    const selected = await this.#trustedUv(invoked);
+    if ((await projectPython(this.#projectRoot)) === undefined) {
+      throw new WorkflowError(
+        "MISSING_PYTHON_ENVIRONMENT",
+        "uv TDD requires a prepared project .venv; run /env prepare",
+      );
+    }
+    return [...uvRunPrefix(selected, this.#projectRoot), ...command.slice(3)];
+  }
+
+  async #trustedUv(invoked: string): Promise<string> {
     const requested = invoked.includes("/") ? resolve(invoked) : undefined;
     const candidates =
       requested === undefined ? this.#trustedUvPaths : this.#trustedUvPaths.filter((path) => path === requested);
@@ -98,7 +110,7 @@ export class PythonTestCommandProfile {
     if (selected === undefined) return this.#denied();
     const metadata = await stat(selected);
     if ((metadata.mode & 0o022) !== 0) return this.#denied();
-    return [selected, ...command.slice(1)];
+    return selected;
   }
 
   #denied(): never {

@@ -14,6 +14,7 @@ import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
 import { workflowFingerprint } from "../../../src/infrastructure/environment-state.ts";
 import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
+import { pythonWorkflowExecutor } from "../../../src/infrastructure/python-toolchain.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 import { reviewFixtureService } from "./review-lifecycle.ts";
 
@@ -508,7 +509,7 @@ export default Plugin.define({
               const service = new TDDService({
                 project,
                 repository: store,
-                executor: new ProcessExecutor({ killGraceMs: 20 }),
+                executor: pythonWorkflowExecutor(project.root, new ProcessExecutor({ killGraceMs: 20 })),
                 resolveCommand: async (command) => await profile.resolve(command),
                 activeContext: () => {
                   const taskId = tasks.getActiveContext().taskId;

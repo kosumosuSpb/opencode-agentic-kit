@@ -64,7 +64,9 @@ test("uv.lock selects only a trusted uv executable with --project and --locked",
   const plan = await new PythonQualityProfile(root, { trustedUvExecutable: uv }).prepareFast();
   assert.ok(
     plan.commands.every(
-      ({ command }) => command.slice(0, 6).join(" ") === `${uv} run --project ${root} --locked --no-sync`,
+      ({ command }) =>
+        command.slice(0, 9).join(" ") ===
+        `${uv} run --project ${root} --locked --no-sync --no-python-downloads --no-active --no-env-file`,
     ),
   );
 

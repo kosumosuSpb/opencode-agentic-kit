@@ -28,6 +28,7 @@
     "src/infrastructure/python-environment.ts",
     "src/infrastructure/python-quality-profile.ts",
     "src/infrastructure/python-test-command.ts",
+    "src/infrastructure/python-toolchain.ts",
     "src/infrastructure/python-verify-runner.ts",
     "src/infrastructure/review-session.ts",
     "src/infrastructure/review-source.ts",
@@ -116,31 +117,28 @@
     ]
   },
   "graph": {
-    "sources": 43,
-    "edges": 221
+    "sources": 44,
+    "edges": 229
   },
   "duplication": {
-    "percentage": 2.0884270578647106,
+    "percentage": 2.0763698977008005,
     "clones": 18
   },
   "coverage": {
     "lines": {
-      "covered": 2962,
-      "total": 3230
+      "covered": 2973,
+      "total": 3238
     },
     "branches": {
-      "covered": 2399,
-      "total": 2915
+      "covered": 2413,
+      "total": 2918
     },
     "functions": {
-      "covered": 578,
-      "total": 589
+      "covered": 582,
+      "total": 593
     }
   },
   "crap": {
-    "src/core/tdd.ts testRunner": [
-      79.8992023573642
-    ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#copyTests": [
       72
     ],
@@ -177,6 +175,9 @@
     "src/core/quality.ts assertMutationEvidence": [
       26
     ],
+    "src/core/tdd.ts testRunner": [
+      22.912000000000003
+    ],
     "src/infrastructure/approval-files.ts ApprovalFiles.publish": [
       22.5
     ],
@@ -211,9 +212,6 @@
       18.52017752938276
     ],
     "src/infrastructure/python-environment.ts manifests": [
-      18.515625
-    ],
-    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.#resolveUv": [
       18.515625
     ],
     "src/core/tdd.ts assertTddOperationIntegrity": [
@@ -311,7 +309,7 @@
     "src/infrastructure/sqlite-approval-repository.ts SqliteApprovalRepository.approvalRevision": [
       12
     ],
-    "src/infrastructure/python-quality-profile.ts PythonQualityProfile.projectPython": [
+    "src/infrastructure/python-toolchain.ts projectPython": [
       11.968
     ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#copyTestToolchain": [

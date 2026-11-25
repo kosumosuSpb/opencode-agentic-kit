@@ -23,6 +23,7 @@ import { ProcessExecutor } from "./infrastructure/process-executor.ts";
 import { PythonEnvironment, renderEnvironment } from "./infrastructure/python-environment.ts";
 import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
+import { pythonWorkflowExecutor } from "./infrastructure/python-toolchain.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
 import { WorkflowSessions } from "./infrastructure/workflow-sessions.ts";
 
@@ -100,7 +101,7 @@ function qualityService(project: ProjectIdentity, store: SqliteStore): QualitySe
     project,
     repository: store.quality,
     profile: pythonProfile(project),
-    executor: new ProcessExecutor(),
+    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
     activeContext: () => {
       const task = tasks.getActiveContext();
       const baseline = approval.validateCurrent();
@@ -123,7 +124,7 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
   return new TDDService({
     project,
     repository: store.tdd,
-    executor: new ProcessExecutor(),
+    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
     resolveCommand: (command) => profile.resolve(command),
     activeContext: () => {
       const taskId = tasks.getActiveContext().taskId;

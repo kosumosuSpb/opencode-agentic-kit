@@ -1,5 +1,4 @@
-import { constants } from "node:fs";
-import { access, lstat, readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 
@@ -14,6 +13,7 @@ import type {
   QualityVerifyBinding,
   QualityVerifyPlan,
 } from "../core/quality.ts";
+import { projectPython, safeExecutable, uvRunPrefix } from "./python-toolchain.ts";
 import { PythonVerifyRunner, trustedExecutable } from "./python-verify-runner.ts";
 
 const EXCLUDED_DIRECTORIES = new Set([
@@ -133,24 +133,6 @@ async function discover(root: string): Promise<PythonFiles> {
   if (sources.length === 0)
     throw new WorkflowError("NO_PYTHON_SOURCES", "NO_PYTHON_SOURCES: no production Python files were found");
   return { sources, tests, lint };
-}
-
-async function safeExecutable(path: string, missingCode: string, preserveRequestedPath = false): Promise<string> {
-  try {
-    const canonical = await realpath(path);
-    const metadata = await stat(canonical);
-    if (!metadata.isFile()) throw new Error("not a regular file");
-    await access(canonical, constants.X_OK);
-    if ((metadata.mode & 0o022) !== 0) {
-      throw new WorkflowError("UNSAFE_QUALITY_EXECUTABLE", `Quality executable is group/world writable: ${path}`, {
-        path,
-      });
-    }
-    return preserveRequestedPath ? path : canonical;
-  } catch (error) {
-    if (error instanceof WorkflowError) throw error;
-    throw new WorkflowError(missingCode, `Trusted quality executable is unavailable: ${path}`, { path }, error);
-  }
 }
 
 export class PythonQualityProfile implements QualityProfile {
@@ -361,7 +343,7 @@ export class PythonQualityProfile implements QualityProfile {
             "uv FAST requires an existing prepared project .venv; environment setup is explicit",
           );
         }
-        return [uv, "run", "--project", this.#root, "--locked", "--no-sync", "python"];
+        return [...uvRunPrefix(uv, this.#root), "python"];
       }
     } catch (error: unknown) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
@@ -390,38 +372,7 @@ export class PythonQualityProfile implements QualityProfile {
   }
 
   async projectPython(): Promise<string | undefined> {
-    const environment = join(this.#root, ".venv");
-    try {
-      const metadata = await lstat(environment);
-      if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
-        throw new WorkflowError("INVALID_PYTHON_ENVIRONMENT", "Project .venv must be a real directory", {
-          path: environment,
-        });
-      }
-    } catch (error: unknown) {
-      if (error instanceof WorkflowError) throw error;
-      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
-      throw new WorkflowError(
-        "INVALID_PYTHON_ENVIRONMENT",
-        "Project .venv cannot be inspected",
-        {
-          path: environment,
-        },
-        error,
-      );
-    }
-    const bin = join(environment, "bin");
-    try {
-      if ((await realpath(bin)) !== bin) {
-        throw new WorkflowError("INVALID_PYTHON_ENVIRONMENT", "Project .venv/bin must be a real directory", {
-          path: bin,
-        });
-      }
-      return await safeExecutable(join(bin, "python"), "INVALID_PYTHON_ENVIRONMENT", true);
-    } catch (error) {
-      if (error instanceof WorkflowError) throw error;
-      throw new WorkflowError("INVALID_PYTHON_ENVIRONMENT", "Project .venv Python is unusable", { path: bin }, error);
-    }
+    return await projectPython(this.#root);
   }
 
   async uvExecutable(): Promise<string> {

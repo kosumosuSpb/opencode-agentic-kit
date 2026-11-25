@@ -12,6 +12,7 @@ import {
   type PythonQualityProfileOptions,
 } from "../../../src/infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
+import { pythonWorkflowExecutor } from "../../../src/infrastructure/python-toolchain.ts";
 import type { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 
 /** Exercise real Core services and persistence; only the model's conclusion is supplied by the test. */
@@ -20,7 +21,7 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   const current = () => approval.validateCurrent();
   const worktree = () => fingerprint(project.root);
-  const executor = new ProcessExecutor();
+  const executor = pythonWorkflowExecutor(project.root, new ProcessExecutor());
   const testProfile = new PythonTestCommandProfile(project.root);
   const tdd = new TDDService({
     project,

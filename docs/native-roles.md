@@ -133,6 +133,11 @@ runs a command or prepares the environment during Design.
 
 Commands use portable Python runner names (`python`, `python3`, `pytest`,
 `py.test`, or `uv run --locked` with the supported pytest/unittest forms).
+The Kit expands portable uv commands with the explicit project path,
+`--no-sync`, `--no-python-downloads`, `--no-active` and `--no-env-file`.
+Workflow subprocesses receive an explicit project environment rather than
+an inherited uv environment override. A prepared project `.venv` is
+required; use `/env prepare` to prepare it explicitly.
 They are argument arrays, not shell scripts. The RED test ID and reason are
 required. The validation checks the structure and supported command shapes;
 it does not run tests, prove the intended regression scope, verify the RED
