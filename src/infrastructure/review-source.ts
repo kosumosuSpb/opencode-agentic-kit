@@ -1,22 +1,12 @@
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { WorkflowError } from "../core/errors.ts";
 import { fingerprintPaths } from "../core/fingerprint.ts";
+import { readableProjectFile, sensitivePath } from "./sensitive-path.ts";
 
 function denied(): never {
   throw new WorkflowError("REVIEW_SOURCE_DENIED", "Only regular, non-secret Git worktree files are reviewable");
-}
-
-function sensitive(path: string): boolean {
-  return path
-    .split("/")
-    .some(
-      (part) =>
-        /^(?:\.env(?:\.|$)|\.git$|\.ssh$|\.gnupg$|\.aws$|\.npmrc$|\.pypirc$|\.netrc$|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.|$)|credentials(?:\.|$)|secrets?(?:\.|$))/i.test(
-          part,
-        ) || /\.(?:env|pem|key|p12|pfx|jks)$/i.test(part),
-    );
 }
 
 /** A bounded read-only view of exactly the worktree inspected by Core, not a filesystem sandbox. */
@@ -26,7 +16,7 @@ export class ReviewSource {
 
   private constructor(root: string, paths: string[]) {
     this.#root = root;
-    this.#paths = new Set(paths.filter((path) => !sensitive(path)));
+    this.#paths = new Set(paths.filter((path) => !sensitivePath(path)));
   }
 
   static async open(root: string): Promise<ReviewSource> {
@@ -42,7 +32,7 @@ export class ReviewSource {
   async read(path: string, offset: number): Promise<{ text: string; nextOffset: number | null }> {
     if (!this.#paths.has(path) || !Number.isSafeInteger(offset) || offset < 0) denied();
     const absolute = join(this.#root, path);
-    if ((await realpath(absolute)) !== absolute) denied();
+    if (!(await readableProjectFile(this.#root, absolute))) denied();
     const before = await lstat(absolute);
     if (!before.isFile() || before.nlink !== 1) denied();
     const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

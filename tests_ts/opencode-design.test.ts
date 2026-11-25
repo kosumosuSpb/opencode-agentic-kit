@@ -5,6 +5,7 @@ import { describeError } from "../src/core/errors.ts";
 import type { ActiveTaskContext } from "../src/core/tasks.ts";
 import { designNextHint, OpenCodeDesign } from "../src/infrastructure/opencode-design.ts";
 import { requireWorkflowModel } from "../src/infrastructure/opencode-workflow-model.ts";
+import { WorkflowSessions } from "../src/infrastructure/workflow-sessions.ts";
 
 const project = { id: "project", root: "/work/project" };
 const task: ActiveTaskContext = {
@@ -17,7 +18,7 @@ const task: ActiveTaskContext = {
   approvedPlan: "/work/project/plans/tasks/task-1/approved.md",
 };
 
-function fixture() {
+function fixture(onSwitchModel: () => Promise<void> = async () => {}) {
   const model = { providerID: "fixture", id: "model", variant: "high" };
   const agent: { id: string; mode: string; model?: typeof model } = { id: "architect", mode: "primary", model };
   const session = { agent: "build", time: { busy: 0, idle: 1 } };
@@ -35,11 +36,15 @@ function fixture() {
         calls.push(["switchAgent", input]);
         session.agent = input.agent;
       },
-      switchModel: async (input: unknown) => calls.push(["switchModel", input]),
+      switchModel: async (input: unknown) => {
+        calls.push(["switchModel", input]);
+        await onSwitchModel();
+      },
       prompt: async (input: unknown) => calls.push(["prompt", input]),
     },
   } as unknown as Plugin.Context;
-  const design = new OpenCodeDesign(ctx);
+  const sessions = new WorkflowSessions();
+  const design = new OpenCodeDesign(ctx, sessions);
   const invocation = {
     sessionID: "session",
     prompt: { text: "Add a feature" },
@@ -47,9 +52,9 @@ function fixture() {
   } as Parameters<OpenCodeDesign["start"]>[0];
   const prepare = async () => {
     calls.push("prepare");
-    return { target: task, hasApproval: false };
+    return { target: task, approvalRevisionId: null };
   };
-  return { model, agent, session, calls, design, invocation, prepare };
+  return { model, agent, session, calls, design, invocation, prepare, sessions };
 }
 
 test("design checks explicit model before task creation and switches both agent and exact model", async () => {
@@ -121,7 +126,7 @@ test("design refuses a busy session and describes replacement without approving"
   );
   assert.ok(!f.calls.includes("prepare"));
   f.session.time.idle = 3;
-  await f.design.start(f.invocation, project, async () => ({ target: task, hasApproval: true }));
+  await f.design.start(f.invocation, project, async () => ({ target: task, approvalRevisionId: "revision" }));
   assert.match(JSON.stringify(f.calls), /\/approve --replace/);
   assert.match(JSON.stringify(f.calls), /approved\.md/);
 });
@@ -146,4 +151,51 @@ test("design hint depends on draft preflight and actual approval hashes", async 
     /\/approve --replace/,
   );
   assert.equal(await designNextHint(async () => hashes, hashes), undefined);
+});
+
+test("a pending Design cannot regain its grant after a task switch and return", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const f = fixture(async () => {
+    entered.resolve();
+    await release.promise;
+  });
+  const pending = f.design.resume("session", project, f.prepare);
+  await entered.promise;
+  f.sessions.taskSelected(project.id, "another-task");
+  f.sessions.taskSelected(project.id, task.taskId);
+  release.resolve();
+  await assert.rejects(pending, { code: "DESIGN_TASK_CHANGED" });
+  assert.equal(f.sessions.lookup("session"), undefined);
+});
+
+test("failed Design launch revokes its grant and permits a new attempt", async () => {
+  const f = fixture();
+  await assert.rejects(
+    f.design.resume("session", project, f.prepare, async () => {
+      throw new Error("launch failed");
+    }),
+    /launch failed/,
+  );
+  assert.equal(f.sessions.lookup("session"), undefined);
+  await f.design.resume("session", project, f.prepare);
+  assert.equal(f.design.taskForSession("session"), task.taskId);
+});
+
+test("task selection while Design prepares its target invalidates the pending grant", async () => {
+  const f = fixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const pending = f.design.resume("session", project, async () => {
+    const selection = await f.prepare();
+    entered.resolve();
+    await release.promise;
+    return selection;
+  });
+  await entered.promise;
+  f.sessions.taskSelected(project.id, "another-task");
+  f.sessions.taskSelected(project.id, task.taskId);
+  release.resolve();
+  await assert.rejects(pending, { code: "DESIGN_TASK_CHANGED" });
+  assert.equal(f.sessions.lookup("session"), undefined);
 });

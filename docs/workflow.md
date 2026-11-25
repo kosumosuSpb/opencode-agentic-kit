@@ -1,5 +1,8 @@
 # Задачи, approvals, evidence, reviews и state
 
+For native OpenCode v0.9 task listing and session restoration, see
+[Native roles and task management](native-roles.md#task-management-and-resuming-a-session).
+
 README показывает [первую задачу](../README.md#первая-задача). Здесь описаны границы
 данных и переходы workflow.
 

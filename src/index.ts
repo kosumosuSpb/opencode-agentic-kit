@@ -5,7 +5,7 @@ import { describeError, WorkflowError } from "./core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
 import { ReviewService } from "./core/review.ts";
-import { TaskService, type TaskStatus } from "./core/tasks.ts";
+import { TaskService } from "./core/tasks.ts";
 import { TDDService } from "./core/tdd.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
@@ -15,14 +15,16 @@ import {
   reserveEnvironment,
   workflowFingerprint,
 } from "./infrastructure/environment-state.ts";
-import { designNextHint, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
+import { designRevision, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { OpenCodeRoles } from "./infrastructure/opencode-roles.ts";
+import { currentDesignHint, executeTaskCommand } from "./infrastructure/opencode-tasks.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
 import { PythonEnvironment, renderEnvironment } from "./infrastructure/python-environment.ts";
 import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
+import { WorkflowSessions } from "./infrastructure/workflow-sessions.ts";
 
 async function currentProject(ctx: Plugin.Context, sessionID: string): Promise<ProjectIdentity> {
   const session = await ctx.session.get({ sessionID });
@@ -31,11 +33,6 @@ async function currentProject(ctx: Plugin.Context, sessionID: string): Promise<P
     throw new Error("PROJECT_UNRESOLVED: OpenCode session has no absolute directory");
   }
   return await discoverProject(directory);
-}
-
-function renderStatus(status: TaskStatus): string {
-  const prefix = status.activeTask === null ? "NO ACTIVE TASK" : `ACTIVE TASK: ${status.activeTask}`;
-  return `${prefix}\n${JSON.stringify(status)}`;
 }
 
 function renderApproval(outcome: ApprovalOutcome): string {
@@ -77,16 +74,6 @@ function renderQuality(run: QualityRun, ready = false): string {
     `wheel: ${wheel}`,
     `mutation: ${mutation}`,
   ].join("\n");
-}
-
-function executeTaskCommand(tasks: TaskService, words: readonly string[]): string {
-  const [operation, taskId, extra] = words;
-  if (operation === "status" && taskId === undefined) return renderStatus(tasks.status());
-  if (taskId !== undefined && extra === undefined) {
-    if (operation === "new") return tasks.create(taskId);
-    if (operation === "use") return tasks.use(taskId);
-  }
-  throw new Error("TASK_USAGE: /task status | /task new <id> | /task use <id>");
 }
 
 function pythonProfile(project: ProjectIdentity): PythonQualityProfile {
@@ -195,31 +182,19 @@ async function showResult(ctx: Plugin.Context, sessionID: string, result: string
   });
 }
 
-async function currentDesignHint(project: ProjectIdentity, store: SqliteStore): Promise<string | undefined> {
-  const tasks = new TaskService(project, store.tasks);
-  const active = store.tasks.active();
-  if (!active || active.completedAt !== null) return "NEXT: /task new <id> or /design to start a task";
-  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
-  return await designNextHint(() => approval.prepare(), store.approvals.currentApproval(active.id));
-}
+// OpenCode can independently load the module for multiple location scopes in one process.
+const bindingKey = Symbol.for("agentic-kit.workflow.v0.9.sessions");
+const host = globalThis as typeof globalThis & { [bindingKey]?: WorkflowSessions };
+host[bindingKey] ??= new WorkflowSessions();
+const workflowSessions = host[bindingKey];
 
 export default Plugin.define({
   id: "agentic-kit.workflow.v0.9",
   async setup(ctx) {
-    const design = new OpenCodeDesign(ctx);
-    const roles = new OpenCodeRoles(ctx, async (sessionID) => {
-      const project = await currentProject(ctx, sessionID);
-      const store = await SqliteStore.open(project.id);
-      try {
-        const task = new TaskService(project, store.tasks).getActiveContext();
-        const boundTask = design.taskForSession(sessionID);
-        if (boundTask !== undefined && boundTask !== task.taskId)
-          throw new WorkflowError("DESIGN_TASK_CHANGED", "Run /design for the newly selected task");
-        return { root: project.root, paths: [task.draftSpec, task.draftPlan] };
-      } finally {
-        store.close();
-      }
-    });
+    const sessions = workflowSessions;
+    const disposeSessions = await sessions.watch(ctx);
+    const design = new OpenCodeDesign(ctx, sessions);
+    const roles = new OpenCodeRoles(ctx, (sessionID) => design.drafts(sessionID, (id) => SqliteStore.open(id)));
     const disposeRoles = await roles.register();
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
@@ -247,7 +222,7 @@ export default Plugin.define({
           const hint =
             store.tasks.active()?.id === boundTask
               ? await currentDesignHint(project, store)
-              : "DESIGN TASK CHANGED: use /design for the currently selected task";
+              : "DESIGN TASK CHANGED: use /task use <id> for the currently selected task";
           if (hint && design.shouldShowHint(sessionID, hint)) await showResult(ctx, sessionID, hint);
         } finally {
           store.close();
@@ -271,7 +246,8 @@ export default Plugin.define({
                 return store.transaction(() => {
                   const tasks = new TaskService(project, store.tasks);
                   const target = tasks.ensureDesignTask();
-                  return { target, hasApproval: store.approvals.currentApproval(target.taskId) !== undefined };
+                  sessions.taskSelected(project.id, target.taskId, invocation.sessionID);
+                  return { target, approvalRevisionId: designRevision(project, store, tasks) };
                 });
               } finally {
                 store.close();
@@ -343,7 +319,7 @@ export default Plugin.define({
       });
       editor.add({
         name: "task",
-        description: "Task management: status, new <id>, use <id>",
+        description: "Task management: status, list [--all], new <id>, use <id>",
         execute: async ({ sessionID, prompt }) => {
           await review.assertCommandAllowed(sessionID);
           const project = await currentProject(ctx, sessionID);
@@ -353,10 +329,11 @@ export default Plugin.define({
             .filter(Boolean);
           const store = await SqliteStore.open(project.id);
           try {
-            const tasks = new TaskService(project, store);
-            const result = executeTaskCommand(tasks, words);
-            const hint = await currentDesignHint(project, store);
-            await showResult(ctx, sessionID, hint ? `${result}\n${hint}` : result);
+            await showResult(
+              ctx,
+              sessionID,
+              await executeTaskCommand(project, store, sessions, design, sessionID, words),
+            );
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           } finally {
@@ -607,6 +584,7 @@ export default Plugin.define({
       await permissionRegistration.dispose();
       await disposeReview();
       await disposeRoles();
+      await disposeSessions();
     };
   },
 });

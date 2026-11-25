@@ -47,25 +47,36 @@ a model or advancing workflow state. Do not block task management or environment
 inspection merely because another role has no configured model. Kit must not
 write model settings to user configuration or choose a provider automatically.
 
-The role registration replaces inherited permission rules with explicit rules.
-OpenCode may append rules from later transforms, including native agent
-configuration and browser restrictions. The agent list is therefore not an
-exclusive representation of Kit policy. The permission hook also rejects
-prohibited requests when more permissive agent or session rules would otherwise
-allow them. Architect can directly edit only
-Spec/Plan drafts of the current open task; Developer cannot directly edit
-managed state, Git internals or approved documents. Architect has no shell
-access; Developer's shell requires human confirmation and explicitly denies
-common commit/push/publish commands. Reviewer keeps the existing independent
-session and dedicated source/submission tools. Unassigned Review sessions do
-not receive those tools. The native `/approve` or `/approve --replace` command
-is itself the human approval; it does not prompt again and is not an agent tool.
-The former `agentic.approve` permission is no longer consulted by that command.
-Acceptance and environment preparation still require separate confirmation.
+The role registration replaces inherited permissions. Kit also checks tool use
+and permission requests against the session and the executing role, including
+requests allowed by a broader session rule. Manual selection lets Architect and
+Developer inspect safe files and discuss the project. Architect can edit only
+the two drafts in an active Design binding. Developer is read-only until
+`/implement` exists. All three workflow roles are denied shell access. Commit,
+push, publication and deployment are human operations. Reviewer retains its
+separate session and dedicated source and submission tools.
 
-These restrictions are not OS-level sandbox isolation. A user-approved shell
-command may run arbitrary project code, and filesystem checks cannot prevent
-races against external processes.
+`/approve` and `/approve --replace` are direct human commands. Acceptance and
+environment preparation still require separate confirmation.
+
+## File inspection
+
+Architect and Developer can use native `read` on individual regular project
+files and native `glob` and `grep` within the worktree. Directory reads are
+disabled. On SDK 2.4.1, Kit checks the search scope in `execute.before` and
+rebuilds the model-facing result in `execute.after` from structured matches
+with verified worktree paths. It discards native rendered text and metadata
+and replaces raw search errors with a bounded message. A search can return
+fewer hits when the native limit is reached before filtering. Reviewer uses
+the same sensitive-name policy for its dedicated source tools.
+
+The policy checks the project boundary and rejects symlinks and hard links.
+It protects Git internals, managed state, environment secrets, credential
+files, private keys and sensitive certificate containers. A regular
+`.env.example` is readable. The bound Architect may also read its two drafts.
+Names cannot identify arbitrary secrets embedded in otherwise safe source text.
+These checks run in OpenCode and cannot isolate hostile code or other processes.
+Use a separate OS account or CI runner when isolation is required.
 
 ## Starting design
 
@@ -78,10 +89,29 @@ approved documents. A missing model is reported before task creation.
 The Architect prepares `.agentic/tasks/<id>/drafts/spec.md` and `plan.md`.
 When the current draft validation succeeds, Kit suggests `/approve` (or
 `/approve --replace` for changed drafts of an already approved task).
-`/task status` recomputes design hints from persisted task state and the files,
-including after a restart. A hint is not approval or proof of full AC coverage.
-If the task changes while an Architect session is bound to another task, run
-`/design` again to bind that session to the new task. Do not run overlapping
-workflow turns across sessions; this is not a cross-process execution lock.
+## Task management and resuming a session
+
+- `/task list` lists open tasks in the current project. `/task list --all` also
+  includes completed tasks. The list marks the active task and reports recorded
+  approval state and available commands without running gates or a model.
+- `/task status` reports persisted task state and recomputes the next Design
+  hint from the drafts and Approval. Evidence freshness is checked by the
+  existing `/ready` and Review commands.
+- `/task use <id>` selects a task and restores Design for an open task when the
+  Architect model is explicitly configured and any current Approval passes
+  its integrity checks. This also works in a new session after a restart.
+  It switches the role and model without a model call. A completed task
+  can be selected for inspection.
+
+The Design binding is held in memory and scoped to the project, active task,
+OpenCode session, Architect role, exact model including variant, and the
+applicable Approval revision. Re-selecting an incompatible role or model,
+changing tasks or replacing Approval invalidates the binding. To restore it,
+use `/task use <id>`. Selection and restoration do not approve documents,
+rerun TDD, start implementation, or accept the task. If configuration or state
+prevents restoration, the task can still be selected and the command explains
+the blocker.
+
 The `/implement` command and Developer's native TDD and Quality tools remain
-separate increments.
+separate increments. The binding is a role permission check within a single
+OpenCode process and does not coordinate independent OpenCode processes.

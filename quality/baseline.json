@@ -19,6 +19,8 @@
     "src/infrastructure/opencode-design.ts",
     "src/infrastructure/opencode-review.ts",
     "src/infrastructure/opencode-roles.ts",
+    "src/infrastructure/opencode-search.ts",
+    "src/infrastructure/opencode-tasks.ts",
     "src/infrastructure/opencode-workflow-model.ts",
     "src/infrastructure/process-executor.ts",
     "src/infrastructure/python-environment.ts",
@@ -27,6 +29,9 @@
     "src/infrastructure/python-verify-runner.ts",
     "src/infrastructure/review-session.ts",
     "src/infrastructure/review-source.ts",
+    "src/infrastructure/role-permission-policy.ts",
+    "src/infrastructure/sensitive-path.ts",
+    "src/infrastructure/shell-policy.ts",
     "src/infrastructure/sqlite-acceptance-repository.ts",
     "src/infrastructure/sqlite-approval-repository.ts",
     "src/infrastructure/sqlite-database.ts",
@@ -35,7 +40,8 @@
     "src/infrastructure/sqlite-store.ts",
     "src/infrastructure/sqlite-task-repository.ts",
     "src/infrastructure/sqlite-tdd-repository.ts",
-    "src/infrastructure/state-path.ts"
+    "src/infrastructure/state-path.ts",
+    "src/infrastructure/workflow-sessions.ts"
   ],
   "cognitive": {
     "src/core/approval.ts export function acceptanceCriterionIds(text: string, label: string): string[] {": [
@@ -53,9 +59,6 @@
     "src/index.ts description: \"Inspect or explicitly prepare the Python environment: /env inspect | /env prepare\", / execute: async ({ sessionID, prompt }) => {": [
       27
     ],
-    "src/index.ts description: \"Task management: status, new <id>, use <id>\", / execute: async ({ sessionID, prompt }) => {": [
-      20
-    ],
     "src/index.ts description: \"Run a native Quality Gate: /gate fast | /gate verify | /gate full\", / execute: async ({ sessionID, prompt }) => {": [
       16
     ],
@@ -67,9 +70,6 @@
     ],
     "src/infrastructure/environment-state.ts const id = randomUUID(); / database.transaction(() => {": [
       21
-    ],
-    "src/infrastructure/opencode-roles.ts async #effect(": [
-      42
     ],
     "src/infrastructure/python-environment.ts async function manifests(root: string): Promise<Record<string, string>> {": [
       17
@@ -117,25 +117,25 @@
     ]
   },
   "graph": {
-    "sources": 35,
-    "edges": 187
+    "sources": 41,
+    "edges": 216
   },
   "duplication": {
-    "percentage": 2.271216485707955,
+    "percentage": 2.1421107628004177,
     "clones": 18
   },
   "coverage": {
     "lines": {
-      "covered": 2650,
-      "total": 2920
+      "covered": 2854,
+      "total": 3123
     },
     "branches": {
-      "covered": 2104,
-      "total": 2626
+      "covered": 2289,
+      "total": 2809
     },
     "functions": {
-      "covered": 479,
-      "total": 492
+      "covered": 543,
+      "total": 554
     }
   },
   "crap": {
@@ -156,9 +156,6 @@
     ],
     "src/infrastructure/sqlite-quality-repository.ts parseMutation": [
       54.522396646667225
-    ],
-    "src/infrastructure/opencode-roles.ts OpenCodeRoles.#effect": [
-      52.38044522265383
     ],
     "src/infrastructure/python-environment.ts PythonEnvironment.prepare": [
       50.52771387572886
@@ -181,11 +178,11 @@
     "src/core/quality.ts assertMutationEvidence": [
       26
     ],
-    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertWheelCommands": [
-      24.46823374702063
-    ],
     "src/infrastructure/approval-files.ts ApprovalFiles.publish": [
       22.5
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertWheelCommands": [
+      21.259259259259267
     ],
     "src/core/approval.ts acceptanceCriterionIds": [
       21
@@ -229,9 +226,6 @@
     "src/core/quality.ts assertSuccessfulCommand": [
       17.732813673929375
     ],
-    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#verifyWheel": [
-      17.563000000000002
-    ],
     "src/infrastructure/sqlite-quality-repository.ts parseWheel": [
       17.563000000000002
     ],
@@ -256,8 +250,8 @@
     "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertFullEvidence": [
       16.512026239067055
     ],
-    "src/infrastructure/opencode-review.ts OpenCodeReview.verify": [
-      16.083972282586412
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#verifyWheel": [
+      15.640625
     ],
     "src/infrastructure/process-executor.ts ProcessExecutor.execute": [
       15.533333333333333
@@ -267,7 +261,6 @@
     ],
     "src/index.ts execute": [
       15.201506208019541,
-      13.580246913580245,
       10.5,
       10.5
     ],
@@ -277,17 +270,20 @@
     "src/infrastructure/python-quality-profile.ts assertPythonProbe": [
       14.3828125
     ],
-    "src/infrastructure/python-verify-runner.ts mutationTotals": [
-      14.26886145404664
+    "src/infrastructure/opencode-review.ts OpenCodeReview.verify": [
+      14.058074074074074
     ],
-    "src/infrastructure/opencode-roles.ts safeFileTarget": [
-      14.25
+    "src/infrastructure/python-verify-runner.ts mutationTotals": [
+      13.492711370262391
     ],
     "src/index.ts renderQuality": [
       13.271484375
     ],
     "src/core/quality.ts QualityService.#readyExtended": [
       13.152
+    ],
+    "src/infrastructure/sqlite-database.ts SqliteDatabase.#enableWal": [
+      13.125
     ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertMutationReceipt": [
       12.890625
@@ -331,6 +327,9 @@
     "src/infrastructure/sqlite-quality-repository.ts SqliteQualityRepository.#assertContext": [
       11.375
     ],
+    "src/infrastructure/opencode-tasks.ts executeTaskCommand": [
+      11.359581247155212
+    ],
     "src/core/acceptance.ts AcceptanceService.prepare": [
       11.302666395277836
     ],
@@ -346,11 +345,11 @@
     "src/infrastructure/sqlite-acceptance-repository.ts SqliteAcceptanceRepository.get": [
       10.291545189504374
     ],
-    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.resolve": [
-      10.137174211248286
-    ],
     "src/infrastructure/python-quality-profile.ts visit": [
       10.0244140625
+    ],
+    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.resolve": [
+      10.017146776406035
     ]
   },
   "knip": {

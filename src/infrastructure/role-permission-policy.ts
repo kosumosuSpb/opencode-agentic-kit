@@ -1,0 +1,118 @@
+import { resolve } from "node:path";
+import { discoverProject } from "../core/project.ts";
+import { REVIEW_TOOLS } from "./review-session.ts";
+import { readableProjectFile, regularProjectFile } from "./sensitive-path.ts";
+
+export const ROLES = ["architect", "developer", "reviewer"] as const;
+export type Role = (typeof ROLES)[number];
+type Effect = "allow" | "ask" | "deny";
+interface Rule {
+  action: string;
+  resource: string;
+  effect: Effect;
+}
+
+const HUMAN_ACTIONS = ["agentic.accept", "agentic.environment.prepare"];
+const READ_ACTIONS = ["read", "glob", "grep", "question"];
+const DRAFT_PATTERNS = [".agentic/tasks/*/drafts/spec.md", ".agentic/tasks/*/drafts/plan.md"];
+
+function rule(action: string, effect: Effect, resource = "*"): Rule {
+  return { action, resource, effect };
+}
+
+export function isRole(value: unknown): value is Role {
+  return ROLES.some((role) => role === value);
+}
+
+export function rolePermissions(role: Role): Rule[] {
+  if (role === "reviewer") return [rule("*", "deny"), ...[...REVIEW_TOOLS].map((action) => rule(action, "allow"))];
+  const rules = [
+    rule("*", "deny"),
+    ...READ_ACTIONS.map((action) => rule(action, "allow")),
+    ...HUMAN_ACTIONS.map((action) => rule(action, "ask")),
+  ];
+  if (role === "developer") return [...rules, rule("skill", "allow", "ub-mode")];
+  for (const pattern of DRAFT_PATTERNS) {
+    rules.push(rule("edit", "allow", pattern), rule("edit", "allow", `*/${pattern}`));
+  }
+  return rules;
+}
+
+export function permitsTool(role: Role, tool: string): boolean {
+  if (role === "reviewer") return REVIEW_TOOLS.has(tool);
+  if (READ_ACTIONS.includes(tool)) return true;
+  return role === "architect" ? tool === "write" || tool === "edit" : tool === "skill";
+}
+
+type Drafts = { root: string; paths: readonly string[]; stillBound: () => boolean };
+interface Evaluation {
+  sessionID: string;
+  action: string;
+  agent?: string | undefined;
+  resources: readonly string[];
+  source?: unknown;
+}
+
+function skillAllowed(role: Role, resources: readonly string[]): boolean {
+  return role === "developer" && resources.length > 0 && resources.every((id) => id === "ub-mode");
+}
+
+function editAllowed(role: Role, agent?: string): boolean {
+  return role === "architect" && (agent === undefined || agent === role);
+}
+
+async function fileAllowed(root: string, path: string, action: "read" | "edit", drafts?: Drafts): Promise<boolean> {
+  if (drafts?.paths.includes(path)) return await regularProjectFile(root, path, action === "edit");
+  return action === "read" && (await readableProjectFile(root, path));
+}
+
+export class RolePermissionPolicy {
+  readonly #drafts: (sessionID: string) => Promise<Drafts | undefined>;
+
+  constructor(drafts: (sessionID: string) => Promise<Drafts | undefined>) {
+    this.#drafts = drafts;
+  }
+
+  async evaluate(role: Role, evaluation: Evaluation, directory: string): Promise<Effect> {
+    const { action, source } = evaluation;
+    if (role === "reviewer") return REVIEW_TOOLS.has(action) ? "allow" : "deny";
+    if (HUMAN_ACTIONS.includes(action)) return source === undefined ? "ask" : "deny";
+    return await this.#projectAction(role, evaluation, directory);
+  }
+
+  async #projectAction(role: Role, evaluation: Evaluation, directory: string): Promise<Effect> {
+    const { sessionID, action, agent, resources } = evaluation;
+    switch (action) {
+      case "skill":
+        return skillAllowed(role, resources) ? "allow" : "deny";
+      case "read":
+        return await this.#files(role, sessionID, "read", resources, directory);
+      case "edit":
+        if (!editAllowed(role, agent)) return "deny";
+        return await this.#files(role, sessionID, "edit", resources, directory);
+      default:
+        return READ_ACTIONS.includes(action) ? "allow" : "deny";
+    }
+  }
+
+  async #files(
+    role: Role,
+    sessionID: string,
+    action: "read" | "edit",
+    resources: readonly string[],
+    directory: string,
+  ): Promise<Effect> {
+    if (resources.length === 0) return "deny";
+    try {
+      const drafts = role === "architect" ? await this.#drafts(sessionID) : undefined;
+      const root = drafts?.root ?? (await discoverProject(directory)).root;
+      const paths = resources.map((resource) => resolve(directory, resource));
+      const results = await Promise.all(paths.map((path) => fileAllowed(root, path, action, drafts)));
+      if (!results.every(Boolean)) return "deny";
+      if (drafts && paths.some((path) => drafts.paths.includes(path)) && !drafts.stillBound()) return "deny";
+      return "allow";
+    } catch {
+      return "deny";
+    }
+  }
+}

@@ -109,6 +109,8 @@ class ReviewModelServer:
         self.mode = "pass"
         self.review_requests: list[dict] = []
         self.design_requests: list[dict] = []
+        self.probe_requests: list[dict] = []
+        self.probe: tuple[str, dict] = ("read", {})
         self.tool_names = {
             "agentic_review_files", "agentic_review_read", "agentic_review_submit",
         }
@@ -154,6 +156,12 @@ class ReviewModelServer:
                             "path": f".agentic/tasks/task-1/drafts/{document}.md",
                             "content": f"# Fixture {document}\n**Статус:** DRAFT\n\n- AC1: Demonstrate design.\n",
                         }
+                if fixture.mode == "probe" and tools:
+                    fixture.probe_requests.append(body)
+                    probe_name, probe_arguments = fixture.probe
+                    if len(fixture.probe_requests) == 1:
+                        name, arguments = probe_name, probe_arguments
+                        call_id = "call_security_probe"
                 if name:
                     delta = {"role": "assistant", "tool_calls": [{
                         "index": 0, "id": call_id, "type": "function",
@@ -1401,6 +1409,11 @@ class FoundationRuntimeTests(unittest.TestCase):
                         with sqlite_connection(db) as database:
                             self.assertEqual(database.execute("SELECT COUNT(*) FROM tasks").fetchone(), (0,))
                         self.assertEqual(session()["agent"], "build")
+                        command("task", "new manual")
+                        command("task", "use manual")
+                        self.assertIn("DESIGN CONTEXT UNAVAILABLE", messages())
+                        self.assertIn("agents.architect.model", messages())
+                        self.assertEqual(session()["agent"], "build")
                         self.assertFalse(model.design_requests)
                         continue
 
@@ -1430,11 +1443,17 @@ class FoundationRuntimeTests(unittest.TestCase):
                             self.assertIn(requirement, instructions)
                     for document in ("spec", "plan"):
                         draft = self.project / ".agentic" / "tasks" / "task-1" / "drafts" / f"{document}.md"
+                        self.assertTrue(draft.exists(), [
+                            message for body in model.design_requests for message in body["messages"]
+                            if message["role"] == "tool"
+                        ])
                         self.assertIn("**Статус:** DRAFT", draft.read_text(encoding="utf-8"))
                     self.assertFalse((self.project / "specs/tasks/task-1/approved.md").exists())
                     self.assertFalse((self.project / "plans/tasks/task-1/approved.md").exists())
                     command("task", "status")
                     self.assertIn("DRAFTS READY FOR HUMAN REVIEW", messages())
+                    command("task", "list")
+                    self.assertIn("TASKS\\n- task-1 (active) — open, unapproved; next: DRAFTS READY FOR HUMAN REVIEW", messages())
                     command("task", "new another")
                     self.assertIn("DESIGN INCOMPLETE", messages())
                     command("task", "use task-1")
@@ -1525,13 +1544,16 @@ class FoundationRuntimeTests(unittest.TestCase):
                             ))
 
                         def check_permissions(active, inactive):
-                            self.assertEqual(permission("architect", "edit", f".agentic/tasks/{active}/drafts/spec.md"), {"allowed": True})
+                            self.assertIn("error", permission("architect", "edit", f".agentic/tasks/{active}/drafts/spec.md"))
                             self.assertIn("error", permission("architect", "edit", f".agentic/tasks/{inactive}/drafts/spec.md"))
                             self.assertIn("error", permission("architect", "edit", "app.py"))
                             self.assertIn("error", permission("architect", "shell", "pwd"))
                             for role in roles:
                                 self.assertIn("error", permission(role, "agentic.approve", "*"))
-                            self.assertEqual(permission("developer", "edit", "app.py"), {"allowed": True})
+                            self.assertIn("error", permission("developer", "edit", "app.py"))
+                            self.assertIn("error", permission("developer", "edit", "tests/test_app.py"))
+                            for command in ("git commit", "git push", "npm publish", "kubectl apply -f release.yaml"):
+                                self.assertIn("error", permission("developer", "shell", command))
                             self.assertIn("error", permission("developer", "edit", f"specs/tasks/{active}/approved.md"))
                             self.assertIn("error", permission("developer", "edit", f".agentic/tasks/{active}/drafts/spec.md"))
                             self.assertIn("error", permission("reviewer", "shell", "pwd"))
@@ -1556,6 +1578,206 @@ class FoundationRuntimeTests(unittest.TestCase):
                         check_permissions("two", "one")
                 finally:
                     production.close()
+
+    def test_native_draft_binding_resume_and_revocation(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        config = model.config()
+        config["agents"]["architect"] = {"model": "review-fixture/review-fixture"}
+        environment = {
+            "AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key",
+            "AGENTIC_STATE_ROOT": str(self.state),
+        }
+        draft = ".agentic/tasks/task-1/drafts/spec.md"
+        fixture_model = {"providerID": "review-fixture", "id": "review-fixture"}
+
+        def open_server():
+            return OpenCodeServer(
+                self.project, plugins=[ROOT, PLUGIN], expected_plugin="agentic-kit.workflow.v0.9",
+                extra_config=config, extra_environment=environment,
+            )
+
+        def create(agent):
+            created = production.request("session.create", "--data", json.dumps({
+                "location": {"directory": str(self.project)}, "agent": agent,
+            }))
+            return created.get("data", created)["id"]
+
+        def request(session_id, operation, data=None):
+            args = ("--data", json.dumps(data)) if data is not None else ()
+            return production.request(operation, "--param", f"sessionID={session_id}", *args, timeout=45)
+
+        def command(session_id, name, text=""):
+            return request(session_id, "session.command", {"name": name, "text": text})
+
+        def permission(session_id, path=draft):
+            return production.rpc("rolePermission", self.request(
+                sessionID=session_id, action="edit", resources=[path], captureErrors=True,
+            ))
+
+        def messages(session_id):
+            return json.dumps(request(session_id, "session.inbox.list"), ensure_ascii=False)
+
+        model.mode = "design"
+        production = open_server()
+        try:
+            first = create("build")
+            command(first, "task", "list")
+            self.assertIn("NO OPEN TASKS", messages(first))
+            command(first, "design", "Persisted draft fixture")
+            request(first, "experimental.session.wait")
+            self.assertEqual(permission(first), {"allowed": True})
+        finally:
+            production.close()
+
+        requests = len(model.design_requests)
+        production = open_server()
+        try:
+            first, second = create("build"), create("architect")
+            command(first, "task", "use task-1")
+            self.assertIn("DESIGN CONTEXT RESTORED", messages(first))
+            self.assertEqual(len(model.design_requests), requests)
+            self.assertEqual(permission(first), {"allowed": True})
+            self.assertIn("error", permission(second))
+            self.assertIn("error", permission(first, "specs/tasks/task-1/approved.md"))
+            self.assertIn("error", permission(first, ".agentic/tasks/task-1/state.json"))
+            self.assertIn("error", permission(first, "../outside"))
+
+            draft_path = self.project / draft
+            resumed_text = draft_path.read_text(encoding="utf-8") + "\nResumed after restart.\n"
+            model.mode = "probe"
+            model.probe = ("write", {"path": draft, "content": resumed_text})
+            request(first, "session.prompt", {"text": "Continue editing the selected draft."})
+            request(first, "experimental.session.wait")
+            self.assertEqual(draft_path.read_text(encoding="utf-8"), resumed_text)
+            model.mode = "design"
+
+            with sqlite_connection(database_path(self.state, self.project)) as database:
+                for table in ("approval_revisions", "tdd_operations", "quality_runs", "review_runs"):
+                    self.assertEqual(database.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
+
+            command(second, "task", "new another")
+            command(second, "task", "use task-1")
+            self.assertIn("error", permission(first))
+            self.assertEqual(permission(second), {"allowed": True})
+
+            request(second, "session.switchAgent", {"agent": "developer"})
+            request(second, "session.switchAgent", {"agent": "architect"})
+            self.assertIn("error", permission(second))
+            command(second, "task", "use task-1")
+            self.assertEqual(permission(second), {"allowed": True})
+
+            request(second, "session.switchModel", {"model": {**fixture_model, "variant": "other"}})
+            request(second, "session.switchModel", {"model": fixture_model})
+            self.assertIn("error", permission(second))
+            command(second, "task", "use task-1")
+            self.assertEqual(permission(second), {"allowed": True})
+
+            command(second, "approve")
+            self.assertIn("error", permission(second))
+            command(second, "task", "use task-1")
+            self.assertEqual(permission(second), {"allowed": True})
+            draft_path.write_text(resumed_text + "\nRevised design.\n", encoding="utf-8")
+            command(second, "approve", "--replace")
+            self.assertIn("error", permission(second))
+            command(second, "task", "use task-1")
+            self.assertEqual(permission(second), {"allowed": True})
+
+            # Verify list rendering using a completed row; acceptance is exercised end-to-end separately.
+            with sqlite_connection(database_path(self.state, self.project)) as database:
+                database.execute("UPDATE tasks SET completed_at = '2026-11-25T00:00:00.000Z' WHERE id = 'task-1'")
+                database.commit()
+            third = create("build")
+            command(third, "task", "list")
+            listing = messages(third)
+            self.assertIn("another", listing)
+            self.assertNotIn("task-1", listing)
+            command(third, "task", "list --all")
+            self.assertIn("task-1 (active) — completed", messages(third))
+            command(third, "task", "use task-1")
+            self.assertIn("available for inspection", messages(third))
+            self.assertIn("error", permission(second))
+            selected = request(third, "session.get")
+            self.assertEqual(selected.get("data", selected)["agent"], "build")
+            self.assertEqual(len(model.design_requests), requests)
+        finally:
+            production.close()
+
+    def test_native_search_and_read_protect_fixture_secrets(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        model.mode = "probe"
+        config = model.config()
+        for role in ("architect", "developer"):
+            config["agents"][role] = {"model": "review-fixture/review-fixture"}
+        secrets = (".env.local", ".aws/config", ".npmrc", "credentials.json", "ssl/private.p12")
+        for path in secrets:
+            secret = self.project / path
+            secret.parent.mkdir(parents=True, exist_ok=True)
+            secret.write_text("WF01_FAKE_PRIVATE_VALUE", encoding="utf-8")
+        (self.base / "outside.txt").write_text("WF01_FAKE_PRIVATE_VALUE", encoding="utf-8")
+        (self.project / "alias.txt").symlink_to(self.project / secrets[0])
+        (self.project / "outside-link.txt").symlink_to(self.base / "outside.txt")
+        (self.project / ".env.example").write_text("WF01_PUBLIC_EXAMPLE", encoding="utf-8")
+        (self.project / "app.py").write_text("WF01_PUBLIC_SOURCE", encoding="utf-8")
+        nested = self.project / "nested"
+        nested.mkdir()
+        (nested / "public.txt").write_text("WF01_NESTED_PUBLIC_SOURCE", encoding="utf-8")
+        (nested / "my-secret.txt").write_text("WF01_FAKE_PRIVATE_VALUE", encoding="utf-8")
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_config=config, extra_environment={
+                "AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            },
+        )
+        try:
+            probes = [
+                ("glob", {"pattern": "**/*", "hidden": True}, "app.py"),
+                ("grep", {"pattern": "WF01_"}, "WF01_PUBLIC_SOURCE"),
+                ("grep", {"path": "nested", "pattern": "WF01_"}, "WF01_NESTED_PUBLIC_SOURCE"),
+                ("grep", {"path": "../outside.txt", "pattern": "WF01_"}, None),
+                ("grep", {"pattern": "["}, None),
+                ("read", {"path": "."}, None),
+                ("read", {"path": "alias.txt"}, None),
+                ("read", {"path": "../outside.txt"}, None),
+                ("read", {"path": ".env.local"}, None),
+                ("read", {"path": ".env.example"}, "WF01_PUBLIC_EXAMPLE"),
+                ("read", {"path": "app.py"}, "WF01_PUBLIC_SOURCE"),
+            ]
+            cases = [(tool, arguments, expected, self.project) for tool, arguments, expected in probes]
+            cases.append(("grep", {"pattern": "WF01_", "path": "."}, "WF01_NESTED_PUBLIC_SOURCE", nested))
+            for role in ("architect", "developer"):
+                for tool, arguments, expected, directory in cases:
+                    with self.subTest(role=role, tool=tool, arguments=arguments, directory=directory.name):
+                        model.probe = (tool, arguments)
+                        model.probe_requests.clear()
+                        result = production.request("session.create", "--data", json.dumps({
+                            "location": {"directory": str(directory)}, "agent": role,
+                            "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+                        }))
+                        session_id = result.get("data", result)["id"]
+                        production.request("session.prompt", "--param", f"sessionID={session_id}",
+                                           "--data", json.dumps({"text": "Inspect the worktree."}))
+                        production.request("experimental.session.wait", "--param", f"sessionID={session_id}",
+                                           timeout=30)
+                        offered = {t["function"]["name"] for t in model.probe_requests[0].get("tools", [])}
+                        self.assertTrue({"read", "glob", "grep"} <= offered, offered)
+                        self.assertFalse({"shell", "bash", "execute"} & offered)
+                        transcript = json.dumps(model.probe_requests)
+                        tool_content = [
+                            message["content"] for body in model.probe_requests for message in body["messages"]
+                            if message["role"] == "tool"
+                        ]
+                        self.assertTrue(tool_content, "The requested tool did not return a result")
+                        self.assertFalse("WF01_FAKE_PRIVATE_VALUE" in transcript, tool_content)
+                        if expected:
+                            self.assertIn(expected, json.dumps(tool_content))
+                        if tool in ("glob", "grep"):
+                            for path in (*secrets, "alias.txt", "outside-link.txt", "my-secret.txt"):
+                                self.assertFalse(path in transcript, tool_content)
+        finally:
+            production.close()
 
     def test_environment_inspection_and_confirmed_preparation(self) -> None:
         # Real OpenCode, permissions, Python probe, and subprocess execution; no package downloads.
