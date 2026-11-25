@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { type ApprovalBaseline, type ApprovalRevision, acceptanceCriterionIds } from "./approval.ts";
+import type { ApprovalBaseline, ApprovalRevision } from "./approval.ts";
+import { acceptanceCriterionIds } from "./design-contract.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { QualityRun } from "./quality.ts";
@@ -299,12 +300,7 @@ export class ReviewService {
       },
       spec: revision.specContent,
       plan: revision.planContent,
-      criteria: [
-        ...new Set([
-          ...acceptanceCriterionIds(revision.specContent, "Spec"),
-          ...acceptanceCriterionIds(revision.planContent, "Plan"),
-        ]),
-      ],
+      criteria: acceptanceCriterionIds(revision.specContent, "Spec"),
       quality: structuredClone(receipt),
       tdd: structuredClone(tdd),
     };

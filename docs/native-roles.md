@@ -89,6 +89,64 @@ approved documents. A missing model is reported before task creation.
 The Architect prepares `.agentic/tasks/<id>/drafts/spec.md` and `plan.md`.
 When the current draft validation succeeds, Kit suggests `/approve` (or
 `/approve --replace` for changed drafts of an already approved task).
+
+## Deterministic Design contract
+
+Both Markdown drafts must contain exactly one real metadata line
+`**Статус:** DRAFT` outside code fences. The Spec must declare at least one
+canonical, unique acceptance criterion with a description, for example
+`- AC1: Return the expected result.`. The Plan may contain ordinary design
+prose and must include exactly one machine-readable block:
+
+```agentic-plan
+{
+  "version": 1,
+  "environment": "inspect",
+  "qualityGates": ["FAST", "VERIFY", "FULL"],
+  "stages": {
+    "red": {"feature": 1, "regression": 1},
+    "green": {"feature": 0, "regression": 0},
+    "refactor": {"feature": 0, "regression": 0}
+  },
+  "cycles": [
+    {
+      "id": "feature",
+      "criteria": ["AC1"],
+      "feature": ["python", "-m", "pytest", "tests/test_feature.py"],
+      "regression": ["python", "-m", "pytest"],
+      "expectedRed": {
+        "testId": "tests/test_feature.py::test_behavior",
+        "reason": "Expected behavior is missing"
+      }
+    }
+  ]
+}
+```
+
+The `stages` matrix applies to every cycle; the same two argv arrays are
+used at each stage. JSON object keys must be unique. Cycle IDs must be unique and follow the existing TDD ID
+format. Every Spec AC must be mapped by at least one cycle, and no cycle may
+refer to an undeclared AC. A criterion can be covered by multiple cycles.
+Use `environment: "inspect"` for an existing environment or `"prepare"`
+when human-confirmed environment preparation is required. Neither value
+runs a command or prepares the environment during Design.
+
+Commands use portable Python runner names (`python`, `python3`, `pytest`,
+`py.test`, or `uv run --locked` with the supported pytest/unittest forms).
+They are argument arrays, not shell scripts. The RED test ID and reason are
+required. The validation checks the structure and supported command shapes;
+it does not run tests, prove the intended regression scope, verify the RED
+failure, or judge the meaning of requirements. Evidence enforcement and
+independent Design Review are separate workflow increments.
+
+The same validator gates readiness hints and `/approve` (including
+`--replace`), and runs again before publication. Errors identify the missing
+or invalid contract element. Fenced examples are not interpreted as status
+metadata or acceptance criteria. Approval replaces only the actual metadata
+line, preserving the remaining document. HTML comments outside fences are not
+allowed in drafts because they can conceal contract text. No separate manifest, user command,
+or database schema is required.
+
 ## Task management and resuming a session
 
 - `/task list` lists open tasks in the current project. `/task list --all` also

@@ -189,17 +189,48 @@ function fixture(afterPublish?: (index: number) => void): Fixture {
   return { root, store, tasks, files, approval, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-function writeDrafts(f: Fixture, spec: string, plan: string): void {
+function writeRawDrafts(f: Fixture, spec: string, plan: string): void {
   const context = f.tasks.getActiveContext();
   mkdirSync(join(f.root, ".agentic", "tasks", context.taskId, "drafts"), { recursive: true });
   writeFileSync(context.draftSpec, spec);
   writeFileSync(context.draftPlan, plan);
 }
 
+function validSpec(title: string): string {
+  return `${title.trimEnd()}\n\n**Статус:** DRAFT\n\n- AC1: Fixture behavior\n`;
+}
+
+function validPlan(title: string): string {
+  const contract = {
+    version: 1,
+    environment: "inspect",
+    qualityGates: ["FAST", "VERIFY", "FULL"],
+    stages: {
+      red: { feature: 1, regression: 1 },
+      green: { feature: 0, regression: 0 },
+      refactor: { feature: 0, regression: 0 },
+    },
+    cycles: [
+      {
+        id: "fixture",
+        criteria: ["AC1"],
+        feature: ["python", "-m", "pytest", "tests/test_feature.py"],
+        regression: ["python", "-m", "pytest"],
+        expectedRed: { testId: "tests/test_feature.py::test_behavior", reason: "Missing behavior" },
+      },
+    ],
+  };
+  return `${title.trimEnd()}\n\n**Статус:** DRAFT\n\n\`\`\`agentic-plan\n${JSON.stringify(contract)}\n\`\`\`\n`;
+}
+
+function writeDrafts(f: Fixture, spec: string, plan: string): void {
+  writeRawDrafts(f, validSpec(spec), validPlan(plan));
+}
+
 test("validates and normalizes spec and plan before creating state", async (context) => {
   const f = fixture();
   context.after(f.cleanup);
-  writeDrafts(f, "# Spec\n\n**Статус:** DRAFT\n\n- AC1: works\n", "# Plan\n\n1. AC1: test it\n");
+  writeDrafts(f, "# Spec\n", "# Plan\n");
 
   const outcome = await f.approval.approve();
 
@@ -218,7 +249,7 @@ test("rejects missing, empty, non-UTF8, pending prose, and malformed acceptance 
     ["# Spec\n\n- AC-1: invalid\n", "# Plan\n", "INVALID_ACCEPTANCE_CRITERION"],
   ];
   for (const [spec, plan, code] of cases) {
-    writeDrafts(f, spec, plan);
+    writeRawDrafts(f, spec, plan);
     await assert.rejects(
       f.approval.approve(),
       (error: unknown) => error instanceof WorkflowError && error.code === code,
@@ -231,6 +262,22 @@ test("rejects missing, empty, non-UTF8, pending prose, and malformed acceptance 
     f.approval.approve(),
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_UTF8_REQUIRED",
   );
+});
+
+test("rejects incomplete plan before reservation and preserves an existing revision on invalid replacement", async (context) => {
+  const f = fixture();
+  context.after(f.cleanup);
+  writeRawDrafts(f, validSpec("# Spec"), "# Plan\n\n**Статус:** DRAFT\n");
+  const invalid = (error: unknown) => error instanceof WorkflowError && error.code === "DESIGN_PLAN_BLOCK";
+  await assert.rejects(f.approval.prepare(), invalid);
+  await assert.rejects(f.approval.approve(), invalid);
+  assert.equal(f.store.revisions.size, 0);
+  writeDrafts(f, "# Spec", "# Plan");
+  const approved = await f.approval.approve();
+  writeRawDrafts(f, validSpec("# Revised Spec"), "# Plan\n\n**Статус:** DRAFT\n");
+  await assert.rejects(f.approval.approve({ replace: true }), invalid);
+  assert.equal(f.store.revisions.size, 1);
+  assert.equal(f.approval.validateCurrent().revisionId, approved.revision.id);
 });
 
 test("detects baseline tampering and refuses unsafe draft paths", async (context) => {
@@ -323,7 +370,7 @@ test("interrupted first publication is rolled back before a retry", async (conte
   await assert.rejects(f.approval.approve(), /simulated crash/);
   assert.equal(f.store.pendingApproval("task-a"), undefined);
   assert.equal(f.store.currentApproval("task-a"), undefined);
-  assert.equal(readFileSync(f.tasks.getActiveContext().draftSpec, "utf8"), "# Spec\n");
+  assert.equal(readFileSync(f.tasks.getActiveContext().draftSpec, "utf8"), validSpec("# Spec\n"));
 
   const retry = new ApprovalService(f.tasks, f.store, new ApprovalFiles(f.root), {
     now: () => CLOCK,
@@ -435,7 +482,7 @@ test("confirmed drafts cannot become stale before initial, identical, or replace
   context.after(f.cleanup);
   writeDrafts(f, "# Spec A\n", "# Plan A\n");
   const initial = await f.approval.prepare();
-  writeFileSync(f.tasks.getActiveContext().draftPlan, "# Plan changed\n");
+  writeFileSync(f.tasks.getActiveContext().draftPlan, validPlan("# Plan changed\n"));
   await assert.rejects(
     f.approval.approvePrepared(initial),
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_DRAFT_CHANGED",
@@ -445,7 +492,7 @@ test("confirmed drafts cannot become stale before initial, identical, or replace
   writeDrafts(f, "# Spec A\n", "# Plan A\n");
   const approved = await f.approval.approve();
   const identical = await f.approval.prepare();
-  writeFileSync(f.tasks.getActiveContext().draftSpec, "# Spec changed\n");
+  writeFileSync(f.tasks.getActiveContext().draftSpec, validSpec("# Spec changed\n"));
   await assert.rejects(
     f.approval.approvePrepared(identical),
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_DRAFT_CHANGED",
@@ -453,7 +500,7 @@ test("confirmed drafts cannot become stale before initial, identical, or replace
 
   writeDrafts(f, "# Spec B\n", "# Plan B\n");
   const replacement = await f.approval.prepare({ replace: true });
-  writeFileSync(f.tasks.getActiveContext().draftPlan, "# Plan changed again\n");
+  writeFileSync(f.tasks.getActiveContext().draftPlan, validPlan("# Plan changed again\n"));
   await assert.rejects(
     f.approval.approvePrepared(replacement),
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_DRAFT_CHANGED",

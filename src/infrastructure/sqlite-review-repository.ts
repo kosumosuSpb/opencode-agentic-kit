@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { acceptanceCriterionIds } from "../core/approval.ts";
+import { acceptanceCriterionIds } from "../core/design-contract.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ReviewLevel, ReviewRecord, ReviewRepository } from "../core/review.ts";
 import { validateReviewResult } from "../core/review-result.ts";

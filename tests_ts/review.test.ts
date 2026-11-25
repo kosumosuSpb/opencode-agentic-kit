@@ -9,8 +9,8 @@ import type { TddEvidenceView, TddOperation } from "../src/core/tdd.ts";
 
 const code = (expected: string) => (error: unknown) => error instanceof WorkflowError && error.code === expected;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-const spec = "# Spec\n- AC1: behavior\n```md\nAC99: example\n```\n";
-const plan = "# Plan\n**AC1:** implementation\n- AC2: regression\n";
+const spec = "# Spec\n- AC1: behavior\n- AC2: regression\n```md\nAC99: example\n```\n";
+const plan = "# Plan\n**AC1:** implementation\n- AC2: regression\n```md\nAC98: plan example\n```\n";
 const result = {
   verdict: "pass",
   summary: "Reviewed",

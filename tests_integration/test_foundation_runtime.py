@@ -102,6 +102,32 @@ def prepared_quality_tools(root: Path) -> tuple[Path, Path, Path]:
     return crapper, dryer, mutator
 
 
+def design_spec(title: str) -> str:
+    return f"{title.rstrip()}\n\n**Статус:** DRAFT\n\n- AC1: Demonstrate behavior.\n"
+
+
+def design_plan(title: str) -> str:
+    contract = {
+        "version": 1,
+        "environment": "inspect",
+        "qualityGates": ["FAST", "VERIFY", "FULL"],
+        "stages": {
+            "red": {"feature": 1, "regression": 1},
+            "green": {"feature": 0, "regression": 0},
+            "refactor": {"feature": 0, "regression": 0},
+        },
+        "cycles": [{
+            "id": "fixture", "criteria": ["AC1"],
+            "feature": ["python", "-m", "pytest", "tests/test_feature.py"],
+            "regression": ["python", "-m", "pytest"],
+            "expectedRed": {
+                "testId": "tests/test_feature.py::test_behavior", "reason": "Missing behavior",
+            },
+        }],
+    }
+    return f"{title.rstrip()}\n\n**Статус:** DRAFT\n\n```agentic-plan\n{json.dumps(contract)}\n```\n"
+
+
 class ReviewModelServer:
     """Local Chat Completions fixture; OpenCode still owns all actual model/tool/session execution."""
 
@@ -154,7 +180,7 @@ class ReviewModelServer:
                         call_id = f"call_design_{document}"
                         arguments = {
                             "path": f".agentic/tasks/task-1/drafts/{document}.md",
-                            "content": f"# Fixture {document}\n**Статус:** DRAFT\n\n- AC1: Demonstrate design.\n",
+                            "content": (design_spec if document == "spec" else design_plan)(f"# Fixture {document}"),
                         }
                 if fixture.mode == "probe" and tools:
                     fixture.probe_requests.append(body)
@@ -364,8 +390,8 @@ class FoundationRuntimeTests(unittest.TestCase):
     def write_drafts(self, task_id: str, spec: str, plan: str) -> None:
         drafts = self.project / ".agentic" / "tasks" / task_id / "drafts"
         drafts.mkdir(parents=True, exist_ok=True)
-        (drafts / "spec.md").write_text(spec, encoding="utf-8")
-        (drafts / "plan.md").write_text(plan, encoding="utf-8")
+        (drafts / "spec.md").write_text(design_spec(spec), encoding="utf-8")
+        (drafts / "plan.md").write_text(design_plan(plan), encoding="utf-8")
 
     def test_storage_pragmas_persistence_atomicity_and_async_rejection(self) -> None:
         info = self.server.rpc("storageInfo", self.request())
@@ -445,7 +471,7 @@ class FoundationRuntimeTests(unittest.TestCase):
 
     def test_approval_revisions_integrity_replacement_and_task_isolation(self) -> None:
         self.server.rpc("createTask", self.request(taskId="approval-a"))
-        self.write_drafts("approval-a", "# Spec A\n\n- AC1: works\n", "# Plan A\n")
+        self.write_drafts("approval-a", "# Spec A\n", "# Plan A\n")
         first = self.server.rpc("approve", self.request())
         same = self.server.rpc("approve", self.request())
         self.assertEqual(first["kind"], "created")
@@ -468,7 +494,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         changed = self.server.rpc("approvalStatus", self.request(captureErrors=True))
         self.assertEqual(changed["error"]["code"], "APPROVAL_BASELINE_CHANGED")
         approved_spec.write_text(
-            "# Spec B\n\n**Статус:** APPROVED — утверждено человеком\n",
+            design_spec("# Spec B").replace("**Статус:** DRAFT", "**Статус:** APPROVED — утверждено человеком"),
             encoding="utf-8",
         )
 
@@ -489,8 +515,8 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("createTask", {**other_request, "taskId": "approval-a"})
         other_drafts = other / ".agentic/tasks/approval-a/drafts"
         other_drafts.mkdir(parents=True)
-        (other_drafts / "spec.md").write_text("# Other project spec\n", encoding="utf-8")
-        (other_drafts / "plan.md").write_text("# Other project plan\n", encoding="utf-8")
+        (other_drafts / "spec.md").write_text(design_spec("# Other project spec"), encoding="utf-8")
+        (other_drafts / "plan.md").write_text(design_plan("# Other project plan"), encoding="utf-8")
         other_approval = self.server.rpc("approve", other_request)
         self.assertEqual(other_approval["kind"], "created")
         self.assertNotEqual(other_approval["revisionId"], replaced["revisionId"])
@@ -1462,6 +1488,19 @@ class FoundationRuntimeTests(unittest.TestCase):
                     with sqlite_connection(db) as database:
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM tasks").fetchone(), (2,))
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
+                    # The same deterministic validator must block both the readiness hint and approval.
+                    plan_path = self.project / ".agentic/tasks/task-1/drafts/plan.md"
+                    valid_plan = plan_path.read_text(encoding="utf-8")
+                    plan_path.write_text("# Incomplete plan\n\n**Статус:** DRAFT\n", encoding="utf-8")
+                    command("task", "status")
+                    self.assertIn("DESIGN_PLAN_BLOCK", messages())
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        command("approve")
+                    self.assertIn("DESIGN_PLAN_BLOCK", str(error.exception.stderr))
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
+                    self.assertFalse((self.project / "specs/tasks/task-1/approved.md").exists())
+                    plan_path.write_text(valid_plan, encoding="utf-8")
                     # The explicit slash command is the human approval, even while Architect is selected.
                     command("approve")
                     self.assertEqual(session()["agent"], "architect")
@@ -2073,8 +2112,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                         if expect_failure or decision == "reject":
                             self.fail(f"/{name} unexpectedly succeeded")
 
-            (drafts / "spec.md").write_text("# Native spec A\n", encoding="utf-8")
-            (drafts / "plan.md").write_text("# Native plan A\n", encoding="utf-8")
+            (drafts / "spec.md").write_text(design_spec("# Native spec A"), encoding="utf-8")
+            (drafts / "plan.md").write_text(design_plan("# Native plan A"), encoding="utf-8")
             command_state = production.state_home / "opencode-agentic-kit" / "v0.9"
             with sqlite_connection(database_path(command_state, self.project)) as database:
                 self.assertEqual(
@@ -2091,8 +2130,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
 
             approve_command()
-            (drafts / "spec.md").write_text("# Native spec B\n- AC1: sample behavior\n", encoding="utf-8")
-            (drafts / "plan.md").write_text("# Native plan B\n- AC1: test sample behavior\n", encoding="utf-8")
+            (drafts / "spec.md").write_text(design_spec("# Native spec B"), encoding="utf-8")
+            (drafts / "plan.md").write_text(design_plan("# Native plan B"), encoding="utf-8")
             with self.assertRaises(subprocess.CalledProcessError):
                 approve_command()
             approve_command("--replace")

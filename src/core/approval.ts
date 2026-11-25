@@ -1,17 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ApprovalFiles } from "../infrastructure/approval-files.ts";
+import { validateDesign } from "./design-contract.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ActiveTaskContext, TaskService } from "./tasks.ts";
 
-export const APPROVED_STATUS = "**Статус:** APPROVED — утверждено человеком";
-
-const STATUS = /^\*\*Статус:\*\*[^\n]*$/imu;
-const PENDING_APPROVAL = /\bDRAFT\b|требу\p{L}*\s+утверждени\p{L}*|не\s+(?:явля\p{L}+\s+)?утвержд\p{L}*/iu;
-const CRITERION_DEFINITION =
-  /^[ \t]*(?:(?:#{1,6}|[-+*]|\d+[.)]|\|)[ \t]+)?(?:\[[ xX]\][ \t]+)?(?:\*\*|__|`)?(?<id>AC(?:[-_]?\d+))(?:(?:\*\*|__|`)[ \t]*[:–—|]|[ \t]*[:–—|][ \t]*(?:\*\*|__|`)?)/iu;
-const CANONICAL_CRITERION = /^AC[1-9][0-9]{0,3}$/u;
-const FENCE_OPEN = /^[ ]{0,3}(?<fence>`{3,}|~{3,})(?<info>.*)$/u;
-const FENCE_CLOSE = /^[ ]{0,3}(?<fence>`{3,}|~{3,})[ \t]*$/u;
 const RUNTIME_OWNER = randomUUID();
 
 export type ApprovalRevisionStatus = "pending" | "current" | "superseded" | "aborted";
@@ -116,65 +108,6 @@ function assertSnapshotIntegrity(snapshot: {
   }
 }
 
-export function acceptanceCriterionIds(text: string, label: string): string[] {
-  const ids = new Set<string>();
-  let activeFence: string | undefined;
-  const lines = text.split(/\r?\n/u);
-  for (const [index, line] of lines.entries()) {
-    if (activeFence !== undefined) {
-      const closing = FENCE_CLOSE.exec(line)?.groups?.fence;
-      if (closing?.startsWith(activeFence.charAt(0)) && closing.length >= activeFence.length) activeFence = undefined;
-      continue;
-    }
-    const opening = FENCE_OPEN.exec(line);
-    const fence = opening?.groups?.fence;
-    const info = opening?.groups?.info ?? "";
-    if (fence !== undefined && (fence[0] !== "`" || !info.includes("`"))) {
-      activeFence = fence;
-      continue;
-    }
-    const identifier = CRITERION_DEFINITION.exec(line)?.groups?.id;
-    if (identifier !== undefined && !CANONICAL_CRITERION.test(identifier)) {
-      throw new WorkflowError(
-        "INVALID_ACCEPTANCE_CRITERION",
-        `${label}:${index + 1}: ${identifier}; expected AC[1-9][0-9]{0,3}`,
-      );
-    }
-    if (identifier !== undefined) ids.add(identifier);
-  }
-  return [...ids];
-}
-
-export function approvedDocument(source: Uint8Array, label: string): string {
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(source);
-  } catch (error) {
-    throw new WorkflowError("APPROVAL_UTF8_REQUIRED", `${label} must be valid UTF-8`, { label }, error);
-  }
-  if (text.trim().length === 0) {
-    throw new WorkflowError("APPROVAL_DOCUMENT_EMPTY", `${label} must not be empty`, { label });
-  }
-  acceptanceCriterionIds(text, label);
-  if (STATUS.test(text)) {
-    text = text.replace(STATUS, APPROVED_STATUS);
-  } else {
-    const lines = text.split(/(?<=\n)/u);
-    const position = lines[0]?.startsWith("# ") ? 1 : 0;
-    lines.splice(position, 0, `${position === 1 ? "\n" : ""}${APPROVED_STATUS}\n`);
-    text = lines.join("");
-  }
-  const pending = PENDING_APPROVAL.exec(text);
-  if (pending) {
-    const line = text.slice(0, pending.index).split("\n").length;
-    throw new WorkflowError("PENDING_APPROVAL_TEXT", `${label}:${line} still contains pending approval text`, {
-      label,
-      line,
-    });
-  }
-  return text;
-}
-
 export class ApprovalService {
   readonly #tasks: TaskService;
   readonly #repository: ApprovalRepository;
@@ -203,9 +136,7 @@ export class ApprovalService {
 
   async prepare(options: { replace?: boolean } = {}): Promise<ApprovalDraft> {
     const target = this.#tasks.getActiveContext();
-    const [spec, plan] = this.#files.readDrafts(target);
-    const specContent = approvedDocument(spec, this.#files.relative(target.draftSpec));
-    const planContent = approvedDocument(plan, this.#files.relative(target.draftPlan));
+    const { specContent, planContent } = this.#validatedDrafts(target);
     return {
       id: this.#revisionId(),
       taskId: target.taskId,
@@ -352,10 +283,13 @@ export class ApprovalService {
     this.#repository.abortApproval(pending.taskId, pending.id);
   }
 
-  #assertConfirmedDrafts(target: ActiveTaskContext, draft: ApprovalDraft): void {
+  #validatedDrafts(target: ActiveTaskContext) {
     const [spec, plan] = this.#files.readDrafts(target);
-    const specContent = approvedDocument(spec, this.#files.relative(target.draftSpec));
-    const planContent = approvedDocument(plan, this.#files.relative(target.draftPlan));
+    return validateDesign(spec, plan, this.#files.relative(target.draftSpec), this.#files.relative(target.draftPlan));
+  }
+
+  #assertConfirmedDrafts(target: ActiveTaskContext, draft: ApprovalDraft): void {
+    const { specContent, planContent } = this.#validatedDrafts(target);
     if (specContent !== draft.specContent || planContent !== draft.planContent) {
       throw new WorkflowError(
         "APPROVAL_DRAFT_CHANGED",

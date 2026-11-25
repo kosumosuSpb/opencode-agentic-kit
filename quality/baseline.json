@@ -3,6 +3,8 @@
   "sources": [
     "src/core/acceptance.ts",
     "src/core/approval.ts",
+    "src/core/design-contract.ts",
+    "src/core/design-plan.ts",
     "src/core/errors.ts",
     "src/core/fingerprint.ts",
     "src/core/project.ts",
@@ -44,9 +46,6 @@
     "src/infrastructure/workflow-sessions.ts"
   ],
   "cognitive": {
-    "src/core/approval.ts export function acceptanceCriterionIds(text: string, label: string): string[] {": [
-      17
-    ],
     "src/core/quality.ts async #runExtended(level: \"verify\" | \"full\", signal?: AbortSignal): Promise<QualityRun> {": [
       20
     ],
@@ -117,25 +116,25 @@
     ]
   },
   "graph": {
-    "sources": 41,
-    "edges": 216
+    "sources": 43,
+    "edges": 221
   },
   "duplication": {
-    "percentage": 2.1421107628004177,
+    "percentage": 2.0884270578647106,
     "clones": 18
   },
   "coverage": {
     "lines": {
-      "covered": 2854,
-      "total": 3123
+      "covered": 2962,
+      "total": 3230
     },
     "branches": {
-      "covered": 2289,
-      "total": 2809
+      "covered": 2399,
+      "total": 2915
     },
     "functions": {
-      "covered": 543,
-      "total": 554
+      "covered": 578,
+      "total": 589
     }
   },
   "crap": {
@@ -183,9 +182,6 @@
     ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertWheelCommands": [
       21.259259259259267
-    ],
-    "src/core/approval.ts acceptanceCriterionIds": [
-      21
     ],
     "src/core/quality.ts QualityService.#runExtended": [
       20.551661356395076
@@ -282,9 +278,6 @@
     "src/core/quality.ts QualityService.#readyExtended": [
       13.152
     ],
-    "src/infrastructure/sqlite-database.ts SqliteDatabase.#enableWal": [
-      13.125
-    ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertMutationReceipt": [
       12.890625
     ],
@@ -350,18 +343,12 @@
     ],
     "src/infrastructure/python-test-command.ts PythonTestCommandProfile.resolve": [
       10.017146776406035
+    ],
+    "src/infrastructure/sqlite-database.ts SqliteDatabase.#enableWal": [
+      13.125
     ]
   },
   "knip": {
-    "exports: src/core/approval.ts APPROVED_STATUS": [
-      1
-    ],
-    "exports: src/core/approval.ts approvedDocument": [
-      1
-    ],
-    "types: src/core/approval.ts ApprovalRevisionStatus": [
-      1
-    ],
     "exports: src/core/project.ts projectId": [
       1
     ],
@@ -369,6 +356,9 @@
       1
     ],
     "exports: src/infrastructure/state-path.ts defaultStateRoot": [
+      1
+    ],
+    "types: src/core/approval.ts ApprovalRevisionStatus": [
       1
     ],
     "types: src/core/quality.ts QualityVerifiedMutationEvidence": [

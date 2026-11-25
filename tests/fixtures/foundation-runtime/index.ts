@@ -652,7 +652,12 @@ export default Plugin.define({
                           ...existing,
                           status: "passed",
                           completedAt: new Date().toISOString(),
-                          result: { verdict: "pass", summary: "Fixture only", findings: [], criteria: [] },
+                          result: {
+                            verdict: "pass",
+                            summary: "Fixture only",
+                            findings: [],
+                            criteria: [{ id: "AC1", status: "satisfied", evidence: ["Fixture only"] }],
+                          },
                         };
                 store.reviews.replace(existing, next, () => {
                   if (raw.action === "guard-fail") throw new WorkflowError("TEST_GUARD", "guard rejected");
