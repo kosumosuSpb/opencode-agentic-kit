@@ -28,6 +28,7 @@
     "src/infrastructure/opencode-search.ts",
     "src/infrastructure/opencode-tasks.ts",
     "src/infrastructure/opencode-workflow-model.ts",
+    "src/infrastructure/operation-recovery.ts",
     "src/infrastructure/process-executor.ts",
     "src/infrastructure/project-file-copy.ts",
     "src/infrastructure/python-environment.ts",
@@ -52,12 +53,10 @@
     "src/infrastructure/sqlite-task-repository.ts",
     "src/infrastructure/sqlite-tdd-repository.ts",
     "src/infrastructure/state-path.ts",
-    "src/infrastructure/workflow-sessions.ts"
+    "src/infrastructure/workflow-sessions.ts",
+    "src/process-owner.ts"
   ],
   "cognitive": {
-    "src/core/quality.ts async #runExtended(level: \"verify\" | \"full\", signal?: AbortSignal): Promise<QualityRun> {": [
-      20
-    ],
     "src/core/tdd-command.ts export function commandWords(input: string): string[] {": [
       21
     ],
@@ -67,17 +66,11 @@
     "src/index.ts description: \"Inspect or explicitly prepare the Python environment: /env inspect | /env prepare\", / execute: async ({ sessionID, prompt }) => {": [
       27
     ],
-    "src/index.ts description: \"Run a native Quality Gate: /gate fast | /gate verify | /gate full\", / execute: async ({ sessionID, prompt }) => {": [
-      16
-    ],
     "src/index.ts description: \"Check current native Quality evidence: /ready fast | /ready verify | /ready full\", / execute: async ({ sessionID, prompt }) => {": [
       16
     ],
     "src/infrastructure/approval-files.ts rollback(target: ActiveTaskContext, pending: ApprovalRevision, previous?: ApprovalRevision): void {": [
       26
-    ],
-    "src/infrastructure/environment-state.ts const id = randomUUID(); / database.transaction(() => {": [
-      21
     ],
     "src/infrastructure/python-environment.ts async function manifests(root: string): Promise<Record<string, string>> {": [
       17
@@ -122,25 +115,25 @@
     ]
   },
   "graph": {
-    "sources": 52,
-    "edges": 286
+    "sources": 54,
+    "edges": 308
   },
   "duplication": {
-    "percentage": 1.7783735478105454,
-    "clones": 17
+    "percentage": 0.801673056814221,
+    "clones": 8
   },
   "coverage": {
     "lines": {
-      "covered": 3435,
-      "total": 3699
+      "covered": 3526,
+      "total": 3795
     },
     "branches": {
-      "covered": 2776,
-      "total": 3302
+      "covered": 2835,
+      "total": 3361
     },
     "functions": {
-      "covered": 724,
-      "total": 734
+      "covered": 751,
+      "total": 760
     }
   },
   "crap": {
@@ -183,23 +176,17 @@
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#assertWheelCommands": [
       21.259259259259267
     ],
-    "src/core/quality.ts QualityService.#runExtended": [
-      20.551661356395076
-    ],
-    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#execute": [
-      20.43008345206595
-    ],
     "src/infrastructure/review-source.ts ReviewSource.read": [
       20.05761316872428
-    ],
-    "src/core/quality.ts processIsAlive": [
-      20
     ],
     "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertFastEvidence": [
       19.9814453125
     ],
     "src/core/approval.ts ApprovalService.#resolveFinalization": [
       19.125
+    ],
+    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#execute": [
+      18.744
     ],
     "src/infrastructure/opencode-review.ts checkSession": [
       18.737039819684448
@@ -241,15 +228,7 @@
       15.640625
     ],
     "src/index.ts execute": [
-      15.201506208019541,
-      10.5,
-      10.5
-    ],
-    "src/infrastructure/process-executor.ts ProcessExecutor.execute": [
-      15.066666666666666
-    ],
-    "src/infrastructure/process-executor.ts linuxProcessIdentity": [
-      14.555393586005827
+      15.201506208019541
     ],
     "src/infrastructure/python-quality-profile.ts assertPythonProbe": [
       14.3828125

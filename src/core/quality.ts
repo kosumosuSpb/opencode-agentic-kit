@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { WorkflowError } from "./errors.ts";
+import { operationMayExecute, operationOwnerId } from "../process-owner.ts";
+import { isProcessCleanupUnconfirmed, WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "./tdd.ts";
 import { assertTestResult, type TestEvidence, type TestRunBinding } from "./test-evidence.ts";
@@ -201,7 +202,7 @@ export interface QualityRun {
 }
 
 export interface QualityRepository {
-  reserve(run: QualityRun, ownerAlive?: (pid: number) => boolean): void;
+  reserve(run: QualityRun, ownerAlive?: (pid: number, ownerId?: string) => boolean): void;
   finish(run: QualityRun): void;
   latest(projectId: string, level: QualityLevel): QualityRun | undefined;
 }
@@ -217,7 +218,7 @@ export interface QualityServiceOptions {
   now?: () => string;
   ownerId?: string;
   ownerPid?: number;
-  ownerAlive?: (pid: number) => boolean;
+  ownerAlive?: (pid: number, ownerId?: string) => boolean;
   timeoutMs?: number;
 }
 
@@ -479,15 +480,6 @@ function assertFastReceipt(plan: QualityPlan, run: QualityRun): void {
   }
 }
 
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-  }
-}
-
 function sameContext(left: QualityContext, right: QualityContext, level: QualityLevel): void {
   if (left.taskId !== right.taskId)
     throw new WorkflowError("QUALITY_TASK_CHANGED", `The active task changed during ${level.toUpperCase()}`);
@@ -524,6 +516,7 @@ export class CommandJournal {
   readonly #timeoutMs: number;
   readonly #signal: AbortSignal | undefined;
   readonly #entries: QualityCommandRecord[] = [];
+  #ownerId: string | undefined;
   #testRun: TestRunBinding | undefined;
   #requiredTests: readonly string[] = [];
 
@@ -534,7 +527,8 @@ export class CommandJournal {
     this.#signal = signal;
   }
 
-  bindTests(binding: TestRunBinding, tests: readonly string[]): void {
+  bindTests(binding: TestRunBinding, tests: readonly string[], ownerId?: string): void {
+    this.#ownerId = ownerId;
     this.#testRun = binding;
     this.#requiredTests = tests;
   }
@@ -543,7 +537,12 @@ export class CommandJournal {
     return this.#entries.map((entry) => ({ ...entry, command: [...entry.command] }));
   }
 
+  assertActive(): void {
+    this.#signal?.throwIfAborted();
+  }
+
   async run(command: QualityCommand, options: QualityCommandOptions = {}): Promise<ProcessExecution> {
+    this.assertActive();
     const result = await this.#executor.execute(command.command, this.#executionOptions(command, options));
     this.#entries.push({
       kind: command.kind,
@@ -570,6 +569,7 @@ export class CommandJournal {
         exitCode: result.exitCode,
       });
     }
+    this.assertActive();
     this.#assertTests(command, result);
     return result;
   }
@@ -579,6 +579,7 @@ export class CommandJournal {
       timeoutMs: this.#timeoutMs,
       ...(this.#testRun === undefined ? {} : { testRun: this.#testRun }),
       originalCommand: command.command,
+      ...(this.#ownerId === undefined ? {} : { ownerId: this.#ownerId }),
       ...(options.testInventory === undefined ? {} : { testInventory: options.testInventory }),
       ...(this.#signal === undefined ? {} : { signal: this.#signal }),
       ...(options.env === undefined ? {} : { env: options.env }),
@@ -603,22 +604,24 @@ export class QualityService {
       ...options,
       runId: options.runId ?? randomUUID,
       now: options.now ?? (() => new Date().toISOString()),
-      ownerId: options.ownerId ?? randomUUID(),
+      ownerId: options.ownerId ?? operationOwnerId(),
       ownerPid: options.ownerPid ?? process.pid,
-      ownerAlive: options.ownerAlive ?? processIsAlive,
+      ownerAlive: options.ownerAlive ?? operationMayExecute,
       timeoutMs: options.timeoutMs ?? 120_000,
     };
   }
 
   async runFast(signal?: AbortSignal): Promise<QualityRun> {
-    const context = this.#options.activeContext();
-    const before = await this.#options.fingerprint();
     const journal = new CommandJournal(
       this.#options.executor,
       this.#options.project.root,
       this.#options.timeoutMs,
       signal,
     );
+    journal.assertActive();
+    const context = this.#options.activeContext();
+    const before = await this.#options.fingerprint();
+
     let run: QualityRun = {
       id: this.#options.runId(),
       projectId: this.#options.project.id,
@@ -642,13 +645,14 @@ export class QualityService {
       mutation: null,
       wheel: { applicable: null, status: "not_run", reason: "FAST does not run wheel verification" },
     };
+    journal.assertActive();
     this.#options.repository.reserve(run, this.#options.ownerAlive);
     try {
       const plan = await this.#options.profile.prepareFast();
       assertFastPlan(plan);
       this.#options.profile.assertFastPlan(plan);
       run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
-      journal.bindTests(qualityTestBinding(run), plan.tests);
+      journal.bindTests(qualityTestBinding(run), plan.tests, run.ownerId);
       for (const command of plan.commands) {
         await journal.run(command);
         this.#options.profile.assertFastEvidence(plan, journal.snapshot());
@@ -664,22 +668,11 @@ export class QualityService {
         commands: journal.snapshot(),
       };
       assertFastReceipt(plan, run);
+      journal.assertActive();
       this.#options.repository.finish(run);
       return run;
     } catch (error) {
-      const failed: QualityRun = {
-        ...run,
-        status: "failed",
-        completedAt: this.#options.now(),
-        commands: journal.snapshot(),
-        failure: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000),
-      };
-      try {
-        this.#options.repository.finish(failed);
-      } catch (finishError) {
-        if (!(error instanceof WorkflowError && error.code === "QUALITY_RUN_SUPERSEDED")) throw finishError;
-      }
-      throw error;
+      return this.#fail(run, journal, error);
     }
   }
 
@@ -723,32 +716,17 @@ export class QualityService {
   }
 
   async #runExtended(level: "verify" | "full", signal?: AbortSignal): Promise<QualityRun> {
-    const prepare = level === "verify" ? this.#options.profile.prepareVerify : this.#options.profile.prepareFull;
-    const assertEvidence =
-      level === "verify" ? this.#options.profile.assertVerifyEvidence : this.#options.profile.assertFullEvidence;
-    if (prepare === undefined || assertEvidence === undefined) {
-      throw new WorkflowError(
-        `${level.toUpperCase()}_NOT_SUPPORTED`,
-        `The selected Quality profile does not implement ${level.toUpperCase()}`,
-      );
-    }
-    const preparePlan = prepare as (
-      this: QualityProfile,
-      binding: QualityVerifyBinding,
-    ) => Promise<QualityVerifyPlan | QualityFullPlan>;
-    const validateEvidence = assertEvidence as (
-      this: QualityProfile,
-      plan: QualityVerifyPlan | QualityFullPlan,
-      run: QualityRun,
-    ) => void | Promise<void>;
-    const context = this.#options.activeContext();
-    const before = await this.#options.fingerprint();
     const journal = new CommandJournal(
       this.#options.executor,
       this.#options.project.root,
       this.#options.timeoutMs,
       signal,
     );
+    journal.assertActive();
+    const { preparePlan, validateEvidence } = this.#extendedProfile(level);
+    const context = this.#options.activeContext();
+    const before = await this.#options.fingerprint();
+
     let run: QualityRun = {
       id: this.#options.runId(),
       projectId: this.#options.project.id,
@@ -776,6 +754,7 @@ export class QualityService {
         reason: `${level.toUpperCase()} has not evaluated wheel applicability`,
       },
     };
+    journal.assertActive();
     this.#options.repository.reserve(run, this.#options.ownerAlive);
     let plan: QualityVerifyPlan | QualityFullPlan | undefined;
     try {
@@ -787,7 +766,7 @@ export class QualityService {
         );
       }
       run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
-      journal.bindTests(qualityTestBinding(run), plan.tests);
+      journal.bindTests(qualityTestBinding(run), plan.tests, run.ownerId);
       const result =
         level === "full"
           ? await (plan as unknown as QualityFullPlan).executeFull(journal)
@@ -808,33 +787,52 @@ export class QualityService {
       run = { ...run, status: "passed", completedAt: this.#options.now() };
       assertQualityRunIntegrity(run);
       await validateEvidence.call(this.#options.profile, plan, run);
+      journal.assertActive();
       this.#options.repository.finish(run);
       return run;
     } catch (error) {
-      const partial = plan?.snapshot();
-      const failed: QualityRun = {
-        ...run,
-        status: "failed",
-        completedAt: this.#options.now(),
-        commands: journal.snapshot(),
-        ...(partial === undefined
-          ? {}
-          : {
-              coverage: partial.coverage,
-              crapper: partial.crapper,
-              dryer: partial.dryer,
-              mutation: partial.mutation,
-              wheel: partial.wheel,
-            }),
-        failure: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000),
-      };
-      try {
-        this.#options.repository.finish(failed);
-      } catch (finishError) {
-        if (!(error instanceof WorkflowError && error.code === "QUALITY_RUN_SUPERSEDED")) throw finishError;
-      }
-      throw error;
+      return this.#fail(run, journal, error, plan);
     }
+  }
+
+  #extendedProfile(level: "verify" | "full") {
+    const prepare = level === "verify" ? this.#options.profile.prepareVerify : this.#options.profile.prepareFull;
+    const assertEvidence =
+      level === "verify" ? this.#options.profile.assertVerifyEvidence : this.#options.profile.assertFullEvidence;
+    if (prepare === undefined || assertEvidence === undefined) {
+      throw new WorkflowError(
+        `${level.toUpperCase()}_NOT_SUPPORTED`,
+        `The selected Quality profile does not implement ${level.toUpperCase()}`,
+      );
+    }
+    const preparePlan = prepare as (
+      this: QualityProfile,
+      binding: QualityVerifyBinding,
+    ) => Promise<QualityVerifyPlan | QualityFullPlan>;
+    const validateEvidence = assertEvidence as (
+      this: QualityProfile,
+      plan: QualityVerifyPlan | QualityFullPlan,
+      run: QualityRun,
+    ) => void | Promise<void>;
+    return { preparePlan, validateEvidence };
+  }
+
+  #fail(run: QualityRun, journal: CommandJournal, error: unknown, plan?: QualityVerifyPlan | QualityFullPlan): never {
+    if (isProcessCleanupUnconfirmed(error)) throw error;
+    const failed: QualityRun = {
+      ...run,
+      ...plan?.snapshot(),
+      status: "failed",
+      completedAt: this.#options.now(),
+      commands: journal.snapshot(),
+      failure: (error instanceof Error ? `${error.name}: ${error.message}` : String(error)).slice(0, 1000),
+    };
+    try {
+      this.#options.repository.finish(failed);
+    } catch (finishError) {
+      if (!(error instanceof WorkflowError && error.code === "QUALITY_RUN_SUPERSEDED")) throw finishError;
+    }
+    throw error;
   }
 
   async readyVerify(): Promise<QualityRun> {

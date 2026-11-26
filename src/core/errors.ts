@@ -31,3 +31,12 @@ export function describeError(error: unknown): string {
 export function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
 }
+
+export function isProcessCleanupUnconfirmed(error: unknown): error is WorkflowError {
+  return (
+    error instanceof WorkflowError &&
+    (error.code === "PROCESS_GROUP_OWNERSHIP_UNCERTAIN" ||
+      error.code === "PROCESS_GROUP_TERMINATION_FAILED" ||
+      error.code === "PROCESS_GROUP_CLEANUP_FAILED")
+  );
+}

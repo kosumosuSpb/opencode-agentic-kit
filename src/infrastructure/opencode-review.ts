@@ -137,6 +137,8 @@ export class OpenCodeReview {
   readonly #sources = new Map<string, ReviewSource>();
   readonly #promptIds = new Map<string, string>();
   readonly #ctx: Plugin.Context;
+  readonly #cancellations = new Set<{ abort: () => void; closed: Promise<void> }>();
+  #disposed = false;
 
   constructor(ctx: Plugin.Context) {
     this.#ctx = ctx;
@@ -149,7 +151,18 @@ export class OpenCodeReview {
   watchCancellation(id: string): { signal: AbortSignal; close: () => void } {
     const subscription = new AbortController();
     const cancellation = new AbortController();
+    const closed = Promise.withResolvers<void>();
+    const operation = {
+      abort: () => {
+        cancellation.abort();
+        subscription.abort();
+      },
+      closed: closed.promise,
+    };
+    this.#cancellations.add(operation);
+    if (this.#disposed) operation.abort();
     void (async () => {
+      if (subscription.signal.aborted) return;
       for await (const event of this.#ctx.event.subscribe({
         types: ["session.execution.interrupted"],
         signal: subscription.signal,
@@ -160,7 +173,30 @@ export class OpenCodeReview {
     })().catch(() => {
       if (!subscription.signal.aborted) cancellation.abort();
     });
-    return { signal: cancellation.signal, close: () => subscription.abort() };
+    return {
+      signal: cancellation.signal,
+      close: () => {
+        subscription.abort();
+        this.#cancellations.delete(operation);
+        closed.resolve();
+      },
+    };
+  }
+
+  async confirmPermission(
+    input: Parameters<Plugin.Context["permission"]["assert"]>[0],
+    signal: AbortSignal,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => cancelled.reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([this.#ctx.permission.assert(input), cancelled.promise]);
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
   }
 
   async assertCommandAllowed(id: string): Promise<void> {
@@ -255,6 +291,10 @@ export class OpenCodeReview {
       }),
     ];
     return async () => {
+      this.#disposed = true;
+      const operations = [...this.#cancellations];
+      for (const operation of operations) operation.abort();
+      await Promise.all(operations.map((operation) => operation.closed));
       for (const registration of registrations.reverse()) await registration.dispose();
     };
   }

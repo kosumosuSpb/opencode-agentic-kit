@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { WorkflowError } from "../src/core/errors.ts";
@@ -511,6 +511,9 @@ test("wheel smoke failure records failed wheel evidence and fails VERIFY", async
   );
   assert.equal(plan.snapshot().wheel.status, "failed");
   assert.equal(journal.snapshot().at(-1)?.tool, "wheel-smoke");
+  const coverage = plan.snapshot().coverage;
+  assert(coverage);
+  assert(existsSync(join(root, coverage.artifact)));
 });
 
 test("wheel build failure is journaled and marks wheel failed", async (context) => {
@@ -583,3 +586,93 @@ test("wheel staging rejects inventory links before any build runs", async (conte
   await assert.rejects(plan.execute(journal), { code: "WHEEL_SMOKE_SYMLINK" });
   assert.equal(journal.snapshot().at(-1)?.tool, "wheel-applicability");
 });
+
+test("VERIFY leaves coverage unpublished when a later subprocess has unconfirmed cleanup", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = new PythonQualityProfile(root, { trustedPythonExecutable: PYTHON, ...qualityTools(root) });
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-uncertain-cleanup",
+    fingerprint: "f".repeat(64),
+  });
+  const error = new WorkflowError("PROCESS_GROUP_CLEANUP_FAILED", "Cleanup could not be confirmed");
+  const executor = structuredPythonExecutor(new ProcessExecutor());
+  const journal = new CommandJournal(
+    {
+      execute(command, options) {
+        if (command.some((argument) => argument.includes("AGENTIC_WHEEL_APPLICABILITY="))) throw error;
+        return executor.execute(command, options);
+      },
+    },
+    root,
+    10_000,
+  );
+
+  await assert.rejects(plan.execute(journal), (actual) => actual === error);
+  assert.equal(journal.snapshot().at(-1)?.tool, "dryer");
+  const coverage = plan.snapshot().coverage;
+  assert(coverage);
+  assert.equal(existsSync(join(root, coverage.artifact)), false);
+});
+
+for (const phase of ["coverage", "wheel"] as const) {
+  for (const unconfirmed of [false, true]) {
+    const cleanup = unconfirmed ? "unconfirmed" : "confirmed";
+    test(`VERIFY handles ${phase} workspace cleanup when process cleanup is ${cleanup}`, async (context) => {
+      const root = phase === "wheel" ? await wheelProject() : project();
+      context.after(() => rmSync(root, { recursive: true, force: true }));
+      const profile = new PythonQualityProfile(root, qualityTools(root));
+      const plan = await profile.prepareVerify({
+        projectId: "0123456789abcdef0123",
+        taskId: "verify-task",
+        approvalRevisionId: "revision-1",
+        runId: "verify-cleanup",
+        fingerprint: "f".repeat(64),
+      });
+      const error = new WorkflowError(
+        unconfirmed ? "PROCESS_GROUP_CLEANUP_FAILED" : "QUALITY_CHECK_FAILED",
+        "Fixture command failed",
+      );
+      const executor = structuredPythonExecutor(new ProcessExecutor());
+      let scratch: string | undefined;
+      const journal = new CommandJournal(
+        {
+          execute(command, options) {
+            if (phase === "wheel" && command.includes("--wheel-dir")) {
+              const path = options.cwd;
+              assert.equal(dirname(path), tmpdir());
+              assert.match(basename(path), /^agentic-wheel-/u);
+              context.after(() => rmSync(path, { recursive: true, force: true }));
+              scratch = path;
+              throw error;
+            }
+            if (phase === "coverage" && command.includes("lcov")) {
+              const data = options.env?.COVERAGE_FILE;
+              assert(data);
+              scratch = dirname(data);
+              throw error;
+            }
+            return executor.execute(command, options);
+          },
+        },
+        root,
+        10_000,
+      );
+
+      await assert.rejects(plan.execute(journal), (actual) => actual === error);
+      assert(scratch);
+      assert.equal(existsSync(scratch), unconfirmed);
+      const coverage = plan.snapshot().coverage;
+      if (phase === "wheel") {
+        assert(coverage);
+        assert.equal(existsSync(join(root, coverage.artifact)), !unconfirmed);
+        assert.equal(plan.snapshot().wheel.status, "failed");
+      } else {
+        assert.equal(coverage, null);
+      }
+    });
+  }
+}

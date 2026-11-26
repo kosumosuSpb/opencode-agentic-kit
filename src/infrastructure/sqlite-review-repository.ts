@@ -3,6 +3,7 @@ import { acceptanceCriterionIds } from "../core/design-contract.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ReviewLevel, ReviewRecord, ReviewRepository } from "../core/review.ts";
 import { validateReviewResult } from "../core/review-result.ts";
+import { processIsAlive } from "../process-owner.ts";
 import { environmentRevision } from "./environment-state.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 
@@ -15,25 +16,15 @@ const SELECT = `SELECT id, project_id AS projectId, task_id AS taskId,
   status, started_at AS startedAt, completed_at AS completedAt, result_json AS resultJson, failure
   FROM review_runs`;
 
-function ownerAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    // Permission errors and unknown failures are not evidence that an owner has died.
-    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-  }
-}
-
 function invalid(message: string): never {
   throw new WorkflowError("INVALID_REVIEW_RECORD", message);
 }
 
 export class SqliteReviewRepository implements ReviewRepository {
   readonly #database: SqliteDatabase;
-  readonly #ownerAlive: (pid: number) => boolean;
+  readonly #ownerAlive: (pid: number, ownerId?: string) => boolean;
 
-  constructor(database: SqliteDatabase, isOwnerAlive = ownerAlive) {
+  constructor(database: SqliteDatabase, isOwnerAlive = processIsAlive) {
     this.#database = database;
     this.#ownerAlive = isOwnerAlive;
   }
@@ -55,8 +46,11 @@ export class SqliteReviewRepository implements ReviewRepository {
         .query<ReviewRow, [string, ReviewLevel]>(`${SELECT} WHERE task_id = ? AND level = ? AND status = 'pending'`)
         .get(record.taskId, record.level);
       if (pending !== null) {
-        if (this.#ownerAlive(pending.ownerPid)) {
-          throw new WorkflowError("REVIEW_ALREADY_PENDING", "A live owner is already reviewing this task and level");
+        if (this.#ownerAlive(pending.ownerPid, pending.ownerId)) {
+          throw new WorkflowError(
+            "REVIEW_ALREADY_PENDING",
+            "This task and level have an active or unverified Review owner; finish that Review or restore process-identity access before retrying",
+          );
         }
         this.#database.execute(
           `UPDATE review_runs SET status = 'aborted', completed_at = ?, failure = ?

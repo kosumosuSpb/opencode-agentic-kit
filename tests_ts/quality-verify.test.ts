@@ -96,7 +96,7 @@ class Executor implements ProcessExecutorContract {
   }
 }
 
-function fixture() {
+function fixture(executor: ProcessExecutorContract = new Executor()) {
   const repository = new Repository();
   let fingerprint = "c".repeat(64);
   let context = structuredClone(CONTEXT);
@@ -136,7 +136,7 @@ function fixture() {
     project: { id: "0123456789abcdef0123", root: "/work/project" },
     repository,
     profile,
-    executor: new Executor(),
+    executor,
     activeContext: () => structuredClone(context),
     fingerprint: async () => fingerprint,
     runId: () => `run-${++id}`,
@@ -146,6 +146,7 @@ function fixture() {
   });
   return {
     service,
+    profile,
     repository,
     setFingerprint(value: string) {
       fingerprint = value;
@@ -224,4 +225,34 @@ test("VERIFY freshness is bound to task, Approval Revision, and fingerprint", as
       (error: unknown) => error instanceof WorkflowError && error.code === "STALE_VERIFY_RECEIPT",
     );
   }
+});
+
+test("VERIFY rechecks cancellation after asynchronous evidence validation", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const validate = f.profile.assertVerifyEvidence;
+  f.profile.assertVerifyEvidence = async (plan, run) => {
+    await validate?.call(f.profile, plan, run);
+    controller.abort();
+  };
+  await assert.rejects(f.service.runVerify(controller.signal));
+  assert.equal(f.repository.runs.at(-1)?.status, "failed");
+});
+
+test("VERIFY retains its reservation when process cleanup is unconfirmed", async () => {
+  const error = new WorkflowError("PROCESS_GROUP_TERMINATION_FAILED", "Cleanup could not be confirmed");
+  let calls = 0;
+  const f = fixture({
+    async execute() {
+      calls++;
+      throw error;
+    },
+  });
+  await assert.rejects(f.service.runVerify(), (actual) => actual === error);
+  assert.equal(calls, 1);
+  const pending = f.repository.latest("0123456789abcdef0123", "verify");
+  assert.equal(pending?.status, "pending");
+  assert.equal(pending?.completedAt, null);
+  assert.deepEqual(pending?.commands, []);
+  await assert.rejects(f.service.readyVerify(), { code: "FAILED_VERIFY_RECEIPT" });
 });

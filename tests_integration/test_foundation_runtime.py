@@ -152,6 +152,8 @@ class ReviewModelServer:
 
     def __init__(self) -> None:
         self.mode = "pass"
+        self.hold_started = threading.Event()
+        self.hold_release = threading.Event()
         self.review_requests: list[dict] = []
         self.design_requests: list[dict] = []
         self.probe_requests: list[dict] = []
@@ -167,6 +169,10 @@ class ReviewModelServer:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if fixture.mode == "hold":
+                    fixture.hold_started.set()
+                    fixture.hold_release.wait(15)
+                    return
                 messages = body.get("messages", [])
                 tools = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
                 calls = [
@@ -644,6 +650,146 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(len(status["history"]), 2)
         self.assertEqual(status["baseline"]["revisionId"], replaced["revisionId"])
 
+    def _previous_boot_pending(self, table: str) -> None:
+        # Only isolated fixture journals are edited, to model a proven host reboot.
+        self.assertIn(table, ("tdd_operations", "quality_runs"))
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            rows = database.execute(f"SELECT id, owner_id FROM {table} WHERE status = 'pending'").fetchall()
+            self.assertTrue(rows)
+            for record_id, owner in rows:
+                fields = owner.split(":")
+                self.assertEqual(len(fields), 3)
+                fields[1] = "00000000-0000-0000-0000-000000000000"
+                database.execute(f"UPDATE {table} SET owner_id = ? WHERE id = ? AND owner_id = ? AND status = 'pending'", (":".join(fields), record_id, owner))
+
+    def test_surviving_subprocess_keeps_dead_owner_reservation_until_cleanup(self) -> None:
+        self._assert_orphan_recovery(markerless=False)
+
+    def test_markerless_subprocess_keeps_dead_owner_reservation_pending(self) -> None:
+        self._assert_orphan_recovery(markerless=True)
+
+    def _assert_orphan_recovery(self, *, markerless: bool) -> None:
+        self._prepare_tdd("orphan-recovery")
+        marker = self.base / "orphan.pid"
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashTddReservation", self.request(cycleId="recovered", mode="orphan-unmarked" if markerless else "orphan", taskId=str(marker)))
+        finally:
+            crashing.close()
+        pid = int(marker.read_text())
+        stat = Path(f"/proc/{pid}/stat")
+        original_start = stat.read_text().rsplit(")", 1)[1].split()[19]
+        try:
+            self.server.rpc("activeContext", self.request())
+            with sqlite_connection(database_path(self.state, self.project)) as database:
+                self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchone()[0], "pending")
+                owner = database.execute("SELECT owner_id FROM tdd_operations").fetchone()[0]
+            environment = Path(f"/proc/{pid}/environ").read_text().split("\0")
+            self.assertEqual(f"AGENTIC_OPERATION_OWNER={owner}" in environment, not markerless)
+            blocked = self.server.rpc("recordTdd", self.request(cycleId="recovered", stage="red", scope="feature", captureErrors=True))
+            self.assertEqual(blocked["error"]["code"], "TDD_IN_PROGRESS")
+            self.assertIn("manual-recovery", blocked["error"]["message"])
+        finally:
+            if stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[19] == original_start:
+                os.kill(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 3
+            while stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] != "Z" and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchone()[0], "pending")
+        self._previous_boot_pending("tdd_operations")
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchone()[0], "aborted")
+
+    def test_unconfirmed_cleanup_preserves_real_tdd_reservation(self) -> None:
+        self._prepare_tdd("uncertain-cleanup")
+        marker = self.base / "markerless.pid"
+        temporary_marker = marker.with_suffix(".tmp")
+        (self.project / "test_feature.py").write_text(
+            "from pathlib import Path\nimport subprocess, time, unittest\n"
+            "class Feature(unittest.TestCase):\n"
+            " def test_behavior(self):\n"
+            "  time.sleep(0.15)\n"
+            "  child = subprocess.Popen(['/bin/sleep', '15'], env={}, stdin=subprocess.DEVNULL, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "  start = Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[19]\n"
+            f"  Path({str(temporary_marker)!r}).write_text(f'{{child.pid}} {{start}}')\n"
+            f"  Path({str(temporary_marker)!r}).rename({str(marker)!r})\n"
+            "  self.fail('Missing behavior')\n",
+            encoding="utf-8",
+        )
+        request = self.request(cycleId="duplicate", stage="red", captureErrors=True)
+        try:
+            outcome = self.server.rpc("recordTdd", request)
+            pid, start = marker.read_text().split()
+            proc = Path("/proc") / pid
+            fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            self.assertEqual(fields[19], start)
+            self.assertNotEqual(fields[0], "Z")
+            self.assertEqual((proc / "environ").read_bytes(), b"")
+            path = database_path(self.state, self.project)
+            with sqlite_connection(path) as database:
+                row = database.execute(
+                    "SELECT status, completed_at, test_evidence_json FROM tdd_operations"
+                ).fetchone()
+            self.assertEqual(row, ("pending", None, None))
+            self.assertEqual(outcome["error"]["code"], "PROCESS_GROUP_OWNERSHIP_UNCERTAIN")
+            self.assertIn("manual-recovery", outcome["error"]["message"])
+            self.assertEqual(outcome["error"]["details"]["pid"], int(fields[2]))
+            retry = self.server.rpc("recordTdd", request)
+            self.assertEqual(retry["error"]["code"], "TDD_IN_PROGRESS")
+        finally:
+            try:
+                pid, start = marker.read_text().split()
+                stat = Path("/proc") / pid / "stat"
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+                if fields[19] == start and fields[0] != "Z":
+                    os.kill(int(pid), signal.SIGKILL)
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        fields = stat.read_text().rsplit(")", 1)[1].split()
+                        if fields[19] != start or fields[0] == "Z":
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("The fixture subprocess survived test cleanup")
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchall(), [("pending",)])
+        self._previous_boot_pending("tdd_operations")
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchall(), [("aborted",)])
+
+    def test_stale_tdd_is_recovered_by_another_command_and_concurrent_connections(self) -> None:
+        self._prepare_tdd("cross-recovery")
+        crashing = OpenCodeServer(self.project)
+        try:
+            with self.assertRaises((subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+                crashing.rpc("crashTddReservation", self.request(cycleId="recovered"))
+        finally:
+            crashing.close()
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations").fetchone()[0], "pending")
+        self._previous_boot_pending("tdd_operations")
+        other = OpenCodeServer(self.project)
+        self.addCleanup(other.close)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda server: server.rpc("activeContext", self.request()), [self.server, other]))
+        self.assertEqual([result["taskId"] for result in results], ["cross-recovery"] * 2)
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("SELECT status FROM tdd_operations WHERE cycle_id = 'recovered'").fetchall(), [("aborted",)])
+        self.server.rpc("activeContext", self.request())
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(database.execute("SELECT count(*) FROM tdd_operations").fetchone()[0], 1)
+
     def test_crashed_quality_owner_is_recovered_before_retry(self) -> None:
         self.server.rpc("createTask", self.request(taskId="crash-quality"))
         self.write_drafts("crash-quality", "# Quality spec\n", "# Quality plan\n")
@@ -654,6 +800,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 crashing.rpc("crashQualityReservation", self.request())
         finally:
             crashing.close()
+        self._previous_boot_pending("quality_runs")
 
         recovered = self.server.rpc("recoverQualityReservation", self.request())
         self.assertEqual(recovered["status"], "passed")
@@ -663,6 +810,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 crashing.rpc("crashQualityReservation", self.request(mode="verify"))
         finally:
             crashing.close()
+        self._previous_boot_pending("quality_runs")
         recovered_verify = self.server.rpc(
             "recoverQualityReservation", self.request(mode="verify")
         )
@@ -674,6 +822,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 crashing.rpc("crashQualityReservation", self.request(mode="full"))
         finally:
             crashing.close()
+        self._previous_boot_pending("quality_runs")
         recovered_full = self.server.rpc(
             "recoverQualityReservation", self.request(mode="full")
         )
@@ -1147,7 +1296,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
             self.assertEqual(database.execute("SELECT count(*) FROM current_checks").fetchone(), (1,))
             assert_minimal_refresh(database, "passed")
-        # A live refresh reservation blocks another writer. Dead owners are recovered transactionally.
+        # Live and uncertain same-boot owners block; previous-boot owners recover transactionally.
         with sqlite_connection(path) as database:
             document = json.loads(database.execute("SELECT document FROM current_checks").fetchone()[0])
             document.update(status="pending", result=None, failure=None)
@@ -1155,6 +1304,12 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("INSERT INTO current_checks(id, task_id, approval_revision_id, document, environment_state) SELECT ?, task_id, approval_revision_id, ?, environment_state FROM current_checks LIMIT 1", ("interrupted-refresh", json.dumps(document)))
         self.assertEqual(lifecycle("refresh", captureErrors=True)["error"]["code"], "CURRENT_CHECK_PENDING")
         document["ownerPid"] = 2147483647
+        with sqlite_connection(path) as database:
+            database.execute("UPDATE current_checks SET document = ? WHERE id = ?", (json.dumps(document), "interrupted-refresh"))
+        self.assertEqual(lifecycle("refresh", captureErrors=True)["error"]["code"], "CURRENT_CHECK_PENDING")
+        fields = document["ownerId"].split(":")
+        fields[1] = "00000000-0000-0000-0000-000000000000"
+        document["ownerId"] = ":".join(fields)
         with sqlite_connection(path) as database:
             database.execute("UPDATE current_checks SET document = ? WHERE id = ?", (json.dumps(document), "interrupted-refresh"))
         lifecycle("refresh")
@@ -1256,6 +1411,9 @@ class FoundationRuntimeTests(unittest.TestCase):
                 )
         finally:
             crashing.close()
+        blocked = self.server.rpc("recordTdd", self.request(cycleId="recovered", stage="red", scope="feature", captureErrors=True))
+        self.assertEqual(blocked["error"]["code"], "TDD_IN_PROGRESS")
+        self._previous_boot_pending("tdd_operations")
         recovered = self.server.rpc(
             "recordTdd",
             self.request(
@@ -1379,6 +1537,14 @@ class FoundationRuntimeTests(unittest.TestCase):
             ),
         )
         self.assertEqual(cancelled["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
+        with sqlite_connection(database_path(self.state, self.project)) as database:
+            self.assertEqual(
+                database.execute(
+                    "SELECT cycle_id, status FROM tdd_operations "
+                    "WHERE cycle_id IN ('timeout', 'cancelled') ORDER BY cycle_id"
+                ).fetchall(),
+                [("cancelled", "aborted"), ("timeout", "aborted")],
+            )
 
         pre_cancelled = self.server.rpc(
             "recordTdd",
@@ -2140,6 +2306,67 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertFalse((self.project / ".venv").exists())
         self.assertFalse((self.project / ".agentic" / "tools").exists())
 
+    def test_native_interrupt_cancels_tdd_and_every_quality_level(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        model.mode = "hold"
+        crapper, dryer, mutator = prepared_quality_tools(self.base)
+        production = OpenCodeServer(self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9", extra_config=model.config(),
+            extra_environment={"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key", "PATH": "/usr/bin:/bin", "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
+                "AGENTIC_DRYER_EXECUTABLE": str(dryer), "AGENTIC_MUTATOR_EXECUTABLE": str(mutator)})
+        self.addCleanup(production.close)
+        created = production.request("session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}))
+        session_id = created.get("data", created)["id"]
+
+        def command(name, text):
+            return production.request("session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": name, "text": text}), timeout=15)
+
+        command("task", "new interrupt")
+        self.write_drafts("interrupt", "# Native interrupt spec", "# Native plan")
+        command("approve", "")
+        backend = self.project / ".venv/bin"
+        backend.mkdir(parents=True)
+        marker = self.project / ".agentic/interrupt-started"
+        fifo = self.project / ".agentic/interrupt-block"
+        os.mkfifo(fifo)
+        python = backend / "python"
+        python.write_text(f"#!/bin/sh\ncat '{fifo}' >/dev/null &\nprintf '%s %s' $$ $! > '{marker}'\nwait\nexec /usr/bin/python3 \"$@\"\n", encoding="utf-8")
+        python.chmod(0o700)
+        (self.project / "tests").mkdir(exist_ok=True)
+        (self.project / "tests/test_feature.py").write_text("def test_behavior(): assert False\n", encoding="utf-8")
+        (self.project / "quality_sample.py").write_text("VALUE = 1\n", encoding="utf-8")
+        state = production.state_home / "opencode-agentic-kit/v0.9"
+        for name, text in [("tdd", "--cycle native-command --stage red --scope feature -- python -m pytest tests/test_feature.py"),
+                ("gate", "fast"), ("gate", "verify"), ("gate", "full")]:
+            with self.subTest(name=name, level=text):
+                marker.unlink(missing_ok=True)
+                model.hold_started.clear()
+                model.hold_release.clear()
+                production.request("session.prompt", "--param", f"sessionID={session_id}", "--data", json.dumps({"text": "Wait at the test barrier", "resume": True}))
+                self.assertTrue(model.hold_started.wait(5), "host execution did not start")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    running = pool.submit(command, name, text)
+                    deadline = time.monotonic() + 8
+                    while not marker.exists() and time.monotonic() < deadline:
+                        if running.done(): running.result()
+                        time.sleep(0.01)
+                    self.assertTrue(marker.exists(), "native subprocess did not reach the controlled barrier")
+                    pids = [int(value) for value in marker.read_text().split()]
+                    interrupted = production.request("session.interrupt", "--param", f"sessionID={session_id}")
+                    self.assertTrue(interrupted.get("data", interrupted))
+                    model.hold_release.set()
+                    with self.assertRaises(subprocess.CalledProcessError): running.result(timeout=5)
+                with sqlite_connection(database_path(state, self.project)) as database:
+                    table = "tdd_operations" if name == "tdd" else "quality_runs"
+                    self.assertEqual(database.execute(f"SELECT status FROM {table} ORDER BY sequence DESC LIMIT 1").fetchone()[0],
+                        "aborted" if name == "tdd" else "failed")
+                    self.assertEqual(database.execute(f"SELECT count(*) FROM {table} WHERE status = 'pending'").fetchone()[0], 0)
+                for pid in pids:
+                    stat = Path(f"/proc/{pid}/stat")
+                    self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z", f"owned subprocess {pid} survived interrupt")
+                command("task", "status")
+
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
         version = subprocess.run(
             [str(OPENCODE), "--version"], capture_output=True, text=True, check=True
@@ -2852,7 +3079,9 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.server.rpc("reviewReservation", {**pending_request, "action": "reserve"})
             accept_with_human_reply("", expect_failure=True, name="accept")
             self.assertEqual(completion(), (None, 0))
-            self.server.rpc("reviewReservation", {**pending_request, "action": "abort"})
+            # Restarting the owner must not leave this other-level Review blocking Acceptance forever.
+            self.server.close()
+            self.server = OpenCodeServer(self.project)
             accept_with_human_reply("", before_reply=lambda: workflow("gate", "full"), expect_failure=True, name="accept")
             self.assertEqual(completion(), (None, 0))
             with self.assertRaises(subprocess.CalledProcessError):

@@ -16,7 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { WorkflowError } from "../core/errors.ts";
+import { isProcessCleanupUnconfirmed, WorkflowError } from "../core/errors.ts";
 import type {
   CommandJournal,
   QualityCommand,
@@ -325,6 +325,11 @@ function mutationTotals(output: string): MutationTotals {
   return { killed, survived, uncovered, sites, score };
 }
 
+/** Finalize artifacts only once subprocess execution is known to have stopped. */
+async function finalizeProcessWork(finalize: () => Promise<void>, failure: unknown): Promise<void> {
+  if (!isProcessCleanupUnconfirmed(failure)) await finalize();
+}
+
 export class PythonVerifyRunner implements QualityVerifyPlan {
   readonly sources: string[];
   readonly tests: string[];
@@ -611,17 +616,16 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     await this.#probeTools(journal, full);
     await this.#staticChecks(journal);
     const coverage = await this.#coverageChecks(journal);
+    let failure: unknown;
     try {
       await this.#metricChecks(journal, coverage);
       if (full) await this.#mutationCheck(journal, coverage);
-      await this.#publishCoverage(coverage);
-      await this.#wheelChecks(journal);
-      if (
-        this.#coverage === null ||
-        this.#crapper === null ||
-        this.#dryer === null ||
-        (full && this.#mutation?.status !== "verified")
-      ) {
+      const publishCoverage = () => this.#publishCoverage(coverage);
+      await this.#wheelChecks(journal).then(publishCoverage, async (error: unknown) => {
+        await finalizeProcessWork(publishCoverage, error);
+        throw error;
+      });
+      if (this.#coverage === null || this.#crapper === null || this.#dryer === null) {
         throw new WorkflowError(
           full ? "INCOMPLETE_FULL_EVIDENCE" : "INCOMPLETE_VERIFY_EVIDENCE",
           `${full ? "FULL" : "VERIFY"} did not produce all mandatory evidence`,
@@ -633,15 +637,16 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         dryer: this.#dryer,
         wheel: this.#wheel,
       };
-      if (full) {
-        if (this.#mutation?.status !== "verified") {
-          throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "FULL has no verified Mutation Evidence");
-        }
-        return { ...common, mutation: this.#mutation };
+      if (!full) return common;
+      if (this.#mutation?.status !== "verified") {
+        throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "FULL did not produce all mandatory evidence");
       }
-      return common;
+      return { ...common, mutation: this.#mutation };
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await rm(coverage.root, { recursive: true, force: true });
+      await finalizeProcessWork(() => rm(coverage.root, { recursive: true, force: true }), failure);
     }
   }
 
@@ -774,7 +779,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         sourceSha256,
       };
     } catch (error) {
-      await rm(scratch, { recursive: true, force: true });
+      await finalizeProcessWork(() => rm(scratch, { recursive: true, force: true }), error);
       throw error;
     }
   }
@@ -955,6 +960,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
 
   async #verifyWheel(journal: CommandJournal): Promise<void> {
     const scratch = await mkdtemp(join(tmpdir(), "agentic-wheel-"));
+    let failure: unknown;
     try {
       const dist = join(scratch, "dist");
       const site = join(scratch, "site");
@@ -1051,6 +1057,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         smokeSha256: smoke.outputSha256,
       };
     } catch (error) {
+      failure = error;
       this.#wheel = {
         applicable: true,
         status: "failed",
@@ -1058,7 +1065,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       };
       throw error;
     } finally {
-      await rm(scratch, { recursive: true, force: true });
+      await finalizeProcessWork(() => rm(scratch, { recursive: true, force: true }), failure);
     }
   }
 

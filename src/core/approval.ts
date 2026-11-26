@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ApprovalFiles } from "../infrastructure/approval-files.ts";
+import { operationOwnerId, processIsAlive } from "../process-owner.ts";
 import { acceptanceCriterionIds, approvedPlanCycles, validateDesign } from "./design-contract.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ActiveTaskContext, TaskService } from "./tasks.ts";
 
-const RUNTIME_OWNER = randomUUID();
+const RUNTIME_OWNER = operationOwnerId();
 
 export type ApprovalRevisionStatus = "pending" | "current" | "superseded" | "aborted";
 
@@ -74,16 +75,7 @@ export interface ApprovalServiceOptions {
   revisionId?: () => string;
   ownerId?: string;
   ownerPid?: number;
-  ownerAlive?: (pid: number) => boolean;
-}
-
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-  }
+  ownerAlive?: (pid: number, ownerId?: string) => boolean;
 }
 
 function sha256(content: string): string {
@@ -116,7 +108,7 @@ export class ApprovalService {
   readonly #revisionId: () => string;
   readonly #ownerId: string;
   readonly #ownerPid: number;
-  readonly #ownerAlive: (pid: number) => boolean;
+  readonly #ownerAlive: (pid: number, ownerId?: string) => boolean;
 
   constructor(
     tasks: TaskService,
@@ -264,7 +256,7 @@ export class ApprovalService {
   }
 
   #claimRecovery(pending: ApprovalRevision): ApprovalRevision {
-    if (pending.ownerId === this.#ownerId || this.#ownerAlive(pending.ownerPid)) {
+    if (pending.ownerId === this.#ownerId || this.#ownerAlive(pending.ownerPid, pending.ownerId)) {
       throw new WorkflowError("APPROVAL_IN_PROGRESS", "The pending approval owner is still active", {
         taskId: pending.taskId,
         revisionId: pending.id,

@@ -65,7 +65,7 @@ export class ReviewSessions {
     signal?: AbortSignal,
   ): Promise<ReviewRecord> {
     signal?.throwIfAborted();
-    const { record, context } = await service.begin(level);
+    const { record, context } = await service.begin(level, signal);
     const id = `ses_${randomUUID().replaceAll("-", "")}`;
     const active: ActiveReview = { context, accepting: false, invalid: false };
     this.#active.set(id, active);

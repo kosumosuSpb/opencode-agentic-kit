@@ -40,9 +40,11 @@ class FakeExecutor implements ProcessExecutorContract {
   readonly commands: string[][] = [];
   failAt = -1;
   termination: ProcessExecution["termination"] = "exit";
+  error?: WorkflowError;
 
   async execute(command: readonly string[], options: ProcessExecutionOptions): Promise<ProcessExecution> {
     const index = this.commands.push([...command]) - 1;
+    if (this.error) throw this.error;
     const result: ProcessExecution = {
       command: [...command],
       exitCode: index === this.failAt ? 1 : this.termination === "exit" ? 0 : null,
@@ -247,4 +249,62 @@ test("repeated runs own isolated journals and stale receipts are rejected", asyn
     f.service.readyFast(),
     (error: unknown) => error instanceof WorkflowError && error.code === "STALE_FAST_RECEIPT",
   );
+});
+
+test("FAST cancellation between commands stops the journal before the next command", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const execute = f.executor.execute.bind(f.executor);
+  f.executor.execute = async (command, options) => {
+    const result = await execute(command, options);
+    controller.abort();
+    return result;
+  };
+  await assert.rejects(f.service.runFast(controller.signal));
+  assert.equal(f.executor.commands.length, 1);
+  assert.equal(f.repository.runs.at(-1)?.status, "failed");
+});
+
+test("FAST cancellation at the last evidence validation cannot publish PASS", async () => {
+  const controller = new AbortController();
+  const f = fixture({
+    ...profile,
+    assertFastEvidence(_plan, commands) {
+      if (commands.length === 8) controller.abort();
+    },
+  });
+  await assert.rejects(f.service.runFast(controller.signal));
+  assert.equal(f.repository.runs.at(-1)?.status, "failed");
+});
+
+test("a committed Quality success remains successful if cancellation follows the write", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const finish = f.repository.finish.bind(f.repository);
+  f.repository.finish = (run) => {
+    finish(run);
+    controller.abort();
+  };
+  assert.equal((await f.service.runFast(controller.signal)).status, "passed");
+  assert.equal(f.repository.runs.at(-1)?.status, "passed");
+});
+
+test("pre-cancelled Quality does not reserve or execute", async () => {
+  const f = fixture();
+  await assert.rejects(f.service.runFast(AbortSignal.abort()));
+  assert.equal(f.repository.runs.length, 0);
+  assert.equal(f.executor.commands.length, 0);
+});
+
+test("FAST retains its reservation when process cleanup is unconfirmed", async () => {
+  const error = new WorkflowError("PROCESS_GROUP_OWNERSHIP_UNCERTAIN", "Cleanup could not be confirmed");
+  const f = fixture();
+  f.executor.error = error;
+  await assert.rejects(f.service.runFast(), (actual) => actual === error);
+  assert.equal(f.executor.commands.length, 1);
+  const pending = f.repository.latest("0123456789abcdef0123", "fast");
+  assert.equal(pending?.status, "pending");
+  assert.equal(pending?.completedAt, null);
+  assert.deepEqual(pending?.commands, []);
+  await assert.rejects(f.service.readyFast(), { code: "FAILED_FAST_RECEIPT" });
 });

@@ -192,7 +192,7 @@ function reviewService(
     latestQuality: (level) => store.quality.latest(project.id, level),
     tddEvidence: () => tdd.evidence(),
     currentChecks: (fingerprint) => checks.ready(fingerprint),
-    refreshChecks: () => checks.ensure(),
+    refreshChecks: (signal) => checks.ensure(signal),
     stateToken: () => environmentStateToken(store.database),
     fingerprint: () => workflowFingerprint(project.root, store.database),
   });
@@ -234,6 +234,60 @@ export default Plugin.define({
     const disposeRoles = await roles.register();
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
+    async function withOperation<T>(
+      sessionID: string,
+      run: (project: ProjectIdentity, store: SqliteStore, signal: AbortSignal) => Promise<T>,
+    ): Promise<T> {
+      const cancellation = review.watchCancellation(sessionID);
+      let store: SqliteStore | undefined;
+      try {
+        await review.assertCommandAllowed(sessionID);
+        const project = await currentProject(ctx, sessionID);
+        cancellation.signal.throwIfAborted();
+        store = await SqliteStore.open(project.id);
+        cancellation.signal.throwIfAborted();
+        return await run(project, store, cancellation.signal);
+      } catch (error) {
+        throw new Error(describeError(error), { cause: error });
+      } finally {
+        try {
+          store?.close();
+        } finally {
+          cancellation.close();
+        }
+      }
+    }
+
+    async function runReview(
+      project: ProjectIdentity,
+      store: SqliteStore,
+      signal: AbortSignal,
+      level: "verify" | "full",
+    ) {
+      const approval = new ApprovalService(
+        new TaskService(project, store.tasks),
+        store.approvals,
+        new ApprovalFiles(project.root),
+      );
+      const baseline = approval.validateCurrent();
+      tddService(project, store).evidence();
+      await currentCheckService(project, store).ensure(signal);
+      const runtime = await review.runtime(project);
+      signal.throwIfAborted();
+      if (JSON.stringify(baseline) !== JSON.stringify(approval.validateCurrent()))
+        throw new WorkflowError("STALE_REVIEW", "Task or Approval changed during command preparation");
+      const quality = qualityService(project, store);
+      const receipt = level === "verify" ? await quality.runVerify(signal) : await quality.runFull(signal);
+      const result = await review.sessions.run(
+        reviewService(project, store, quality, receipt.id),
+        level,
+        runtime,
+        20 * 60_000,
+        signal,
+      );
+      return { receipt, result };
+    }
+
     const permissionRegistration = await ctx.permission.hook("evaluate", (evaluation) => {
       if (evaluation.action === "agentic.environment.prepare") {
         if (evaluation.effect !== "deny") evaluation.effect = "ask";
@@ -321,13 +375,16 @@ export default Plugin.define({
                 sessionID,
                 `${renderEnvironment(plan.inspection)}\nPROPOSED COMMANDS (argv):\n${JSON.stringify(plan.commands)}`,
               );
-              await ctx.permission.assert({
-                sessionID,
-                action: "agentic.environment.prepare",
-                resources: [project.root],
-                save: [],
-                metadata: { projectId: project.id, worktree: plan.worktree, commands: plan.commands, recover },
-              });
+              await review.confirmPermission(
+                {
+                  sessionID,
+                  action: "agentic.environment.prepare",
+                  resources: [project.root],
+                  save: [],
+                  metadata: { projectId: project.id, worktree: plan.worktree, commands: plan.commands, recover },
+                },
+                cancellation.signal,
+              );
               if ((await currentProject(ctx, sessionID)).root !== project.root)
                 throw new WorkflowError("ENVIRONMENT_CHANGED", "Session project changed after confirmation");
               try {
@@ -411,12 +468,11 @@ export default Plugin.define({
         name: "tdd",
         description: "Record native TDD evidence: RED, GREEN, or REFACTOR",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
-          const project = await currentProject(ctx, sessionID);
-          const store = await SqliteStore.open(project.id);
-          try {
-            const service = tddService(project, store);
-            const evidence = await service.record(parseTddCommand(String(prompt?.text ?? "")));
+          return await withOperation(sessionID, async (project, store, signal) => {
+            const evidence = await tddService(project, store).record({
+              ...parseTddCommand(String(prompt?.text ?? "")),
+              signal,
+            });
             await showResult(
               ctx,
               sessionID,
@@ -428,123 +484,67 @@ export default Plugin.define({
                 `output_sha256: ${evidence.result?.outputSha256}`,
               ].join("\n"),
             );
-          } catch (error) {
-            throw new Error(describeError(error), { cause: error });
-          } finally {
-            store.close();
-          }
+          });
         },
       });
       editor.add({
         name: "gate",
         description: "Run a native Quality Gate: /gate fast | /gate verify | /gate full",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
           const level = String(prompt?.text ?? "").trim();
-          if (level !== "fast" && level !== "verify" && level !== "full") {
+          if (level !== "fast" && level !== "verify" && level !== "full")
             throw new Error("GATE_USAGE: /gate fast | /gate verify | /gate full");
-          }
-          const project = await currentProject(ctx, sessionID);
-          const store = await SqliteStore.open(project.id);
-          try {
+          return await withOperation(sessionID, async (project, store, signal) => {
             const service = qualityService(project, store);
             const result =
               level === "fast"
-                ? await service.runFast()
+                ? await service.runFast(signal)
                 : level === "verify"
-                  ? await service.runVerify()
-                  : await service.runFull();
+                  ? await service.runVerify(signal)
+                  : await service.runFull(signal);
             await showResult(ctx, sessionID, renderQuality(result));
-          } catch (error) {
-            throw new Error(describeError(error), { cause: error });
-          } finally {
-            store.close();
-          }
+          });
         },
       });
       editor.add({
         name: "review",
         description: "Run fresh VERIFY and independent read-only Review",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
           if (String(prompt?.text ?? "").trim() !== "") throw new Error("REVIEW_USAGE: /review");
-          const project = await currentProject(ctx, sessionID);
-          const store = await SqliteStore.open(project.id);
-          const cancellation = review.watchCancellation(sessionID);
-          try {
-            tddService(project, store).evidence();
-            await currentCheckService(project, store).ensure(cancellation.signal);
-            const runtime = await review.runtime(project);
-            const quality = qualityService(project, store);
-            await quality.runVerify(cancellation.signal);
-            const result = await review.sessions.run(
-              reviewService(project, store, quality),
-              "verify",
-              runtime,
-              20 * 60_000,
-              cancellation.signal,
-            );
+          return await withOperation(sessionID, async (project, store, signal) => {
+            const { result } = await runReview(project, store, signal, "verify");
             await showResult(ctx, sessionID, renderReview(result));
-          } catch (error) {
-            throw new Error(describeError(error), { cause: error });
-          } finally {
-            cancellation.close();
-            store.close();
-          }
+          });
         },
       });
       editor.add({
         name: "finalize",
         description: "Run fresh FULL and independent final Review; does not complete the task",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
           if (String(prompt?.text ?? "").trim() !== "") throw new Error("FINALIZE_USAGE: /finalize");
-          const project = await currentProject(ctx, sessionID);
-          const store = await SqliteStore.open(project.id);
-          const cancellation = review.watchCancellation(sessionID);
-          try {
-            tddService(project, store).evidence();
-            await currentCheckService(project, store).ensure(cancellation.signal);
-            const runtime = await review.runtime(project);
-            const quality = qualityService(project, store);
-            const full = await quality.runFull(cancellation.signal);
-            const result = await review.sessions.run(
-              reviewService(project, store, quality, full.id),
-              "full",
-              runtime,
-              20 * 60_000,
-              cancellation.signal,
-            );
+          return await withOperation(sessionID, async (project, store, signal) => {
+            const { receipt, result } = await runReview(project, store, signal, "full");
             await showResult(
               ctx,
               sessionID,
               [
-                renderQuality(full),
+                renderQuality(receipt),
                 renderReview(result),
                 result.status === "passed"
                   ? "FINAL REVIEW PASSED: use /accept to complete the task"
                   : "FINAL REVIEW NOT PASSED",
               ].join("\n"),
             );
-          } catch (error) {
-            throw new Error(describeError(error), { cause: error });
-          } finally {
-            cancellation.close();
-            store.close();
-          }
+          });
         },
       });
       editor.add({
         name: "accept",
         description: "Human acceptance: /accept [review-id]",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
           const argument = String(prompt?.text ?? "").trim();
           if (/\s/u.test(argument)) throw new Error("ACCEPT_USAGE: /accept [review-id]");
-          const project = await currentProject(ctx, sessionID);
-          const store = await SqliteStore.open(project.id);
-          const cancellation = review.watchCancellation(sessionID);
-          try {
+          return await withOperation(sessionID, async (project, store, signal) => {
             const tasks = new TaskService(project, store.tasks);
             const service = reviewService(project, store, qualityService(project, store));
             let revision: string | undefined;
@@ -563,31 +563,29 @@ export default Plugin.define({
               await showResult(ctx, sessionID, renderAcceptance(prepared.receipt, true));
               return;
             }
-            await ctx.permission.assert({
-              sessionID,
-              action: "agentic.accept",
-              resources: [`${prepared.taskId}/${prepared.review.id}`],
-              save: [],
-              metadata: {
-                taskId: prepared.taskId,
-                reviewId: prepared.review.id,
-                qualityRunId: prepared.review.qualityRunId,
-                approvalRevisionId: prepared.review.approvalRevisionId,
-                fingerprint: prepared.review.fingerprint,
+            await review.confirmPermission(
+              {
+                sessionID,
+                action: "agentic.accept",
+                resources: [`${prepared.taskId}/${prepared.review.id}`],
+                save: [],
+                metadata: {
+                  taskId: prepared.taskId,
+                  reviewId: prepared.review.id,
+                  qualityRunId: prepared.review.qualityRunId,
+                  approvalRevisionId: prepared.review.approvalRevisionId,
+                  fingerprint: prepared.review.fingerprint,
+                },
               },
-            });
+              signal,
+            );
             revision = environmentRevision(store.database);
             await showResult(
               ctx,
               sessionID,
-              renderAcceptance(await acceptance.acceptPrepared(prepared, sessionID, cancellation.signal)),
+              renderAcceptance(await acceptance.acceptPrepared(prepared, sessionID, signal)),
             );
-          } catch (error) {
-            throw new Error(describeError(error), { cause: error });
-          } finally {
-            cancellation.close();
-            store.close();
-          }
+          });
         },
       });
       editor.add({

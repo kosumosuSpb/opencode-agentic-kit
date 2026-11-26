@@ -4,6 +4,7 @@ import { mkdtemp, open, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isProcessCleanupUnconfirmed } from "../core/errors.ts";
 import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "../core/tdd.ts";
 import { invalidTestEvidence, parseTestReport, type TestEvidence, testEvidenceDigest } from "../core/test-evidence.ts";
 import { projectFilePaths } from "./git.ts";
@@ -83,6 +84,7 @@ async function executeTest(
   const executedCommand = run.wheel
     ? [...command, PYTHON_TEST_ADAPTER, destination, runId]
     : [...run.prefix, PYTHON_TEST_ADAPTER, run.framework, destination, runId, ...run.args];
+  let removeScratch = true;
   try {
     const root = options.testInventory?.root ?? options.cwd;
     const inventory = options.testInventory?.files ?? (await projectFilePaths(root));
@@ -90,8 +92,11 @@ async function executeTest(
     const returned = { ...result, command: [...command] };
     if (result.termination !== "exit") return returned;
     return await observeReport(returned, options, { root, inventory, run, runId, destination, executedCommand });
+  } catch (error) {
+    removeScratch = !isProcessCleanupUnconfirmed(error);
+    throw error;
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    if (removeScratch) await rm(scratch, { recursive: true, force: true });
   }
 }
 

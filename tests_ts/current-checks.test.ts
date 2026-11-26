@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { type CurrentCheck, type CurrentCheckRepository, CurrentCheckService } from "../src/core/current-checks.ts";
+import { WorkflowError } from "../src/core/errors.ts";
 import type { ProcessExecutionOptions, TddEvidenceView } from "../src/core/tdd.ts";
 import { completedPlan, contract, cycle } from "../tests/fixtures/foundation-runtime/tdd-plan-fixture.ts";
 import { observedResult } from "../tests/fixtures/foundation-runtime/test-evidence-fixture.ts";
@@ -191,4 +192,32 @@ test("successful and failed refresh records retain only bounded process evidence
       assert.equal(f.state.calls, 1);
     }
   }
+});
+
+test("current checks recheck cancellation after the final asynchronous fingerprint", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  f.state.fingerprint = "changed";
+  f.options.fingerprint = async () => {
+    if (f.state.calls) controller.abort();
+    return f.state.fingerprint;
+  };
+  await assert.rejects(f.service.ensure(controller.signal));
+  assert.equal(f.records.at(-1)?.status, "failed");
+});
+
+test("current checks retain their reservation and stop refreshing after unconfirmed cleanup", async () => {
+  const f = fixture();
+  f.state.fingerprint = "changed";
+  const error = new WorkflowError("PROCESS_GROUP_TERMINATION_FAILED", "Cleanup could not be confirmed");
+  f.state.duringRun = () => {
+    throw error;
+  };
+  await assert.rejects(f.service.ensure(), (actual) => actual === error);
+  assert.equal(f.state.calls, 1);
+  assert.deepEqual(
+    f.records.map(({ status, result, failure }) => ({ status, result, failure })),
+    [{ status: "pending", result: null, failure: null }],
+  );
+  assert.throws(() => f.service.ready(f.state.fingerprint), { code: "CURRENT_CHECK_REQUIRED" });
 });

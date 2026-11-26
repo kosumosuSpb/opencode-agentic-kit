@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { operationOwnerId } from "../process-owner.ts";
 import type { ApprovalBaseline, ApprovalRevision } from "./approval.ts";
 import { assertCurrentProofs, type CurrentProof } from "./current-checks.ts";
 import { acceptanceCriterionIds, approvedPlanCycles } from "./design-contract.ts";
@@ -70,7 +71,7 @@ export interface ReviewServiceOptions {
   /** Uses TDDService.evidence(), not model-supplied reports. */
   tddEvidence: () => TddEvidenceView;
   currentChecks: (fingerprint: string) => CurrentProof[];
-  refreshChecks: () => Promise<void>;
+  refreshChecks: (signal?: AbortSignal) => Promise<void>;
   stateToken: () => string;
   fingerprint: () => Promise<string>;
   reviewId?: () => string;
@@ -116,16 +117,17 @@ export class ReviewService {
 
   constructor(options: ReviewServiceOptions) {
     this.#options = options;
-    this.#ownerId = options.ownerId ?? randomUUID();
+    this.#ownerId = options.ownerId ?? operationOwnerId();
     this.#ownerPid = options.ownerPid ?? process.pid;
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#reviewId = options.reviewId ?? randomUUID;
   }
 
-  async begin(level: ReviewLevel): Promise<{ record: ReviewRecord; context: ReviewContext }> {
+  async begin(level: ReviewLevel, signal?: AbortSignal): Promise<{ record: ReviewRecord; context: ReviewContext }> {
+    signal?.throwIfAborted();
     const baseline = this.#options.activeContext();
     this.#historical();
-    await this.#options.refreshChecks();
+    await this.#options.refreshChecks(signal);
     if (!isDeepStrictEqual(baseline, this.#options.activeContext())) stale();
     const context = await this.#capture(level);
     const record: ReviewRecord = {
@@ -140,7 +142,10 @@ export class ReviewService {
       result: null,
       failure: null,
     };
-    this.#options.repository.reserve(record, () => this.#assertCurrent(record));
+    this.#options.repository.reserve(record, () => {
+      signal?.throwIfAborted();
+      this.#assertCurrent(record);
+    });
     return { record, context };
   }
 

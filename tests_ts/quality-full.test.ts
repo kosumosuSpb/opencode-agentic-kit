@@ -107,7 +107,7 @@ function fullEvidence(runId: string, fingerprint: string): QualityFullEvidence {
   };
 }
 
-function fixture() {
+function fixture(executor: ProcessExecutorContract = new Executor()) {
   const repository = new Repository();
   let run = 0;
   const profile: QualityProfile = {
@@ -138,11 +138,12 @@ function fixture() {
   };
   return {
     repository,
+    profile,
     service: new QualityService({
       project: { id: "0123456789abcdef0123", root: "/work/project" },
       repository,
       profile,
-      executor: new Executor(),
+      executor,
       activeContext: () => structuredClone(context),
       fingerprint: async () => "c".repeat(64),
       runId: () => `full-${++run}`,
@@ -190,4 +191,34 @@ test("latest failed FULL invalidates an older successful FULL only", async () =>
     f.service.readyFull(),
     (error: unknown) => error instanceof WorkflowError && error.code === "FAILED_FULL_RECEIPT",
   );
+});
+
+test("FULL rechecks cancellation after asynchronous evidence validation", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const validate = f.profile.assertFullEvidence;
+  f.profile.assertFullEvidence = async (plan, run) => {
+    await validate?.call(f.profile, plan, run);
+    controller.abort();
+  };
+  await assert.rejects(f.service.runFull(controller.signal));
+  assert.equal(f.repository.runs.at(-1)?.status, "failed");
+});
+
+test("FULL retains its reservation when process cleanup is unconfirmed", async () => {
+  const error = new WorkflowError("PROCESS_GROUP_CLEANUP_FAILED", "Cleanup could not be confirmed");
+  let calls = 0;
+  const f = fixture({
+    async execute() {
+      calls++;
+      throw error;
+    },
+  });
+  await assert.rejects(f.service.runFull(), (actual) => actual === error);
+  assert.equal(calls, 1);
+  const pending = f.repository.latest("0123456789abcdef0123", "full");
+  assert.equal(pending?.status, "pending");
+  assert.equal(pending?.completedAt, null);
+  assert.deepEqual(pending?.commands, []);
+  await assert.rejects(f.service.readyFull(), { code: "FAILED_FULL_RECEIPT" });
 });

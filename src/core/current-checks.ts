@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { WorkflowError } from "./errors.ts";
+import { operationOwnerId } from "../process-owner.ts";
+import { isProcessCleanupUnconfirmed, WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import {
   assertTddPlanEvidence,
@@ -22,6 +23,7 @@ export function currentCheckResult(
 export interface CurrentCheck {
   binding: TestRunBinding;
   ownerPid: number;
+  ownerId?: string;
   originalCommand: string[];
   status: "pending" | "passed" | "failed";
   result: CheckResult | null;
@@ -118,6 +120,7 @@ export class CurrentCheckService {
   }
 
   async ensure(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const contract = this.#options.contract();
     const tdd = this.#history();
     const fingerprint = await this.#options.fingerprint();
@@ -127,6 +130,7 @@ export class CurrentCheckService {
         await this.#record(requirement, contract, fingerprint, signal);
     }
     await this.#assertCurrent(contract, fingerprint);
+    signal?.throwIfAborted();
     this.ready(fingerprint);
   }
 
@@ -208,6 +212,7 @@ export class CurrentCheckService {
   ): Promise<void> {
     const command = await this.#options.resolveCommand(requirement.command);
     await this.#assertCurrent(contract, fingerprint);
+    const ownerId = operationOwnerId();
     const check: CurrentCheck = {
       binding: {
         projectId: contract.projectId,
@@ -217,17 +222,20 @@ export class CurrentCheckService {
         fingerprint,
       },
       ownerPid: process.pid,
+      ownerId,
       originalCommand: requirement.command,
       status: "pending",
       result: null,
       failure: null,
     };
+    signal?.throwIfAborted();
     this.#options.repository.reserve(check, () => this.#assertContract(contract));
     try {
       const result = await this.#options.executor.execute(command, {
         cwd: this.#options.project.root,
         timeoutMs: 120_000,
         signal,
+        ownerId,
         testRun: check.binding,
         originalCommand: requirement.command,
       });
@@ -236,8 +244,12 @@ export class CurrentCheckService {
       assertProof({ binding: check.binding, result }, requirement);
       await this.#assertCurrent(contract, fingerprint);
       check.status = "passed";
-      this.#options.repository.finish(check, () => this.#assertContract(contract));
+      this.#options.repository.finish(check, () => {
+        this.#assertContract(contract);
+        signal?.throwIfAborted();
+      });
     } catch (error) {
+      if (isProcessCleanupUnconfirmed(error)) throw error;
       check.status = "failed";
       check.failure = error instanceof Error ? error.message : String(error);
       this.#options.repository.finish(check, () => {});

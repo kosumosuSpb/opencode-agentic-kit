@@ -2,6 +2,7 @@ import type { AcceptanceReceipt, AcceptanceRepository } from "../core/acceptance
 import { WorkflowError } from "../core/errors.ts";
 import { reviewRecordDigest } from "../core/review.ts";
 import { environmentRevision } from "./environment-state.ts";
+import { recoverPendingOperations } from "./operation-recovery.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 import type { SqliteReviewRepository } from "./sqlite-review-repository.ts";
 import type { SqliteTaskRepository } from "./sqlite-task-repository.ts";
@@ -54,6 +55,7 @@ export class SqliteAcceptanceRepository implements AcceptanceRepository {
       ) {
         throw new WorkflowError("STALE_ACCEPTANCE", "Acceptance must reference the latest passed FULL Review");
       }
+      recoverPendingOperations(this.database);
       // Do not close a task with work in flight, including independent FAST/VERIFY operations.
       const pending = this.database
         .query<{ pending: number }, [string, string, string, string, string]>(`
@@ -67,7 +69,7 @@ export class SqliteAcceptanceRepository implements AcceptanceRepository {
       if (pending !== null)
         throw new WorkflowError(
           "ACCEPTANCE_PENDING",
-          "Finish or recover pending workflow operations before acceptance",
+          "Pending workflow work may have active owners or surviving subprocesses; finish it and retry. For unknown identities, see docs/worklogs/WF-04.md#manual-recovery",
         );
       guard();
       this.database.execute(

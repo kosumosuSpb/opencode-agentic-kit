@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -827,4 +829,209 @@ test("TDD reads enforce approved identity, reason and original command", async (
   await assert.rejects(context.service.record({ cycleId: "empty", stage: "red", scope: "feature", command: [] }), {
     code: "EMPTY_TDD_COMMAND",
   });
+});
+
+test("TDD cancellation after a successful subprocess cannot publish evidence", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  f.executor.execute = async () => {
+    controller.abort();
+    return f.executor.result;
+  };
+  await assert.rejects(
+    f.service.record({
+      cycleId: "cancel-publication",
+      stage: "red",
+      scope: "feature",
+      command: ["python", "-m", "pytest"],
+      signal: controller.signal,
+    }),
+  );
+  assert.equal(f.repository.operations.at(-1)?.status, "aborted");
+});
+
+test("ProcessExecutor never spawns an already cancelled command", async () => {
+  let spawns = 0;
+  const hook = createHook({
+    init(_id, type) {
+      if (type === "PROCESSWRAP") spawns++;
+    },
+  }).enable();
+  const result = await new ProcessExecutor().execute(["/definitely/missing/cancelled-command"], {
+    cwd: process.cwd(),
+    timeoutMs: 1000,
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(result.termination, "cancelled");
+  hook.disable();
+  assert.equal(result.stderr, "");
+  assert.equal(spawns, 0);
+});
+
+test("ProcessExecutor cleans up background children after a successful leader exits", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agentic-background-child-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fifo = join(root, "block");
+  execFileSync("mkfifo", [fifo]);
+  const pidFile = join(root, "child.pid");
+  const result = await new ProcessExecutor({ killGraceMs: 20 }).execute(
+    ["/bin/sh", "-c", `cat '${fifo}' >/dev/null 2>&1 & echo $! > '${pidFile}'`],
+    { cwd: root, timeoutMs: 5000 },
+  );
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const identity = await linuxProcessState(pid);
+  try {
+    assert.equal(result.termination, "signal");
+    if (identity) assert.equal(identity.state, "Z", "background child must finish before evidence returns");
+  } finally {
+    if (identity) await killOriginalProcess(pid, identity.startTime);
+  }
+});
+
+test("a committed TDD success is not revoked by later cancellation", async () => {
+  const f = fixture();
+  const controller = new AbortController();
+  const complete = f.repository.complete.bind(f.repository);
+  f.repository.complete = (...args) => {
+    complete(...args);
+    controller.abort();
+  };
+  const result = await f.service.record({
+    cycleId: "committed",
+    stage: "red",
+    scope: "feature",
+    command: ["python", "-m", "pytest"],
+    signal: controller.signal,
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(f.repository.operations.at(-1)?.status, "completed");
+});
+
+test("an unrelated disappearing proc directory cannot fail successful execution", async (t) => {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const readDirectory = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (path: import("node:fs").PathLike, options?: unknown) => {
+    if (
+      path === "/proc" &&
+      options &&
+      typeof options === "object" &&
+      "withFileTypes" in options &&
+      options.withFileTypes
+    )
+      throw Object.assign(new Error("proc entry disappeared during dirent lookup"), { code: "ENOENT" });
+    return readDirectory(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await new ProcessExecutor().execute(["/bin/true"], { cwd: process.cwd(), timeoutMs: 5000 });
+    assert.equal(result.termination, "exit");
+    assert.equal(result.exitCode, 0);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("cancellation cleans up a child created by the leader's TERM handler", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agentic-term-handler-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fifo = join(root, "block");
+  execFileSync("mkfifo", [fifo]);
+  const ready = join(root, "ready.pid");
+  const pidFile = join(root, "child.pid");
+  const controller = new AbortController();
+  const execution = new ProcessExecutor({ killGraceMs: 30 }).execute(
+    [
+      "/bin/sh",
+      "-c",
+      `trap 'cat "${fifo}" >/dev/null 2>&1 & echo $! > "${pidFile}"; exit 0' TERM; echo $$ > '${ready}'; while :; do :; done`,
+    ],
+    { cwd: root, timeoutMs: 5000, signal: controller.signal },
+  );
+  await waitForRecordedPid(ready, 1000);
+  controller.abort();
+  const result = await execution;
+  assert.equal(result.termination, "cancelled");
+  const pid = Number(await readFile(pidFile, "utf8"));
+  const identity = await linuxProcessState(pid);
+  try {
+    if (identity) assert.equal(identity.state, "Z", "TERM-handler child survived cancellation");
+  } finally {
+    if (identity) await killOriginalProcess(pid, identity.startTime);
+  }
+});
+
+test("verified group cleanup does not require readable environment markers", async (t) => {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  for (const mode of ["foreign", "absent", "denied"] as const) {
+    const read = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (path: unknown, ...options: unknown[]) => {
+      if (typeof path === "string" && path.startsWith("/proc/") && path.endsWith("/environ")) {
+        if (mode === "foreign") return "UNRELATED_PROCESS=1\0";
+        throw Object.assign(new Error("membership unavailable"), { code: mode === "absent" ? "ENOENT" : "EACCES" });
+      }
+      return Reflect.apply(read, fs, [path, ...options]);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = await new ProcessExecutor({ killGraceMs: 20 }).execute(["/bin/sleep", "0.4"], {
+        cwd: process.cwd(),
+        timeoutMs: 50,
+      });
+      assert.equal(result.termination, "timeout");
+      assert.equal(result.exitCode, null);
+      assert(result.durationMs < 300, "verified leader cleanup depended on its environment");
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test("TDD retains its reservation when process cleanup is unconfirmed", async (t) => {
+  const { executor, repository, service } = fixture();
+  const error = new WorkflowError("PROCESS_GROUP_OWNERSHIP_UNCERTAIN", "Cleanup could not be confirmed");
+  t.mock.method(executor, "execute", async () => {
+    throw error;
+  });
+  await assert.rejects(
+    service.record({ cycleId: "cleanup", stage: "red", scope: "feature", command: ["python", "-m", "pytest"] }),
+    (actual) => actual === error,
+  );
+  assert.equal(repository.operations[0]?.status, "pending");
+  assert.equal(repository.operations[0]?.completedAt, null);
+  assert.deepEqual(service.history().completed, []);
+});
+
+test("structured Python execution preserves unconfirmed process cleanup when report removal could fail", async (t) => {
+  const error = new WorkflowError("PROCESS_GROUP_CLEANUP_FAILED", "Cleanup could not be confirmed");
+  const remove = fs.rm;
+  const scratch = await mkdtemp(join(tmpdir(), "agentic-report-cleanup-test-"));
+  t.mock.method(fs, "mkdtemp", async () => scratch);
+  t.mock.method(fs, "rm", async (path: string, options: Parameters<typeof remove>[1]) => {
+    if (path === scratch) throw new Error("Report directory could not be removed");
+    await remove(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    const executor = pythonWorkflowExecutor(process.cwd(), {
+      async execute() {
+        throw error;
+      },
+    });
+    await assert.rejects(
+      executor.execute(["python", "-m", "unittest", "discover"], {
+        cwd: process.cwd(),
+        timeoutMs: 1000,
+        testInventory: { root: process.cwd(), files: [] },
+      }),
+      (actual) => actual === error,
+    );
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await remove(scratch, { recursive: true, force: true });
+  }
 });

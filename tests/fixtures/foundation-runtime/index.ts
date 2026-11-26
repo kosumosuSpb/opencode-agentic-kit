@@ -1,5 +1,7 @@
 import { Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { Plugin } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
 import { ApprovalService } from "../../../src/core/approval.ts";
@@ -18,6 +20,7 @@ import { pythonWorkflowExecutor } from "../../../src/infrastructure/python-toolc
 import { SqliteDatabase } from "../../../src/infrastructure/sqlite-database.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 import { ensureSafeStateDirectory, stateDatabasePath } from "../../../src/infrastructure/state-path.ts";
+import { OPERATION_OWNER_ENV, operationOwnerId } from "../../../src/process-owner.ts";
 import { reviewFixtureService } from "./review-lifecycle.ts";
 import { observedResult } from "./test-evidence-fixture.ts";
 
@@ -244,7 +247,7 @@ function qualityRun(
     specSha256: approval.specSha256,
     planSha256: approval.planSha256,
     level,
-    ownerId: randomUUID(),
+    ownerId: operationOwnerId(),
     ownerPid: process.pid,
     status,
     fingerprint: "f".repeat(64),
@@ -638,6 +641,7 @@ export default Plugin.define({
         const store = await SqliteStore.open(project.id, { stateRoot: raw.stateRoot });
         const tasks = new TaskService(project, store);
         const baseline = new ApprovalService(tasks, store, new ApprovalFiles(project.root)).validateCurrent();
+        const ownerId = operationOwnerId();
         store.reserve({
           id: randomUUID(),
           projectId: project.id,
@@ -648,7 +652,7 @@ export default Plugin.define({
           scope: raw.scope ?? "feature",
           expectedFailure: raw.expectedFailure ?? "expected failure",
           command: raw.command ?? ["python", "-m", "unittest", "discover"],
-          ownerId: randomUUID(),
+          ownerId,
           ownerPid: process.pid,
           status: "pending",
           fingerprintBefore: await fingerprint(project.root),
@@ -656,6 +660,22 @@ export default Plugin.define({
           startedAt: new Date().toISOString(),
           completedAt: null,
         });
+        if (raw.mode === "orphan" || raw.mode === "orphan-unmarked") {
+          const child = spawn(
+            "/usr/bin/python3",
+            [
+              "-c",
+              "import os, pathlib, signal, sys; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); print('ready', flush=True); signal.pause()",
+              String(raw.taskId),
+            ],
+            {
+              env: raw.mode === "orphan-unmarked" ? {} : { ...process.env, [OPERATION_OWNER_ENV]: ownerId },
+              detached: true,
+              stdio: ["ignore", "pipe", "ignore"],
+            },
+          );
+          await once(child.stdout, "data");
+        }
         process.kill(process.pid, "SIGKILL");
         return {};
       }),
@@ -762,7 +782,7 @@ export default Plugin.define({
                 qualityRunId: quality.id,
                 qualitySha256: "a".repeat(64),
                 tddSha256: "b".repeat(64),
-                ownerId: randomUUID(),
+                ownerId: operationOwnerId(),
                 ownerPid: process.pid,
                 sessionId: null,
                 status: "pending",

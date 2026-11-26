@@ -10,6 +10,7 @@ import {
   type TddRepository,
 } from "../core/tdd.ts";
 import type { TestEvidence } from "../core/test-evidence.ts";
+import { operationMayExecute } from "../process-owner.ts";
 import { environmentRevision } from "./environment-state.ts";
 import type { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
@@ -55,17 +56,7 @@ export class SqliteTddRepository implements TddRepository {
     this.#approvals = approvals;
   }
 
-  reserve(
-    operation: TddOperation,
-    ownerAlive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (error: unknown) {
-        return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-      }
-    },
-  ): void {
+  reserve(operation: TddOperation, ownerAlive = operationMayExecute): void {
     this.database.transaction(() => {
       environmentRevision(this.database);
       this.#assertContext(operation);
@@ -74,10 +65,14 @@ export class SqliteTddRepository implements TddRepository {
           WHERE task_id = ? AND approval_revision_id = ? AND cycle_id = ? AND status = 'pending'`)
         .get(operation.taskId, operation.approvalRevisionId, operation.cycleId);
       if (pending) {
-        if (pending.ownerId === operation.ownerId || ownerAlive(pending.ownerPid)) {
-          throw new WorkflowError("TDD_IN_PROGRESS", "Another process owns this TDD cycle", {
-            cycleId: operation.cycleId,
-          });
+        if (pending.ownerId === operation.ownerId || ownerAlive(pending.ownerPid, pending.ownerId)) {
+          throw new WorkflowError(
+            "TDD_IN_PROGRESS",
+            "This TDD cycle has an active or unverified owner/subprocess; stop the owning operation and retry. For unknown identities, see docs/worklogs/WF-04.md#manual-recovery",
+            {
+              cycleId: operation.cycleId,
+            },
+          );
         }
         this.database.execute(
           "UPDATE tdd_operations SET status = 'aborted', completed_at = ?, failure = ? WHERE id = ? AND status = 'pending'",

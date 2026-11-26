@@ -1,5 +1,6 @@
 import type { CurrentCheck, CurrentCheckRepository } from "../core/current-checks.ts";
 import { WorkflowError } from "../core/errors.ts";
+import { operationMayExecute } from "../process-owner.ts";
 import { environmentRevision, environmentStateToken } from "./environment-state.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 
@@ -38,16 +39,10 @@ export class SqliteCurrentCheckRepository implements CurrentCheckRepository {
   #recoverPending(check: CurrentCheck): void {
     for (const previous of this.history(check.binding.taskId, check.binding.approvalRevisionId)) {
       if (previous.status !== "pending") continue;
-      let alive = true;
-      try {
-        process.kill(previous.ownerPid, 0);
-      } catch (error) {
-        if (error instanceof Error && "code" in error && error.code === "ESRCH") alive = false;
-      }
-      if (alive)
+      if (operationMayExecute(previous.ownerPid, previous.ownerId))
         throw new WorkflowError(
           "CURRENT_CHECK_PENDING",
-          "Another process owns current checks; finish it before Review",
+          "Current checks have an active or unverified owner/subprocess; stop the owning operation and retry. For unknown identities, see docs/worklogs/WF-04.md#manual-recovery",
         );
       this.finish({ ...previous, status: "failed", failure: "Current check owner exited" }, () => {});
     }

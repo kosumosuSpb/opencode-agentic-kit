@@ -1,8 +1,8 @@
 import type { SQLQueryBindings } from "bun:sqlite";
-
 import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../core/approval.ts";
 import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import type { ProcessExecution, TddOperation, TddRepository } from "../core/tdd.ts";
+import { recoverPendingOperations } from "./operation-recovery.ts";
 import { SqliteAcceptanceRepository } from "./sqlite-acceptance-repository.ts";
 import { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import { SqliteCurrentCheckRepository } from "./sqlite-current-check-repository.ts";
@@ -36,7 +36,14 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
   }
 
   static async open(projectId: string, options: StatePathOptions = {}): Promise<SqliteStore> {
-    return new SqliteStore(await SqliteDatabase.open(projectId, options));
+    const database = await SqliteDatabase.open(projectId, options);
+    try {
+      recoverPendingOperations(database);
+      return new SqliteStore(database);
+    } catch (error) {
+      database.close();
+      throw error;
+    }
   }
 
   get path(): string {
@@ -128,7 +135,7 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
     return this.approvals.approvalHistory(taskId);
   }
 
-  reserve(operation: TddOperation, ownerAlive?: (pid: number) => boolean): void {
+  reserve(operation: TddOperation, ownerAlive?: (pid: number, ownerId?: string) => boolean): void {
     this.tdd.reserve(operation, ownerAlive);
   }
 

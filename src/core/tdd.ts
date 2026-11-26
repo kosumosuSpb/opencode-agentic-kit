@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { WorkflowError } from "./errors.ts";
+import { operationMayExecute, operationOwnerId } from "../process-owner.ts";
+import { isProcessCleanupUnconfirmed, WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import { assertTestResult, type ExpectedRed, type TestEvidence, type TestRunBinding } from "./test-evidence.ts";
 
@@ -30,6 +31,7 @@ export interface ProcessExecutionOptions {
   timeoutMs: number;
   signal?: AbortSignal | undefined;
   env?: NodeJS.ProcessEnv;
+  ownerId?: string;
   testRun?: TestRunBinding;
   originalCommand?: string[];
   testInventory?: { root: string; files: string[] };
@@ -62,7 +64,7 @@ export interface TddOperation {
 }
 
 export interface TddRepository {
-  reserve(operation: TddOperation, ownerAlive?: (pid: number) => boolean): void;
+  reserve(operation: TddOperation, ownerAlive?: (pid: number, ownerId?: string) => boolean): void;
   complete(id: string, result: ProcessExecution, fingerprintAfter: string, completedAt: string): void;
   abort(id: string, reason: string, completedAt: string, result?: ProcessExecution, fingerprintAfter?: string): void;
   history(taskId: string, approvalRevisionId: string): TddOperation[];
@@ -96,16 +98,7 @@ export interface TDDServiceOptions {
   now?: () => string;
   ownerId?: string;
   ownerPid?: number;
-  ownerAlive?: (pid: number) => boolean;
-}
-
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error: unknown) {
-    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-  }
+  ownerAlive?: (pid: number, ownerId?: string) => boolean;
 }
 
 function validateRequest(request: TddRequest): void {
@@ -223,14 +216,15 @@ export class TDDService {
       ...options,
       operationId: options.operationId ?? randomUUID,
       now: options.now ?? (() => new Date().toISOString()),
-      ownerId: options.ownerId ?? randomUUID(),
+      ownerId: options.ownerId ?? operationOwnerId(),
       ownerPid: options.ownerPid ?? process.pid,
-      ownerAlive: options.ownerAlive ?? processIsAlive,
+      ownerAlive: options.ownerAlive ?? operationMayExecute,
     };
   }
 
   async record(request: TddRequest): Promise<TddOperation> {
     validateRequest(request);
+    this.#assertNotCancelled(request);
     const context = this.#options.activeContext();
     if (context.approvalRevisionId === null) {
       throw new WorkflowError("NO_APPROVAL", "The active task has no approved baseline");
@@ -259,6 +253,7 @@ export class TDDService {
       startedAt: this.#options.now(),
       completedAt: null,
     };
+    this.#assertNotCancelled(request);
     this.#options.repository.reserve(operation, this.#options.ownerAlive);
     let result: ProcessExecution | undefined;
     let fingerprintAfter: string | undefined;
@@ -267,15 +262,18 @@ export class TDDService {
         cwd: this.#options.project.root,
         timeoutMs: request.timeoutMs ?? 120_000,
         signal: request.signal,
+        ownerId: operation.ownerId,
         testRun: tddBinding(operation),
         originalCommand: request.command,
       });
       fingerprintAfter = await this.#options.fingerprint();
       this.#assertRun(operation, result, fingerprintAfter, cycle.expectedRed);
       const completedAt = this.#options.now();
+      this.#assertNotCancelled(request);
       this.#options.repository.complete(operation.id, result, fingerprintAfter, completedAt);
       return { ...operation, status: "completed", result, fingerprintAfter, completedAt };
     } catch (error) {
+      if (isProcessCleanupUnconfirmed(error)) throw error;
       const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
       this.#options.repository.abort(
         operation.id,
@@ -286,6 +284,15 @@ export class TDDService {
       );
       throw error;
     }
+  }
+
+  #assertNotCancelled(request: TddRequest): void {
+    if (request.signal?.aborted)
+      throw new WorkflowError(
+        `TDD_${request.stage.toUpperCase()}_UNTRUSTWORTHY_RESULT`,
+        "Test execution was cancelled",
+        { termination: "cancelled" },
+      );
   }
 
   #assertRun(operation: TddOperation, result: ProcessExecution, fingerprintAfter: string, expected: ExpectedRed): void {

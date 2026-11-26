@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { hasErrorCode, WorkflowError } from "../core/errors.ts";
+import { WorkflowError } from "../core/errors.ts";
 import { fingerprint } from "../core/fingerprint.ts";
+import { operationOwnerId, processIsAlive } from "../process-owner.ts";
+import { recoverPendingOperations } from "./operation-recovery.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
 
 interface Reservation {
   id: string;
   pid: number;
+  ownerId?: string;
 }
 
 function metadata(database: SqliteDatabase, key: string): string | undefined {
@@ -65,13 +68,8 @@ export function reserveEnvironment(
       throw new WorkflowError("ENVIRONMENT_CHANGED", "Environment state changed after confirmation");
     const prior = reservation(database);
     if (prior) {
-      let alive = true;
-      try {
-        process.kill(prior.pid, 0);
-      } catch (error) {
-        if (hasErrorCode(error, "ESRCH")) alive = false;
-      }
-      if (alive) throw new WorkflowError("ENVIRONMENT_PREPARING", "Another process is preparing this environment");
+      if (processIsAlive(prior.pid, prior.ownerId))
+        throw new WorkflowError("ENVIRONMENT_PREPARING", "Another process is preparing this environment");
       // An orphaned installer could still be running. Never silently reclaim its lock.
       if (!recoverInterrupted)
         throw new WorkflowError(
@@ -81,6 +79,7 @@ export function reserveEnvironment(
     } else if (recoverInterrupted) {
       throw new WorkflowError("ENVIRONMENT_RECOVERY_NOT_NEEDED", "No interrupted preparation to recover");
     }
+    recoverPendingOperations(database);
     const pending = database
       .query<{ pending: number }, []>(`SELECT 1 AS pending WHERE
       EXISTS (SELECT 1 FROM current_checks WHERE json_extract(document, '$.status') = 'pending') OR
@@ -91,12 +90,12 @@ export function reserveEnvironment(
     if (pending)
       throw new WorkflowError(
         "ENVIRONMENT_WORKFLOW_PENDING",
-        "Finish or recover pending TDD, Quality and Review operations before preparing the environment",
+        "Pending workflow work may have active owners or surviving subprocesses; finish it and retry. For unknown identities, see docs/worklogs/WF-04.md#manual-recovery",
       );
     database.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('environment_revision', ?)", id);
     database.execute(
       "INSERT OR REPLACE INTO metadata(key, value) VALUES ('environment_prepare', ?)",
-      JSON.stringify({ id, pid: process.pid }),
+      JSON.stringify({ id, pid: process.pid, ownerId: operationOwnerId() }),
     );
   });
   return () =>

@@ -11,6 +11,7 @@ import type {
   QualityWheelResult,
 } from "../core/quality.ts";
 import { assertQualityRunIntegrity } from "../core/quality.ts";
+import { operationMayExecute } from "../process-owner.ts";
 import { environmentRevision } from "./environment-state.ts";
 import type { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
@@ -181,17 +182,7 @@ export class SqliteQualityRepository implements QualityRepository {
     this.#approvals = approvals;
   }
 
-  reserve(
-    run: QualityRun,
-    ownerAlive = (pid: number) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (error: unknown) {
-        return !(error instanceof Error && "code" in error && error.code === "ESRCH");
-      }
-    },
-  ): void {
+  reserve(run: QualityRun, ownerAlive = operationMayExecute): void {
     this.database.transaction(() => {
       environmentRevision(this.database);
       if (run.status !== "pending" || run.completedAt !== null || run.commands.length !== 0) {
@@ -203,7 +194,7 @@ export class SqliteQualityRepository implements QualityRepository {
           WHERE project_id = ? AND level = ? AND status = 'pending' ORDER BY sequence`)
         .all(run.projectId, run.level);
       for (const stale of pending) {
-        if (stale.ownerId !== run.ownerId && !ownerAlive(stale.ownerPid)) {
+        if (stale.ownerId !== run.ownerId && !ownerAlive(stale.ownerPid, stale.ownerId)) {
           this.database.execute(
             `UPDATE quality_runs SET status = 'aborted', completed_at = ?, failure = ?
               WHERE id = ? AND status = 'pending'`,

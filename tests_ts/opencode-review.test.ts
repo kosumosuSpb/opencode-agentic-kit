@@ -190,3 +190,70 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("plugin disposal cancels operations and waits for their resource cleanup", async () => {
+  let subscriptions = 0;
+  const registration = { dispose: async () => {} };
+  const adapter = new OpenCodeReview({
+    permission: { hook: async () => registration },
+    session: { hook: async () => registration },
+    tool: { hook: async () => registration, transform: async () => registration },
+    event: {
+      async *subscribe({ signal }: { signal: AbortSignal }) {
+        subscriptions++;
+        try {
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        } finally {
+          subscriptions--;
+        }
+      },
+    },
+  } as unknown as Plugin.Context);
+  const dispose = await adapter.register();
+  const first = adapter.watchCancellation("first");
+  const second = adapter.watchCancellation("second");
+  let disposed = false;
+  const closing = dispose().then(() => {
+    disposed = true;
+  });
+  assert.equal(first.signal.aborted, true);
+  assert.equal(second.signal.aborted, true);
+  await Promise.resolve();
+  assert.equal(disposed, false);
+  first.close();
+  second.close();
+  await closing;
+  assert.equal(subscriptions, 0);
+  const late = adapter.watchCancellation("late");
+  assert.equal(late.signal.aborted, true);
+  late.close();
+});
+
+test("cancellation revokes a pending confirmation even if permission arrives later", async () => {
+  const permission = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const adapter = new OpenCodeReview({ permission: { assert: () => permission.promise } } as unknown as Plugin.Context);
+  const confirming = adapter.confirmPermission(
+    { sessionID: "session", action: "agentic.accept", resources: [] },
+    controller.signal,
+  );
+  controller.abort();
+  permission.resolve();
+  await assert.rejects(confirming);
+});
+
+test("pre-cancelled permission is not requested and allowed confirmation completes", async () => {
+  let requests = 0;
+  const adapter = new OpenCodeReview({
+    permission: {
+      assert: async () => {
+        requests++;
+      },
+    },
+  } as unknown as Plugin.Context);
+  const input = { sessionID: "session", action: "agentic.accept", resources: [] };
+  await assert.rejects(adapter.confirmPermission(input, AbortSignal.abort()));
+  assert.equal(requests, 0);
+  await adapter.confirmPermission(input, new AbortController().signal);
+  assert.equal(requests, 1);
+});
