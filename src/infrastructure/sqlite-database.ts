@@ -10,7 +10,7 @@ import {
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -86,7 +86,9 @@ export class SqliteDatabase {
   }
 
   #loadOrInitializeLocked(): void {
-    const version = Number(this.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version);
+    const version = this.#migrateTddEvidence(
+      Number(this.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version),
+    );
     if (version === 0) {
       const tables = this.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -162,6 +164,21 @@ export class SqliteDatabase {
     this.#validateExistingSchema();
   }
 
+  #migrateTddEvidence(version: number): number {
+    if (version < 3 || version > 8) return version;
+    const columns = this.query<{ name: string }, []>("PRAGMA table_info(tdd_operations)")
+      .all()
+      .map((column) => column.name);
+    for (const column of ["expected_test_id", "test_evidence_json"]) {
+      if (!columns.includes(column)) this.#connection.exec(`ALTER TABLE tdd_operations ADD COLUMN ${column} TEXT`);
+    }
+    if (version === 8) {
+      this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      return SCHEMA_VERSION;
+    }
+    return version;
+  }
+
   #createSchema(): void {
     this.#connection.exec(`
       CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -217,6 +234,8 @@ export class SqliteDatabase {
         stage TEXT NOT NULL CHECK (stage IN ('red', 'green', 'refactor')),
         scope TEXT NOT NULL CHECK (scope IN ('feature', 'regression')),
         expected_failure TEXT,
+        expected_test_id TEXT,
+        test_evidence_json TEXT,
         command_json TEXT NOT NULL,
         owner_id TEXT NOT NULL,
         owner_pid INTEGER NOT NULL CHECK (owner_pid > 0),
@@ -400,7 +419,7 @@ export class SqliteDatabase {
     this.query(`SELECT id, project_id, task_id, approval_revision_id, cycle_id, stage, scope,
       expected_failure, command_json, owner_id, owner_pid, status, fingerprint_before,
       fingerprint_after, started_at, completed_at, exit_code, signal, output_sha256,
-      output_excerpt, termination, duration_ms, failure FROM tdd_operations LIMIT 1`).all();
+      output_excerpt, termination, duration_ms, failure, expected_test_id, test_evidence_json FROM tdd_operations LIMIT 1`).all();
     this.query(`SELECT id, project_id, task_id, approval_revision_id, spec_sha256, plan_sha256,
       level, owner_id, owner_pid, status, fingerprint, started_at, completed_at, commands_json,
       sources_json, tests_json, coverage_json, crapper_json, dryer_json, mutation_json, wheel_json, failure

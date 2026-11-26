@@ -2,11 +2,11 @@ import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-
 import { WorkflowError } from "../core/errors.ts";
 import { projectFilePaths } from "./git.ts";
 import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
-import { projectPython, uvRunPrefix } from "./python-toolchain.ts";
+import { uvRunPrefix } from "./python-test-evidence.ts";
+import { projectPython } from "./python-toolchain.ts";
 import { regularProjectFile } from "./sensitive-path.ts";
 
 const MODULES = new Set(["pytest", "unittest"]);

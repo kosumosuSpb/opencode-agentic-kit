@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WorkflowError } from "../src/core/errors.ts";
 import { fingerprint } from "../src/core/fingerprint.ts";
 import {
+  assertTddApproval,
   type ProcessExecution,
   type ProcessExecutorContract,
   TDDService,
@@ -19,6 +20,7 @@ import { parseTddCommand } from "../src/core/tdd-command.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../src/infrastructure/python-test-command.ts";
 import { pythonWorkflowExecutor } from "../src/infrastructure/python-toolchain.ts";
+import { observedResult } from "../tests/fixtures/foundation-runtime/test-evidence-fixture.ts";
 
 interface LinuxProcessState {
   state: string;
@@ -177,7 +179,22 @@ function fixture(resolveCommand: (command: readonly string[]) => Promise<string[
   const service = new TDDService({
     project: { id: "project-a", root: "/project" },
     repository,
-    executor,
+    executor: {
+      execute: async (command, options) => {
+        const result = await executor.execute();
+        assert(options.testRun);
+        return observedResult({ ...result, command: [...command] }, options.testRun, options.cwd);
+      },
+    },
+    approvedCycle: (id) => {
+      const command = id.includes("unittest") ? ["python", "-m", "unittest", "discover"] : ["python", "-m", "pytest"];
+      const approved = id.startsWith("uv-") ? ["uv", "run", "--locked", ...command] : command;
+      return {
+        feature: approved,
+        regression: approved,
+        expectedRed: { testId: "test_example.py::test_value", reason: "expected failure" },
+      };
+    },
     resolveCommand,
     activeContext: () => ({ taskId, approvalRevisionId: revisionId }),
     fingerprint: async () => fingerprintValue,
@@ -206,7 +223,7 @@ test("TDD stages enforce RED feature before GREEN and REFACTOR while keeping sco
     cycleId: "math",
     stage: "red",
     scope: "feature",
-    expectedFailure: "missing add function",
+
     command: ["python", "-m", "pytest"],
   });
   await assert.rejects(
@@ -214,7 +231,7 @@ test("TDD stages enforce RED feature before GREEN and REFACTOR while keeping sco
       cycleId: "math",
       stage: "red",
       scope: "feature",
-      expectedFailure: "duplicate",
+
       command: ["python", "-m", "pytest"],
     }),
     { code: "TDD_SCOPE_DUPLICATE" },
@@ -223,7 +240,7 @@ test("TDD stages enforce RED feature before GREEN and REFACTOR while keeping sco
     cycleId: "math",
     stage: "red",
     scope: "regression",
-    expectedFailure: "suite contains the failure",
+
     command: ["python", "-m", "pytest"],
   });
   executor.result = { ...executor.result, exitCode: 0, stdout: "ok\n", outputExcerpt: "ok\n" };
@@ -247,14 +264,12 @@ test("TDD stages enforce RED feature before GREEN and REFACTOR while keeping sco
 
 test("/tdd parser preserves quoted argv without shell interpretation", () => {
   assert.deepEqual(
-    parseTddCommand(
-      '--cycle quoted --stage red --scope regression --expect "missing > value; $(touch nope)" -- python -m pytest "tests/a b.py"',
-    ),
+    parseTddCommand('--cycle quoted --stage red --scope regression -- python -m pytest "tests/a b.py"'),
     {
       cycleId: "quoted",
       stage: "red",
       scope: "regression",
-      expectedFailure: "missing > value; $(touch nope)",
+
       command: ["python", "-m", "pytest", "tests/a b.py"],
     },
   );
@@ -271,8 +286,14 @@ test("/tdd parser preserves quoted argv without shell interpretation", () => {
 test("RED accepts only a genuine test failure and rejected results never become evidence", async () => {
   const { executor, repository, service } = fixture();
   await assert.rejects(
-    service.record({ cycleId: "bad-red", stage: "red", scope: "feature", command: ["python", "-m", "pytest"] }),
-    { code: "RED_EXPECTATION_REQUIRED" },
+    service.record({
+      cycleId: "bad-red",
+      stage: "red",
+      scope: "feature",
+      expectedFailure: "override",
+      command: ["python", "-m", "pytest"],
+    }),
+    { code: "TDD_EXPECTATION_OVERRIDE" },
   );
   executor.result = { ...executor.result, exitCode: 2 };
   await assert.rejects(
@@ -280,10 +301,10 @@ test("RED accepts only a genuine test failure and rejected results never become 
       cycleId: "bad-red",
       stage: "red",
       scope: "feature",
-      expectedFailure: "assertion mismatch",
+
       command: ["python", "-m", "pytest"],
     }),
-    { code: "TDD_RED_UNEXPECTED_EXIT" },
+    { code: "INVALID_TEST_EVIDENCE" },
   );
   assert.equal(repository.operations.at(-1)?.status, "aborted");
   assert.equal(
@@ -307,10 +328,10 @@ test("unittest import and discovery errors abort RED and do not open GREEN", asy
       cycleId: "unittest-import",
       stage: "red",
       scope: "feature",
-      expectedFailure: "expected assertion failure",
+
       command: ["python", "-m", "unittest", "discover"],
     }),
-    { code: "TDD_RED_RUNNER_ERROR" },
+    { code: "INVALID_TEST_EVIDENCE" },
   );
   assert.equal(repository.operations.at(-1)?.status, "aborted");
   assert.equal(repository.operations.at(-1)?.result?.exitCode, 1);
@@ -348,10 +369,10 @@ test("resolved uv unittest commands still reject RED runner errors", async () =>
       cycleId: "uv-unittest-import",
       stage: "red",
       scope: "feature",
-      expectedFailure: "expected assertion failure",
+
       command: ["uv", "run", "--locked", "python", "-m", "unittest", "discover"],
     }),
-    { code: "TDD_RED_RUNNER_ERROR" },
+    { code: "INVALID_TEST_EVIDENCE" },
   );
 });
 
@@ -361,7 +382,7 @@ test("Evidence API separates confirmed records from audit operations and rejects
     cycleId: "confirmed",
     stage: "red",
     scope: "feature",
-    expectedFailure: "assertion mismatch",
+
     command: ["python", "-m", "pytest"],
   });
   context.executor.result = { ...context.executor.result, exitCode: 2, termination: "exit" };
@@ -370,7 +391,7 @@ test("Evidence API separates confirmed records from audit operations and rejects
       cycleId: "audit-only",
       stage: "red",
       scope: "feature",
-      expectedFailure: "assertion mismatch",
+
       command: ["python", "-m", "pytest"],
     }),
   );
@@ -402,7 +423,7 @@ test("task or approval changes during execution abort evidence", async () => {
         cycleId: `switch-${change}`,
         stage: "red",
         scope: "feature",
-        expectedFailure: "expected failure",
+
         command: ["python", "-m", "pytest"],
       }),
       { code: change === "task" ? "TDD_TASK_CHANGED" : "TDD_APPROVAL_CHANGED" },
@@ -730,4 +751,76 @@ test("Linux execution-end check rejects a still-live process", async () => {
     await killOriginalProcess(child.pid, initial.startTime);
     await closed;
   }
+});
+
+test("TDD rejects a fingerprint changed during execution and retains stable historical cycles", async () => {
+  const changed = fixture();
+  changed.executor.execute = async () => {
+    changed.changeFingerprint();
+    return changed.executor.result;
+  };
+  await assert.rejects(
+    changed.service.record({ cycleId: "changed", stage: "red", scope: "feature", command: ["python", "-m", "pytest"] }),
+    { code: "TDD_FINGERPRINT_CHANGED" },
+  );
+  assert.equal(changed.repository.operations[0]?.status, "aborted");
+  const stable = fixture();
+  await stable.service.record({
+    cycleId: "historical",
+    stage: "red",
+    scope: "feature",
+    command: ["python", "-m", "pytest"],
+  });
+  stable.changeFingerprint();
+  assert.equal(stable.service.evidence().completed.length, 1);
+});
+
+test("Developer cannot supply or replace the approved RED expectation", async () => {
+  assert.throws(() => parseTddCommand("--cycle x --stage red --expect override -- python -m pytest"), {
+    code: "TDD_EXPECTATION_OVERRIDE",
+  });
+  const context = fixture();
+  await assert.rejects(
+    context.service.record({
+      cycleId: "x",
+      stage: "red",
+      scope: "feature",
+      expectedFailure: "override",
+      command: ["python", "-m", "pytest"],
+    }),
+    { code: "TDD_EXPECTATION_OVERRIDE" },
+  );
+  assert.equal(context.repository.operations.length, 0);
+});
+
+test("TDD reads enforce approved identity, reason and original command", async () => {
+  const context = fixture();
+  const operation = await context.service.record({
+    cycleId: "bound",
+    stage: "red",
+    scope: "feature",
+    command: ["python", "-m", "pytest"],
+  });
+  const cycle = {
+    feature: ["python", "-m", "pytest"],
+    regression: ["python", "-m", "pytest"],
+    expectedRed: { testId: "test_example.py::test_value", reason: "expected failure" },
+  };
+  assertTddApproval(operation, cycle);
+  assertTddApproval({ ...operation, status: "aborted" }, undefined);
+  for (const changed of [
+    undefined,
+    { ...cycle, expectedRed: { ...cycle.expectedRed, testId: "other" } },
+    { ...cycle, expectedRed: { ...cycle.expectedRed, reason: "other" } },
+    { ...cycle, feature: ["pytest", "other.py"] },
+  ]) {
+    assert.throws(() => assertTddApproval(operation, changed), { code: "INVALID_TDD_EVIDENCE" });
+  }
+  await assert.rejects(
+    context.service.record({ cycleId: "invalid cycle", stage: "red", scope: "feature", command: ["pytest"] }),
+    { code: "INVALID_TDD_CYCLE" },
+  );
+  await assert.rejects(context.service.record({ cycleId: "empty", stage: "red", scope: "feature", command: [] }), {
+    code: "EMPTY_TDD_COMMAND",
+  });
 });

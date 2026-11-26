@@ -1,7 +1,6 @@
 import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-
 import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import type {
   QualityCommand,
@@ -15,7 +14,8 @@ import type {
 } from "../core/quality.ts";
 import { projectFilePaths } from "./git.ts";
 import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
-import { projectPython, safeExecutable, uvRunPrefix } from "./python-toolchain.ts";
+import { uvRunPrefix } from "./python-test-evidence.ts";
+import { projectPython, safeExecutable } from "./python-toolchain.ts";
 import { PythonVerifyRunner, trustedExecutable } from "./python-verify-runner.ts";
 import { regularProjectFile } from "./sensitive-path.ts";
 

@@ -28,6 +28,7 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
     repository: store.tdd,
     executor,
     resolveCommand: (command) => testProfile.resolve(command),
+    approvedCycle: (id) => approval.tddCycle(id),
     activeContext: () => {
       const baseline = current();
       return { taskId: baseline.taskId, approvalRevisionId: baseline.revisionId };

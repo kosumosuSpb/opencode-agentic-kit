@@ -1,4 +1,5 @@
 import { WorkflowError } from "./errors.ts";
+import { parseUniqueJson } from "./json.ts";
 
 const CRITERION_ID = /^AC[1-9][0-9]{0,3}$/u;
 const CYCLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
@@ -118,32 +119,14 @@ function validateCycles(value: unknown): PlanCycle[] {
   return cycles;
 }
 
-/** JSON.parse already checked syntax. Scan complete string tokens so braces inside strings are ignored. */
-function assertUniqueKeys(text: string): void {
-  const objects: Set<string>[] = [];
-  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/gsu)) {
-    if (token === "{") objects.push(new Set());
-    else if (token === "}") objects.pop();
-    else if (token.endsWith(":")) {
-      const key: string = JSON.parse(token.slice(0, -1));
-      const current = objects.at(-1);
-      if (current?.has(key)) {
-        throw new WorkflowError("DESIGN_PLAN_DUPLICATE_KEY", `Duplicate JSON property: ${key}`);
-      }
-      current?.add(key);
-    }
-  }
-}
-
 function parsePlan(text: string): unknown {
-  let value: unknown;
   try {
-    value = JSON.parse(text);
+    return parseUniqueJson(text);
   } catch (error) {
+    if (error instanceof WorkflowError && error.code === "DUPLICATE_JSON_KEY")
+      throw new WorkflowError("DESIGN_PLAN_DUPLICATE_KEY", error.message, error.details);
     throw new WorkflowError("DESIGN_PLAN_JSON", "The agentic-plan block must contain valid JSON", undefined, error);
   }
-  assertUniqueKeys(text);
-  return value;
 }
 
 export function validatePlan(text: string): PlanCycle[] {

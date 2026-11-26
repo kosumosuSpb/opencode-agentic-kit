@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-
 import { WorkflowError } from "../src/core/errors.ts";
 import { type QualityRepository, type QualityRun, QualityService } from "../src/core/quality.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonQualityProfile } from "../src/infrastructure/python-quality-profile.ts";
+import { structuredPythonExecutor } from "../src/infrastructure/python-test-evidence.ts";
 
 class MemoryQualityRepository implements QualityRepository {
   readonly runs: QualityRun[] = [];
@@ -44,7 +44,7 @@ function service(
     project: { id: "toolchain-validation", root },
     repository,
     profile,
-    executor: new ProcessExecutor(),
+    executor: structuredPythonExecutor(new ProcessExecutor()),
     activeContext: () => ({
       taskId: "quality-a",
       approvalRevisionId: "revision-1",
@@ -72,6 +72,7 @@ test("trusted system Python executes a valid probe when the project has no envir
       `import sys\nif "--version" in sys.argv: print(${JSON.stringify(version)})\n`,
     );
   }
+  writeFileSync(join(root, "pytest.py"), readFileSync(new URL("../tests/fixtures/python/pytest.py", import.meta.url)));
   const repository = new MemoryQualityRepository();
   const quality = service(
     root,
@@ -161,6 +162,7 @@ test("a real venv with its standard Python symlink passes the eight-step FAST co
   }
   const repository = new MemoryQualityRepository();
 
+  writeFileSync(join(root, "pytest.py"), readFileSync(new URL("../tests/fixtures/python/pytest.py", import.meta.url)));
   const quality = service(root, repository);
   const receipt = await quality.runFast();
 

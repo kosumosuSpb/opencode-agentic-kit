@@ -30,6 +30,7 @@ export async function validatePackage({ root, artifact, manifest, sources, openC
     paths.filter((file) => file.startsWith("src/")),
     sources,
   );
+  if (!paths.includes("adapters/python/agentic_test.py")) throw new Error("Packed Python test adapter is missing");
   const install = join(artifact, "package-validation");
   mkdirSync(install);
   // A package scope here prevents the checkout's self-reference from winning resolution.
@@ -75,5 +76,31 @@ export async function validatePackage({ root, artifact, manifest, sources, openC
       cwd: install,
       env: { ...env, BUN_BE_BUN: "1" },
     },
+  );
+  const testProject = join(install, "adapter-test");
+  mkdirSync(testProject);
+  writeFileSync(
+    join(testProject, "test_packaged.py"),
+    "import unittest\nclass Packaged(unittest.TestCase):\n def test_red(self): self.fail('packaged assertion')\n",
+  );
+  await run("package-adapter-git", ["git", "init", "-q", testProject]);
+  await run(
+    "package-adapter",
+    [
+      openCode,
+      "-e",
+      `
+    const [root, cwd] = process.argv.slice(1);
+    const { structuredPythonExecutor } = await import(root + "/src/infrastructure/python-test-evidence.ts");
+    const { ProcessExecutor } = await import(root + "/src/infrastructure/process-executor.ts");
+    const { assertTestResult } = await import(root + "/src/core/test-evidence.ts");
+    const binding = { projectId: "packed", taskId: "test", approvalRevisionId: "revision", runId: "smoke", fingerprint: "snapshot" };
+    const result = await structuredPythonExecutor(new ProcessExecutor()).execute(["/usr/bin/python3", "-m", "unittest", "discover"], { cwd, timeoutMs: 10000, testRun: binding });
+    assertTestResult(result, binding, { testId: "test_packaged.Packaged.test_red", reason: "packaged assertion" }, "red");
+  `,
+      packedRoot,
+      testProject,
+    ],
+    { cwd: install, env: { ...env, BUN_BE_BUN: "1" } },
   );
 }

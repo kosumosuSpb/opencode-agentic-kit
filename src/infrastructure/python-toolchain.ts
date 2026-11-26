@@ -1,9 +1,9 @@
 import { constants } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
-
 import { WorkflowError } from "../core/errors.ts";
 import type { ProcessExecutorContract } from "../core/tdd.ts";
+import { structuredPythonExecutor } from "./python-test-evidence.ts";
 
 export async function safeExecutable(
   path: string,
@@ -62,21 +62,6 @@ export async function projectPython(root: string): Promise<string | undefined> {
   }
 }
 
-/** Test and Quality execution must never implicitly sync or download Python. */
-export function uvRunPrefix(uv: string, root: string): [string, ...string[]] {
-  return [
-    uv,
-    "run",
-    "--project",
-    root,
-    "--locked",
-    "--no-sync",
-    "--no-python-downloads",
-    "--no-active",
-    "--no-env-file",
-  ];
-}
-
 export function pythonEnvironment(root: string, inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = { ...inherited };
   for (const key of [
@@ -110,9 +95,10 @@ export function pythonEnvironment(root: string, inherited: NodeJS.ProcessEnv = p
 
 /** Keep the prepared environment fixed even for child processes launched by Quality Tools. */
 export function pythonWorkflowExecutor(root: string, executor: ProcessExecutorContract): ProcessExecutorContract {
+  const structured = structuredPythonExecutor(executor);
   return {
     execute: (command, options) =>
-      executor.execute(command, {
+      structured.execute(command, {
         ...options,
         env: pythonEnvironment(root, options.env),
       }),

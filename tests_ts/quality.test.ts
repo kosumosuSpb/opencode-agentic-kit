@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
 import { WorkflowError } from "../src/core/errors.ts";
 import {
   type QualityContext,
@@ -10,6 +9,7 @@ import {
   QualityService,
 } from "../src/core/quality.ts";
 import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "../src/core/tdd.ts";
+import { observedResult } from "../tests/fixtures/foundation-runtime/test-evidence-fixture.ts";
 
 const CONTEXT: QualityContext = {
   taskId: "quality-a",
@@ -41,9 +41,9 @@ class FakeExecutor implements ProcessExecutorContract {
   failAt = -1;
   termination: ProcessExecution["termination"] = "exit";
 
-  async execute(command: readonly string[], _options: ProcessExecutionOptions): Promise<ProcessExecution> {
+  async execute(command: readonly string[], options: ProcessExecutionOptions): Promise<ProcessExecution> {
     const index = this.commands.push([...command]) - 1;
-    return {
+    const result: ProcessExecution = {
       command: [...command],
       exitCode: index === this.failAt ? 1 : this.termination === "exit" ? 0 : null,
       signal: null,
@@ -54,6 +54,7 @@ class FakeExecutor implements ProcessExecutorContract {
       termination: this.termination,
       durationMs: 1,
     };
+    return options.testRun ? observedResult(result, options.testRun, options.cwd, ["tests/test_example.py"]) : result;
   }
 }
 

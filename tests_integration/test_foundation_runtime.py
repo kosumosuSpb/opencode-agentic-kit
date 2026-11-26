@@ -125,6 +125,22 @@ def design_plan(title: str) -> str:
             },
         }],
     }
+    template = contract["cycles"][0]
+    ids = ["duplicate", "cycle-a", "cycle-b", "recovered", "approval-switch", "timeout", "cancelled",
+           "pre-cancelled", "task-switch", "ignored-tool-module", "import-error", "assertion-failure", "fake-uv", "native-command"]
+    contract["cycles"] += [{**template, "id": cycle} for cycle in ids]
+    if "TDD plan" in title:
+        for cycle in contract["cycles"]:
+            cycle["feature"] = ["python", "-m", "unittest", "discover"]
+            cycle["regression"] = cycle["feature"]
+            cycle["expectedRed"] = {"testId": "test_feature.Feature.test_behavior", "reason": "Missing behavior"}
+            if cycle["id"] in {"ignored-tool-module", "import-error", "assertion-failure"}:
+                cycle["feature"] = ["python", "-m", "unittest", "discover", "-s", ".", "-p", "test_broken.py"]
+                cycle["regression"] = cycle["feature"]
+                cycle["expectedRed"] = {"testId": "test_broken.ExpectedFailure.test_value", "reason": "1 != 2"}
+    for cycle in contract["cycles"]:
+        if cycle["id"] == "native-command":
+            cycle["feature"] = ["python", "-m", "pytest", "tests/test_feature.py"]
     return f"{title.rstrip()}\n\n**Статус:** DRAFT\n\n```agentic-plan\n{json.dumps(contract)}\n```\n"
 
 
@@ -408,7 +424,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite_connection(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
 
     def test_storage_retries_wal_after_real_sqlite_busy(self) -> None:
         result = self.server.rpc("storageWalRetry", self.request())
@@ -736,7 +752,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 6")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -756,7 +772,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 7")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(database.execute("SELECT count(*) FROM acceptance_receipts").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -839,7 +855,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite_connection(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -877,7 +893,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite_connection(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -896,7 +912,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite_connection(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -998,7 +1014,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
@@ -1024,7 +1040,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", request)
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, mutation_json FROM quality_runs"
@@ -1060,7 +1076,11 @@ class FoundationRuntimeTests(unittest.TestCase):
             lines.extend([f"'{stubborn}' &", f"echo $! > '{child_pid}'", "trap 'exit 0' TERM", "wait"])
         elif delay:
             lines.append(f"/bin/sleep {delay}")
-        lines.extend([f"echo test-exit-{exit_code}", f"exit {exit_code}"])
+        (self.project / "test_feature.py").write_text(
+            "import unittest\nclass Feature(unittest.TestCase):\n def test_behavior(self):\n"
+            f"  self.assertTrue({exit_code == 0!r}, 'Missing behavior')\n", encoding="utf-8",
+        )
+        lines.append('exec /usr/bin/python3 "$@"')
         python.write_text("\n".join(lines) + "\n", encoding="utf-8")
         python.chmod(0o700)
 
@@ -1070,8 +1090,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         second = OpenCodeServer(self.project)
         try:
             request = self.request(
-                cycleId="duplicate", stage="red", scope="feature",
-                expectedFailure="expected assertion failure", captureErrors=True,
+                cycleId="duplicate", stage="red", scope="feature", captureErrors=True,
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 results = [
@@ -1096,7 +1115,6 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "recordTdd",
                         self.request(
                             cycleId=cycle, stage="red", scope="feature",
-                            expectedFailure="independent failure",
                         ),
                     )
                     for server, cycle in ((self.server, "cycle-a"), (second, "cycle-b"))
@@ -1110,7 +1128,6 @@ class FoundationRuntimeTests(unittest.TestCase):
             "recordTdd",
             self.request(
                 cycleId="duplicate", stage="red", scope="regression",
-                expectedFailure="regression suite contains expected failure",
             ),
         )
         self._write_test_backend(0)
@@ -1146,7 +1163,6 @@ class FoundationRuntimeTests(unittest.TestCase):
             "recordTdd",
             self.request(
                 cycleId="recovered", stage="red", scope="feature",
-                expectedFailure="failure after owner crash",
             ),
         )
         self.assertEqual(recovered["status"], "completed")
@@ -1166,10 +1182,10 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(evidence[0], project_id(self.project))
         self.assertEqual(evidence[1], "native-tdd")
         self.assertEqual(evidence[2], old_revision)
-        self.assertEqual(json.loads(evidence[3])[-2:], ["-m", "pytest"])
+        self.assertEqual(json.loads(evidence[3])[-2:], ["unittest", "discover"])
         self.assertEqual(evidence[4], 1)
         self.assertRegex(evidence[5], r"^[0-9a-f]{64}$")
-        self.assertIn("test-exit-1", evidence[6])
+        self.assertIn("Missing behavior", evidence[6])
         self.assertRegex(evidence[7], r"^[0-9a-f]{64}$")
         self.assertRegex(evidence[8], r"^[0-9a-f]{64}$")
         self.assertIsNotNone(evidence[9])
@@ -1181,8 +1197,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.server.rpc,
                 "recordTdd",
                 self.request(
-                    cycleId="approval-switch", stage="red", scope="feature",
-                    expectedFailure="expected failure", captureErrors=True,
+                    cycleId="approval-switch", stage="red", scope="feature", captureErrors=True,
                 ),
             )
             self._wait_for_tdd_reservation("approval-switch")
@@ -1206,6 +1221,28 @@ class FoundationRuntimeTests(unittest.TestCase):
                 0,
             )
 
+    def test_structured_tdd_persistence_and_legacy_rejection(self) -> None:
+        self._prepare_tdd()
+        recorded = self.server.rpc("recordTdd", self.request(cycleId="duplicate", stage="red"))
+        path = database_path(self.state, self.project)
+        with sqlite_connection(path) as database:
+            row = database.execute("SELECT test_evidence_json, expected_test_id FROM tdd_operations WHERE id = ?", (recorded["id"],)).fetchone()
+        evidence = json.loads(row[0])
+        self.assertEqual(evidence["report"]["version"], 1)
+        self.assertEqual(row[1], "test_feature.Feature.test_behavior")
+        self.assertEqual(evidence["binding"]["runId"], recorded["id"])
+        self.assertIn("agentic_test.py", " ".join(evidence["executedCommand"]))
+        (self.project / "later.py").write_text("VALUE = 2\n", encoding="utf-8")
+        history = self.server.rpc("tddHistory", self.request())
+        self.assertEqual(history[0]["status"], "completed")
+        for corrupted in (None, "{}", row[0].replace('Missing behavior', 'wrong message')):
+            with sqlite_connection(path) as database:
+                database.execute("UPDATE tdd_operations SET test_evidence_json = ? WHERE id = ?", (corrupted, recorded["id"]))
+            rejected = self.server.rpc("tddHistory", self.request(captureErrors=True))
+            self.assertEqual(rejected["error"]["code"], "INVALID_TDD_EVIDENCE")
+        with sqlite_connection(path) as database:
+            database.execute("UPDATE tdd_operations SET test_evidence_json = ? WHERE id = ?", (row[0], recorded["id"]))
+
     def test_tdd_timeout_cancellation_task_switch_and_process_tree_cleanup(self) -> None:
         self._prepare_tdd("interruptions")
         child_pid = self.base / "tdd-child.pid"
@@ -1213,8 +1250,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         timed_out = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="timeout", stage="red", scope="feature",
-                expectedFailure="test should fail", timeoutMs=80, captureErrors=True,
+                cycleId="timeout", stage="red", scope="feature", timeoutMs=80, captureErrors=True,
             ),
         )
         self.assertEqual(timed_out["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
@@ -1242,8 +1278,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         cancelled = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="cancelled", stage="red", scope="feature",
-                expectedFailure="test should fail", mode="cancel", captureErrors=True,
+                cycleId="cancelled", stage="red", scope="feature", mode="cancel", captureErrors=True,
             ),
         )
         self.assertEqual(cancelled["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
@@ -1251,8 +1286,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         pre_cancelled = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="pre-cancelled", stage="red", scope="feature",
-                expectedFailure="test should fail", mode="pre-cancel",
+                cycleId="pre-cancelled", stage="red", scope="feature", mode="pre-cancel",
                 timeoutMs=500, captureErrors=True,
             ),
         )
@@ -1265,8 +1299,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.server.rpc,
                 "recordTdd",
                 self.request(
-                    cycleId="task-switch", stage="red", scope="feature",
-                    expectedFailure="expected failure", captureErrors=True,
+                    cycleId="task-switch", stage="red", scope="feature", captureErrors=True,
                 ),
             )
             self._wait_for_tdd_reservation("task-switch")
@@ -1300,8 +1333,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         ignored = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="ignored-tool-module", stage="red", scope="feature",
-                expectedFailure="ignored unittest module", command=command,
+                cycleId="ignored-tool-module", stage="red", scope="feature", command=command,
                 captureErrors=True,
             ),
         )
@@ -1310,12 +1342,11 @@ class FoundationRuntimeTests(unittest.TestCase):
         rejected = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="import-error", stage="red", scope="feature",
-                expectedFailure="assertion mismatch", command=command,
+                cycleId="import-error", stage="red", scope="feature", command=command,
                 captureErrors=True,
             ),
         )
-        self.assertEqual(rejected["error"]["code"], "TDD_RED_RUNNER_ERROR")
+        self.assertEqual(rejected["error"]["code"], "INVALID_TEST_EVIDENCE")
         with sqlite_connection(database_path(self.state, self.project)) as database:
             aborted = database.execute(
                 "SELECT status, exit_code, termination, output_excerpt "
@@ -1334,8 +1365,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         confirmed = self.server.rpc(
             "recordTdd",
             self.request(
-                cycleId="assertion-failure", stage="red", scope="feature",
-                expectedFailure="1 differs from 2", command=command,
+                cycleId="assertion-failure", stage="red", scope="feature", command=command,
             ),
         )
         self.assertEqual(confirmed["status"], "completed")
@@ -1348,7 +1378,6 @@ class FoundationRuntimeTests(unittest.TestCase):
             "recordTdd",
             self.request(
                 cycleId="fake-uv", stage="red", scope="feature",
-                expectedFailure="must never execute",
                 command=[str(fake_uv), "run", "--locked", "pytest"],
                 captureErrors=True,
             ),
@@ -2175,14 +2204,17 @@ class FoundationRuntimeTests(unittest.TestCase):
             backend = self.project / ".venv" / "bin"
             backend.mkdir(parents=True)
             python = backend / "python"
-            python.write_text("#!/bin/sh\necho expected-native-red\nexit 1\n", encoding="utf-8")
+            python.write_text('#!/bin/sh\nexec /usr/bin/python3 "$@"\n', encoding="utf-8")
+            (self.project / "tests").mkdir(exist_ok=True)
+            (self.project / "tests/test_feature.py").write_text("def test_behavior():\n assert False, 'Missing behavior'\n", encoding="utf-8")
+            (self.project / "pytest.py").write_text((ROOT / "tests/fixtures/python/pytest.py").read_text(), encoding="utf-8")
             python.chmod(0o700)
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({
                     "name": "tdd",
                     "text": "--cycle native-command --stage red --scope feature "
-                            "--expect 'missing implementation' -- python -m pytest",
+                            "-- python -m pytest tests/test_feature.py",
                 }),
             )
 
@@ -2203,6 +2235,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                     f"if '--version' in sys.argv: print({version!r})\n",
                     encoding="utf-8",
                 )
+            (self.project / "pytest.py").write_text((ROOT / "tests/fixtures/python/pytest.py").read_text(), encoding="utf-8")
+            (self.project / "tests/test_feature.py").write_text("def test_behavior():\n assert True\n", encoding="utf-8")
             quality_source = self.project / "quality_sample.py"
             quality_tests = self.project / "tests" / "test_quality_sample.py"
             quality_tests.parent.mkdir(exist_ok=True)
@@ -2218,7 +2252,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "session.command", "--param", f"sessionID={session_id}",
                     "--data", json.dumps({
                         "name": "tdd",
-                        "text": f"--cycle native-command --stage {stage} --scope feature -- python -m pytest",
+                        "text": f"--cycle native-command --stage {stage} --scope feature -- python -m pytest tests/test_feature.py",
                     }),
                 )
             production.request(
@@ -2338,16 +2372,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     [("passed",), ("aborted",)],
                 )
 
-            (self.project / "pytest.py").write_text(
-                "import os\n"
-                "import pathlib\n"
-                "import sys\n"
-                "if '--version' in sys.argv:\n"
-                "    print('pytest 1.0.0')\n"
-                "elif os.environ.get('COVERAGE_FILE'):\n"
-                "    pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')\n",
-                encoding="utf-8",
-            )
+            (self.project / "pytest.py").write_text((ROOT / "tests/fixtures/python/pytest.py").read_text(), encoding="utf-8")
             (self.project / "coverage.py").write_text(
                 "import pathlib\n"
                 "import sys\n"

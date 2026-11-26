@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-
 import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
-import type { ProcessExecution, ProcessExecutorContract } from "./tdd.ts";
+import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "./tdd.ts";
+import { assertTestResult, type TestEvidence, type TestRunBinding } from "./test-evidence.ts";
 
 export type QualityLevel = "fast" | "verify" | "full";
 export type QualityRunStatus = "pending" | "passed" | "failed" | "aborted";
@@ -24,6 +24,7 @@ export interface QualityCommandOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   allowFailure?: boolean;
+  testInventory?: { root: string; files: string[] };
 }
 
 export interface QualityPlan {
@@ -42,10 +43,7 @@ export interface QualityProfile {
   assertFullEvidence?(plan: QualityFullPlan, run: QualityRun): void | Promise<void>;
 }
 
-export interface QualityVerifyBinding {
-  runId: string;
-  fingerprint: string;
-}
+export interface QualityVerifyBinding extends TestRunBinding {}
 
 export interface QualityVerifyPlan {
   sources: string[];
@@ -71,6 +69,7 @@ export interface QualityCommandRecord {
   outputSha256: string;
   outputExcerpt: string;
   durationMs: number;
+  testEvidence?: TestEvidence;
 }
 
 export interface QualityCoverageEvidence {
@@ -435,7 +434,10 @@ export function assertQualityRunIntegrity(run: QualityRun): void {
   } else {
     assertVerifyEvidence(run);
   }
-  for (const command of run.commands) assertSuccessfulCommand(command, run.level);
+  for (const command of run.commands) {
+    assertSuccessfulCommand(command, run.level);
+    assertQualityTests(command, run);
+  }
 }
 
 function assertFastPlan(plan: QualityPlan): void {
@@ -498,12 +500,32 @@ function sameContext(left: QualityContext, right: QualityContext, level: Quality
   }
 }
 
+function testCheck(command: Pick<QualityCommand, "kind" | "tool">): boolean {
+  return command.kind === "check" && ["pytest", "pytest-coverage", "wheel-smoke"].includes(command.tool);
+}
+
+function assertQualityTests(command: QualityCommandRecord, run: QualityRun): void {
+  if (testCheck(command)) assertTestResult(command, qualityTestBinding(run), undefined, "green", run.tests);
+}
+
+function qualityTestBinding(run: QualityRun): TestRunBinding {
+  return {
+    projectId: run.projectId,
+    taskId: run.taskId,
+    approvalRevisionId: run.approvalRevisionId,
+    runId: run.id,
+    fingerprint: run.fingerprint,
+  };
+}
+
 export class CommandJournal {
   readonly #executor: ProcessExecutorContract;
   readonly #cwd: string;
   readonly #timeoutMs: number;
   readonly #signal: AbortSignal | undefined;
   readonly #entries: QualityCommandRecord[] = [];
+  #testRun: TestRunBinding | undefined;
+  #requiredTests: readonly string[] = [];
 
   constructor(executor: ProcessExecutorContract, cwd: string, timeoutMs: number, signal?: AbortSignal) {
     this.#executor = executor;
@@ -512,17 +534,17 @@ export class CommandJournal {
     this.#signal = signal;
   }
 
+  bindTests(binding: TestRunBinding, tests: readonly string[]): void {
+    this.#testRun = binding;
+    this.#requiredTests = tests;
+  }
+
   snapshot(): QualityCommandRecord[] {
     return this.#entries.map((entry) => ({ ...entry, command: [...entry.command] }));
   }
 
   async run(command: QualityCommand, options: QualityCommandOptions = {}): Promise<ProcessExecution> {
-    const result = await this.#executor.execute(command.command, {
-      cwd: options.cwd ?? this.#cwd,
-      timeoutMs: this.#timeoutMs,
-      ...(this.#signal === undefined ? {} : { signal: this.#signal }),
-      ...(options.env === undefined ? {} : { env: options.env }),
-    });
+    const result = await this.#executor.execute(command.command, this.#executionOptions(command, options));
     this.#entries.push({
       kind: command.kind,
       tool: command.tool,
@@ -533,6 +555,7 @@ export class CommandJournal {
       outputSha256: result.outputSha256,
       outputExcerpt: result.outputExcerpt,
       durationMs: result.durationMs,
+      ...(result.testEvidence === undefined ? {} : { testEvidence: result.testEvidence }),
     });
     if (result.termination === "timeout") {
       throw new WorkflowError("QUALITY_COMMAND_TIMEOUT", `Quality command timed out: ${command.tool}`);
@@ -547,7 +570,25 @@ export class CommandJournal {
         exitCode: result.exitCode,
       });
     }
+    this.#assertTests(command, result);
     return result;
+  }
+  #executionOptions(command: QualityCommand, options: QualityCommandOptions): ProcessExecutionOptions {
+    return {
+      cwd: options.cwd ?? this.#cwd,
+      timeoutMs: this.#timeoutMs,
+      ...(this.#testRun === undefined ? {} : { testRun: this.#testRun }),
+      originalCommand: command.command,
+      ...(options.testInventory === undefined ? {} : { testInventory: options.testInventory }),
+      ...(this.#signal === undefined ? {} : { signal: this.#signal }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+    };
+  }
+
+  #assertTests(command: QualityCommand, result: ProcessExecution): void {
+    if (!testCheck(command)) return;
+    if (!this.#testRun) throw new WorkflowError("INVALID_TEST_EVIDENCE", "Quality test binding is required");
+    assertTestResult(result, this.#testRun, undefined, "green", this.#requiredTests);
   }
 }
 
@@ -607,6 +648,7 @@ export class QualityService {
       assertFastPlan(plan);
       this.#options.profile.assertFastPlan(plan);
       run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
+      journal.bindTests(qualityTestBinding(run), plan.tests);
       for (const command of plan.commands) {
         await journal.run(command);
         this.#options.profile.assertFastEvidence(plan, journal.snapshot());
@@ -737,7 +779,7 @@ export class QualityService {
     this.#options.repository.reserve(run, this.#options.ownerAlive);
     let plan: QualityVerifyPlan | QualityFullPlan | undefined;
     try {
-      plan = await preparePlan.call(this.#options.profile, { runId: run.id, fingerprint: before });
+      plan = await preparePlan.call(this.#options.profile, qualityTestBinding(run));
       if (plan.sources.length === 0 || plan.tests.length === 0) {
         invalidQuality(
           "INVALID_QUALITY_PLAN",
@@ -745,6 +787,7 @@ export class QualityService {
         );
       }
       run = { ...run, sources: [...plan.sources], tests: [...plan.tests] };
+      journal.bindTests(qualityTestBinding(run), plan.tests);
       const result =
         level === "full"
           ? await (plan as unknown as QualityFullPlan).executeFull(journal)
@@ -859,8 +902,7 @@ export class QualityService {
       );
     }
     const plan = await preparePlan.call(this.#options.profile, {
-      runId: latest.id,
-      fingerprint: latest.fingerprint,
+      ...qualityTestBinding(latest),
     });
     if (!sameStrings(plan.sources, latest.sources) || !sameStrings(plan.tests, latest.tests)) {
       invalidQuality(

@@ -141,8 +141,10 @@ required; use `/env prepare` to prepare it explicitly.
 They are argument arrays, not shell scripts. The RED test ID and reason are
 required. The validation checks the structure and supported command shapes;
 it does not run tests, prove the intended regression scope, verify the RED
-failure, or judge the meaning of requirements. Evidence enforcement and
-independent Design Review are separate workflow increments.
+failure, or judge the meaning of requirements. TDD validates structured test evidence against
+the approved expectation: reason is a case-sensitive literal assertion-message substring,
+and both approved commands must execute the exact test ID. See [the evidence contract](structured-test-evidence.md).
+Independent Design Review remains a separate workflow increment.
 
 The same validator gates readiness hints and `/approve` (including
 `--replace`), and runs again before publication. Errors identify the missing

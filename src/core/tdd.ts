@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
-
 import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
+import { assertTestResult, type ExpectedRed, type TestEvidence, type TestRunBinding } from "./test-evidence.ts";
 
 const CYCLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const STAGES = ["red", "green", "refactor"] as const;
@@ -22,6 +21,8 @@ export interface ProcessExecution {
   outputExcerpt: string;
   termination: ProcessTermination;
   durationMs: number;
+  testEvidence?: TestEvidence;
+  testEvidenceFailure?: string;
 }
 
 export interface ProcessExecutionOptions {
@@ -29,6 +30,9 @@ export interface ProcessExecutionOptions {
   timeoutMs: number;
   signal?: AbortSignal | undefined;
   env?: NodeJS.ProcessEnv;
+  testRun?: TestRunBinding;
+  originalCommand?: string[];
+  testInventory?: { root: string; files: string[] };
 }
 
 export interface ProcessExecutorContract {
@@ -44,6 +48,7 @@ export interface TddOperation {
   stage: TddStage;
   scope: TddScope;
   expectedFailure: string | null;
+  expectedTestId?: string;
   command: string[];
   ownerId: string;
   ownerPid: number;
@@ -85,6 +90,7 @@ export interface TDDServiceOptions {
   resolveCommand: (command: readonly string[]) => Promise<string[]>;
   activeContext: () => { taskId: string; approvalRevisionId: string | null };
   fingerprint: () => Promise<string>;
+  approvedCycle: (cycleId: string) => { feature: string[]; regression: string[]; expectedRed: ExpectedRed };
   operationId?: () => string;
   now?: () => string;
   ownerId?: string;
@@ -101,7 +107,7 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
-function validateRequest(request: TddRequest): string | null {
+function validateRequest(request: TddRequest): void {
   if (!CYCLE_ID.test(request.cycleId)) {
     throw new WorkflowError("INVALID_TDD_CYCLE", "Cycle ID must be 1-64 safe ASCII characters");
   }
@@ -112,101 +118,94 @@ function validateRequest(request: TddRequest): string | null {
     throw new WorkflowError("INVALID_TDD_SCOPE", "Scope must be feature or regression");
   }
   if (request.command.length === 0) throw new WorkflowError("EMPTY_TDD_COMMAND", "A test command is required");
-  const expectedFailure = request.expectedFailure?.trim() || null;
-  if (request.stage === "red" && (expectedFailure === null || expectedFailure.length > 500)) {
-    throw new WorkflowError("RED_EXPECTATION_REQUIRED", "RED requires an expected failure in 1-500 characters");
-  }
-  return expectedFailure;
-}
-
-function testRunner(command: readonly string[]): "pytest" | "unittest" | undefined {
-  const executable = basename(command[0] ?? "");
-  if (executable === "pytest" || executable === "py.test") return "pytest";
-  if (executable === "python" || executable === "python3") {
-    return command[1] === "-m" && (command[2] === "pytest" || command[2] === "unittest") ? command[2] : undefined;
-  }
-  if (command[1] !== "run" || command[2] !== "--locked") return undefined;
-  if (command[3] === "pytest") return "pytest";
-  return command[3] === "python" && command[4] === "-m" && (command[5] === "pytest" || command[5] === "unittest")
-    ? command[5]
-    : undefined;
-}
-
-function unittestHasOnlyTestFailures(result: ProcessExecution): boolean {
-  const summaries = [...`${result.stdout}\n${result.stderr}`.matchAll(/FAILED\s*\(([^)]*)\)/gu)];
-  const summary = summaries.at(-1)?.[1];
-  if (summary === undefined) return false;
-  const failures = Number(/(?:^|,\s*)failures=(\d+)/u.exec(summary)?.[1] ?? 0);
-  const errors = Number(/(?:^|,\s*)errors=(\d+)/u.exec(summary)?.[1] ?? 0);
-  return failures > 0 && errors === 0;
-}
-
-function assertExpectedResult(stage: TddStage, command: readonly string[], result: ProcessExecution): void {
-  if (result.termination !== "exit") {
+  if (request.expectedFailure !== undefined) {
     throw new WorkflowError(
-      `TDD_${stage.toUpperCase()}_UNTRUSTWORTHY_RESULT`,
-      `Test execution ended by ${result.termination}`,
-      {
-        termination: result.termination,
-        exitCode: result.exitCode,
-        signal: result.signal,
-      },
-    );
-  }
-  const expected = stage === "red" ? 1 : 0;
-  if (result.exitCode !== expected) {
-    throw new WorkflowError(
-      `TDD_${stage.toUpperCase()}_UNEXPECTED_EXIT`,
-      `Expected exit ${expected}, got ${result.exitCode}`,
-      {
-        expected,
-        actual: result.exitCode,
-      },
-    );
-  }
-  if (stage === "red" && testRunner(command) === "unittest" && !unittestHasOnlyTestFailures(result)) {
-    throw new WorkflowError(
-      "TDD_RED_RUNNER_ERROR",
-      "unittest RED requires assertion failures without discovery, import, or runner errors",
-      { exitCode: result.exitCode },
+      "TDD_EXPECTATION_OVERRIDE",
+      "Use expectedRed from the approved Plan; --expect is not allowed",
     );
   }
 }
 
 export function assertTddOperationIntegrity(operation: TddOperation): void {
-  if (operation.command.length === 0 || operation.fingerprintBefore.length === 0) {
+  assertOperationProvenance(operation);
+  if (operation.status === "pending") {
+    if (operation.completedAt !== null)
+      throw new WorkflowError("INVALID_TDD_EVIDENCE", "Pending TDD operation has a completion time", {
+        operationId: operation.id,
+      });
+    return;
+  }
+  if (operation.completedAt === null)
+    throw new WorkflowError("INVALID_TDD_EVIDENCE", "Finished TDD operation has no completion time", {
+      operationId: operation.id,
+    });
+  if (operation.status === "completed") assertCompletedOperation(operation);
+}
+
+function assertOperationProvenance(operation: TddOperation): void {
+  if (
+    !Array.isArray(operation.command) ||
+    !operation.command.length ||
+    typeof operation.fingerprintBefore !== "string" ||
+    !operation.fingerprintBefore.length
+  ) {
     throw new WorkflowError("INVALID_TDD_EVIDENCE", "TDD operation is missing required provenance", {
       operationId: operation.id,
     });
   }
-  if (operation.status === "pending") {
-    if (operation.completedAt !== null) {
-      throw new WorkflowError("INVALID_TDD_EVIDENCE", "Pending TDD operation has a completion time", {
-        operationId: operation.id,
-      });
-    }
-    return;
+}
+
+function assertCompletedOperation(operation: TddOperation): void {
+  try {
+    if (
+      !operation.result ||
+      operation.fingerprintAfter !== operation.fingerprintBefore ||
+      !operation.expectedTestId ||
+      !operation.expectedFailure ||
+      !/^[0-9a-f]{64}$/u.test(operation.result.outputSha256)
+    )
+      throw new Error("Missing or changed provenance");
+    assertTestResult(
+      operation.result,
+      tddBinding(operation),
+      { testId: operation.expectedTestId, reason: operation.expectedFailure },
+      operation.stage,
+    );
+  } catch (error) {
+    throw new WorkflowError(
+      "INVALID_TDD_EVIDENCE",
+      "Stored structured test evidence is invalid",
+      { operationId: operation.id },
+      error,
+    );
   }
-  if (operation.completedAt === null) {
-    throw new WorkflowError("INVALID_TDD_EVIDENCE", "Finished TDD operation has no completion time", {
-      operationId: operation.id,
-    });
-  }
-  if (operation.status === "aborted") return;
-  const expectedExit = operation.stage === "red" ? 1 : 0;
+}
+
+export function assertTddApproval(
+  operation: TddOperation,
+  cycle: { feature: string[]; regression: string[]; expectedRed: ExpectedRed } | undefined,
+): void {
+  if (operation.status !== "completed") return;
   if (
-    operation.result === undefined ||
-    operation.result.termination !== "exit" ||
-    operation.result.exitCode !== expectedExit ||
-    operation.fingerprintAfter === null ||
-    !/^[0-9a-f]{64}$/u.test(operation.result.outputSha256) ||
-    (operation.stage === "red" && operation.expectedFailure === null)
+    !cycle ||
+    operation.expectedTestId !== cycle.expectedRed.testId ||
+    operation.expectedFailure !== cycle.expectedRed.reason ||
+    JSON.stringify(operation.result?.testEvidence?.originalCommand) !== JSON.stringify(cycle[operation.scope])
   ) {
-    throw new WorkflowError("INVALID_TDD_EVIDENCE", "Completed TDD evidence fields are inconsistent", {
-      operationId: operation.id,
-      stage: operation.stage,
-    });
+    throw new WorkflowError("INVALID_TDD_EVIDENCE", "Stored TDD expectation differs from the approved Plan");
   }
+}
+
+function tddBinding(operation: TddOperation): TestRunBinding {
+  return {
+    projectId: operation.projectId,
+    taskId: operation.taskId,
+    approvalRevisionId: operation.approvalRevisionId,
+    runId: operation.id,
+    fingerprint: operation.fingerprintBefore,
+    cycleId: operation.cycleId,
+    stage: operation.stage,
+  };
 }
 
 export class TDDService {
@@ -225,12 +224,16 @@ export class TDDService {
   }
 
   async record(request: TddRequest): Promise<TddOperation> {
-    const expectedFailure = validateRequest(request);
+    validateRequest(request);
     const context = this.#options.activeContext();
     if (context.approvalRevisionId === null) {
       throw new WorkflowError("NO_APPROVAL", "The active task has no approved baseline");
     }
     const command = await this.#options.resolveCommand(request.command);
+    const cycle = this.#options.approvedCycle(request.cycleId);
+    if (JSON.stringify(cycle[request.scope]) !== JSON.stringify(request.command)) {
+      throw new WorkflowError("TDD_COMMAND_MISMATCH", "Use the approved cycle command for this scope");
+    }
     const operation: TddOperation = {
       id: this.#options.operationId(),
       projectId: this.#options.project.id,
@@ -239,7 +242,8 @@ export class TDDService {
       cycleId: request.cycleId,
       stage: request.stage,
       scope: request.scope,
-      expectedFailure,
+      expectedFailure: cycle.expectedRed.reason,
+      expectedTestId: cycle.expectedRed.testId,
       command,
       ownerId: this.#options.ownerId,
       ownerPid: this.#options.ownerPid,
@@ -257,16 +261,11 @@ export class TDDService {
         cwd: this.#options.project.root,
         timeoutMs: request.timeoutMs ?? 120_000,
         signal: request.signal,
+        testRun: tddBinding(operation),
+        originalCommand: request.command,
       });
       fingerprintAfter = await this.#options.fingerprint();
-      assertExpectedResult(request.stage, request.command, result);
-      const current = this.#options.activeContext();
-      if (current.taskId !== context.taskId) {
-        throw new WorkflowError("TDD_TASK_CHANGED", "The active task changed while tests were running");
-      }
-      if (current.approvalRevisionId !== context.approvalRevisionId) {
-        throw new WorkflowError("TDD_APPROVAL_CHANGED", "The Approval Revision changed while tests were running");
-      }
+      this.#assertRun(operation, result, fingerprintAfter, cycle.expectedRed);
       const completedAt = this.#options.now();
       this.#options.repository.complete(operation.id, result, fingerprintAfter, completedAt);
       return { ...operation, status: "completed", result, fingerprintAfter, completedAt };
@@ -283,12 +282,36 @@ export class TDDService {
     }
   }
 
+  #assertRun(operation: TddOperation, result: ProcessExecution, fingerprintAfter: string, expected: ExpectedRed): void {
+    if (result.termination !== "exit")
+      throw new WorkflowError(
+        `TDD_${operation.stage.toUpperCase()}_UNTRUSTWORTHY_RESULT`,
+        `Test execution ended by ${result.termination}`,
+        { termination: result.termination },
+      );
+    const current = this.#options.activeContext();
+    if (current.taskId !== operation.taskId) {
+      throw new WorkflowError("TDD_TASK_CHANGED", "The active task changed while tests were running");
+    }
+    if (current.approvalRevisionId !== operation.approvalRevisionId) {
+      throw new WorkflowError("TDD_APPROVAL_CHANGED", "The Approval Revision changed while tests were running");
+    }
+    if (fingerprintAfter !== operation.fingerprintBefore) {
+      throw new WorkflowError("TDD_FINGERPRINT_CHANGED", "The worktree changed while tests were running");
+    }
+    assertTestResult(result, tddBinding(operation), expected, operation.stage);
+  }
+
   evidence(): TddEvidenceView {
     const context = this.#options.activeContext();
     if (context.approvalRevisionId === null)
       throw new WorkflowError("NO_APPROVAL", "The active task has no approved baseline");
     const operations = this.#options.repository.history(context.taskId, context.approvalRevisionId);
-    for (const operation of operations) assertTddOperationIntegrity(operation);
+    for (const operation of operations) {
+      assertTddOperationIntegrity(operation);
+      if (operation.status !== "completed") continue;
+      assertTddApproval(operation, this.#options.approvedCycle(operation.cycleId));
+    }
     return {
       completed: operations.filter((operation) => operation.status === "completed"),
       audit: operations.filter((operation) => operation.status !== "completed"),

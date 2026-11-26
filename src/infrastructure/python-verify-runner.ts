@@ -212,7 +212,8 @@ print(${JSON.stringify(TOOLCHAIN_MARKER)} + json.dumps({'schema': 1, 'purelib': 
 `.trim();
 
 const WHEEL_SMOKE = `
-import os, pathlib, sys
+# AGENTIC_WHEEL_TEST_BRIDGE_V1
+import os, pathlib, runpy, sys
 site = pathlib.Path(sys.argv[1]).resolve()
 tests = pathlib.Path(sys.argv[2]).resolve()
 source = pathlib.Path(sys.argv[3]).resolve()
@@ -228,9 +229,12 @@ for entry in sys.path:
 sys.path[:] = [str(site), *kept, str(toolsite)]
 if any((resolved := pathlib.Path(entry).resolve()) == source or source in resolved.parents for entry in sys.path if entry):
     raise RuntimeError('source project leaked into isolated sys.path')
-import pytest
 os.chdir(tests)
-raise SystemExit(pytest.main(['-q', str(tests), '-c', '/dev/null']))
+bridge = runpy.run_path(sys.argv[5])
+report = bridge['Report']('pytest', sys.argv[7])
+code = bridge['run_pytest'](report, ['-q', str(tests), '-c', '/dev/null'])
+bridge['write_report'](report, sys.argv[6], code)
+raise SystemExit(code)
 `.trim();
 
 interface PythonVerifyRunnerOptions {
@@ -603,6 +607,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
   }
 
   async #execute(journal: CommandJournal, full: boolean): Promise<QualityVerifyEvidence | QualityFullEvidence> {
+    journal.bindTests(this.#options.binding, this.tests);
     await this.#probeTools(journal, full);
     await this.#staticChecks(journal);
     const coverage = await this.#coverageChecks(journal);
@@ -1033,7 +1038,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
           this.#options.root,
           toolsite,
         ]),
-        { cwd: scratch, env: this.#isolatedEnvironment() },
+        { cwd: scratch, env: this.#isolatedEnvironment(), testInventory: { root: copiedTests, files: this.tests } },
       );
       this.#wheel = {
         applicable: true,

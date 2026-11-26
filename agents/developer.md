@@ -241,3 +241,13 @@ RED считается свидетельством только при опис
 - Какие проблемы остались.
 
 Общайся на русском языке.
+
+## Structured Python test evidence
+
+The approved agentic-plan is authoritative. expectedRed.testId is the exact framework
+ID (including parametrization). expectedRed.reason is a nonempty, case-sensitive literal
+substring of the actual assertion message, not a prose explanation or regex. Both
+feature and regression commands must execute that test. RED requires its sole call-phase
+AssertionError; import, discovery, fixture and runner errors do not count. GREEN and
+REFACTOR must pass that test. Use the approved cycle/command with /tdd; do not use --expect.
+Skipped and expected-failure tests cannot replace mandatory execution.

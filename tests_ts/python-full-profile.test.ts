@@ -4,11 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-
 import { WorkflowError } from "../src/core/errors.ts";
 import { CommandJournal, type QualityRepository, type QualityRun, QualityService } from "../src/core/quality.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonQualityProfile } from "../src/infrastructure/python-quality-profile.ts";
+import { structuredPythonExecutor } from "../src/infrastructure/python-test-evidence.ts";
 
 const PYTHON = "/usr/bin/python3";
 
@@ -31,8 +31,7 @@ function project(mutatorBody: string) {
   writeFileSync(join(root, "mypy.py"), "import sys\nif '--version' in sys.argv: print('mypy 1.0.0')\n");
   writeFileSync(
     join(root, "pytest.py"),
-    "import os,pathlib,sys\nif '--version' in sys.argv: print('pytest 1.0.0')\n" +
-      "elif os.environ.get('COVERAGE_FILE'): pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')\n",
+    readFileSync(new URL("../tests/fixtures/python/pytest.py", import.meta.url), "utf8"),
   );
   const sources = ["app.py", "coverage.py", "mypy.py", "pytest.py", "ruff.py"];
   const lcov = sources.map((name) => `SF:${join(root, name)}\nDA:1,1\nend_of_record\n`).join("");
@@ -95,8 +94,14 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
   rmSync(join(fixture.root, "deleted.dat"));
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-private", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), fixture.root, 10_000);
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-private",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000);
 
   const result = await plan.executeFull(journal);
 
@@ -161,10 +166,16 @@ test("FULL rejects exit-zero output without trustworthy mutation totals", async 
   context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-invalid", fingerprint: "f".repeat(64) });
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-invalid",
+    fingerprint: "f".repeat(64),
+  });
 
   await assert.rejects(
-    plan.executeFull(new CommandJournal(new ProcessExecutor(), fixture.root, 10_000)),
+    plan.executeFull(new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000)),
     (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_MUTATION_OUTPUT",
   );
 });
@@ -178,8 +189,14 @@ test("FULL rejects surviving mutants and zero executed mutations", async (contex
     context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
     const profile = new PythonQualityProfile(fixture.root, fixture.options);
     assert.ok(profile.prepareFull);
-    const plan = await profile.prepareFull({ runId: `full-${name}`, fingerprint: "f".repeat(64) });
-    const journal = new CommandJournal(new ProcessExecutor(), fixture.root, 10_000);
+    const plan = await profile.prepareFull({
+      projectId: "0123456789abcdef0123",
+      taskId: "full-task",
+      approvalRevisionId: "revision-1",
+      runId: `full-${name}`,
+      fingerprint: "f".repeat(64),
+    });
+    const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000);
     await assert.rejects(
       plan.executeFull(journal),
       (error: unknown) => error instanceof WorkflowError && error.code === code,
@@ -204,9 +221,15 @@ test("FULL reports an actual Mutator execution error separately from malformed o
   context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-error", fingerprint: "f".repeat(64) });
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-error",
+    fingerprint: "f".repeat(64),
+  });
 
-  const journal = new CommandJournal(new ProcessExecutor(), fixture.root, 10_000);
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000);
   await assert.rejects(
     plan.executeFull(journal),
     (error: unknown) => error instanceof WorkflowError && error.code === "MUTATION_RUN_FAILED",
@@ -242,7 +265,7 @@ test("a failed FULL stores structured Mutation audit evidence without granting r
     project: { id: "0123456789abcdef0123", root: fixture.root },
     repository,
     profile: new PythonQualityProfile(fixture.root, fixture.options),
-    executor: new ProcessExecutor(),
+    executor: structuredPythonExecutor(new ProcessExecutor()),
     activeContext: () => ({
       taskId: "task-1",
       approvalRevisionId: "approval-1",
@@ -284,10 +307,16 @@ test("FULL refuses Mutation when live sources differ from the Coverage snapshot"
   );
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-source-change", fingerprint: "f".repeat(64) });
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-source-change",
+    fingerprint: "f".repeat(64),
+  });
 
   await assert.rejects(
-    plan.executeFull(new CommandJournal(new ProcessExecutor(), fixture.root, 10_000)),
+    plan.executeFull(new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000)),
     (error: unknown) => error instanceof WorkflowError && error.code === "MUTATION_SOURCE_CHANGED",
   );
 });
@@ -297,8 +326,18 @@ test("FULL mutation timeout is journaled and removes the private workspace", asy
   context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-timeout", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor({ killGraceMs: 10 }), fixture.root, 500);
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-timeout",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(
+    structuredPythonExecutor(new ProcessExecutor({ killGraceMs: 10 })),
+    fixture.root,
+    500,
+  );
 
   await assert.rejects(
     plan.executeFull(journal),
@@ -330,9 +369,20 @@ test("FULL mutation cancellation terminates Mutator and removes the private work
   );
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
-  const plan = await profile.prepareFull({ runId: "full-cancel", fingerprint: "f".repeat(64) });
+  const plan = await profile.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-cancel",
+    fingerprint: "f".repeat(64),
+  });
   const controller = new AbortController();
-  const journal = new CommandJournal(new ProcessExecutor({ killGraceMs: 10 }), fixture.root, 10_000, controller.signal);
+  const journal = new CommandJournal(
+    structuredPythonExecutor(new ProcessExecutor({ killGraceMs: 10 })),
+    fixture.root,
+    10_000,
+    controller.signal,
+  );
   const pending = plan.executeFull(journal);
   await waitFor(marker);
   controller.abort();
@@ -364,7 +414,13 @@ test("FULL fails before execution when the trusted Mutator executable is missing
   assert.ok(profile.prepareFull);
 
   await assert.rejects(
-    profile.prepareFull({ runId: "full-missing", fingerprint: "f".repeat(64) }),
+    profile.prepareFull({
+      projectId: "0123456789abcdef0123",
+      taskId: "full-task",
+      approvalRevisionId: "revision-1",
+      runId: "full-missing",
+      fingerprint: "f".repeat(64),
+    }),
     (error: unknown) => error instanceof WorkflowError && error.code === "MISSING_QUALITY_TOOL",
   );
 });
@@ -381,10 +437,22 @@ test("concurrent FULL runs keep source, Coverage, and Mutation workspaces separa
   const profileB = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profileA.prepareFull);
   assert.ok(profileB.prepareFull);
-  const planA = await profileA.prepareFull({ runId: "full-a", fingerprint: "a".repeat(64) });
-  const planB = await profileB.prepareFull({ runId: "full-b", fingerprint: "b".repeat(64) });
-  const journalA = new CommandJournal(new ProcessExecutor(), fixture.root, 10_000);
-  const journalB = new CommandJournal(new ProcessExecutor(), fixture.root, 10_000);
+  const planA = await profileA.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-a",
+    fingerprint: "a".repeat(64),
+  });
+  const planB = await profileB.prepareFull({
+    projectId: "0123456789abcdef0123",
+    taskId: "full-task",
+    approvalRevisionId: "revision-1",
+    runId: "full-b",
+    fingerprint: "b".repeat(64),
+  });
+  const journalA = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000);
+  const journalB = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), fixture.root, 10_000);
 
   const [resultA, resultB] = await Promise.all([planA.executeFull(journalA), planB.executeFull(journalB)]);
 
@@ -401,4 +469,59 @@ test("concurrent FULL runs keep source, Coverage, and Mutation workspaces separa
   assert.throws(() => readFileSync(scratchA), /ENOENT/u);
   assert.throws(() => readFileSync(scratchB), /ENOENT/u);
   assert.equal(readFileSync(join(fixture.root, "app.py"), "utf8"), "def value():\n    return 1\n");
+});
+
+test("native FAST VERIFY FULL persist real pytest hook evidence through the same mechanism", async (context) => {
+  const fixture = project("print('Total sample 2 0 0 2 100.0%')");
+  context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  const prepared = process.env.AGENTIC_EVIDENCE_PYTHON ?? PYTHON;
+  execFileSync(prepared, ["-m", "venv", "--without-pip", join(fixture.root, ".venv")]);
+  const python = join(fixture.root, ".venv/bin/python");
+  const site = execFileSync(python, ["-c", "import site; print(site.getsitepackages()[0])"], {
+    encoding: "utf8",
+  }).trim();
+  const preparedSite = execFileSync(prepared, ["-c", "import site; print(site.getsitepackages()[0])"], {
+    encoding: "utf8",
+  }).trim();
+  writeFileSync(join(site, "prepared-test-tools.pth"), `${preparedSite}\n`);
+  rmSync(join(fixture.root, "pytest.py"));
+  rmSync(join(fixture.root, "coverage.py"));
+  const runs: QualityRun[] = [];
+  const repository: QualityRepository = {
+    reserve(run) {
+      runs.push(run);
+    },
+    finish(run) {
+      const index = runs.findIndex((item) => item.id === run.id);
+      runs[index] = structuredClone(run);
+    },
+    latest(projectId, level) {
+      return runs.findLast((run) => run.projectId === projectId && run.level === level);
+    },
+  };
+  let sequence = 0;
+  const service = new QualityService({
+    project: { id: "real-pytest", root: fixture.root },
+    repository,
+    profile: new PythonQualityProfile(fixture.root, fixture.options),
+    executor: structuredPythonExecutor(new ProcessExecutor()),
+    activeContext: () => ({
+      taskId: "task",
+      approvalRevisionId: "revision",
+      specSha256: "a".repeat(64),
+      planSha256: "b".repeat(64),
+    }),
+    fingerprint: async () => "f".repeat(64),
+    runId: () => `real-${++sequence}`,
+  });
+  for (const level of ["Fast", "Verify", "Full"] as const) {
+    const result = await service[`run${level}`]();
+    assert.equal(result.status, "passed");
+    const evidence = result.commands.find(
+      (step) => step.tool === (level === "Fast" ? "pytest" : "pytest-coverage") && step.kind === "check",
+    )?.testEvidence;
+    assert.equal(evidence?.report.framework, "pytest");
+    assert.equal(evidence?.report.tests[0]?.status, "passed");
+    await service[`ready${level}`]();
+  }
 });

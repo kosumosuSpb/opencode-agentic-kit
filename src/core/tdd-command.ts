@@ -58,13 +58,12 @@ export function parseTddCommand(input: string): TddRequest {
   if (separator < 0 || separator === words.length - 1) {
     throw new WorkflowError(
       "TDD_USAGE",
-      "/tdd --cycle <id> --stage <red|green|refactor> --scope <feature|regression> [--expect <text>] -- <test command>",
+      "/tdd --cycle <id> --stage <red|green|refactor> --scope <feature|regression> -- <test command>",
     );
   }
   let cycleId: string | undefined;
   let stage: TddStage | undefined;
   let scope: TddScope = "feature";
-  let expectedFailure: string | undefined;
   let timeoutMs: number | undefined;
   for (let index = 0; index < separator; index += 2) {
     const option = words[index];
@@ -73,7 +72,8 @@ export function parseTddCommand(input: string): TddRequest {
     else if (option === "--stage" && ["red", "green", "refactor"].includes(optionValue))
       stage = optionValue as TddStage;
     else if (option === "--scope" && ["feature", "regression"].includes(optionValue)) scope = optionValue as TddScope;
-    else if (option === "--expect") expectedFailure = optionValue;
+    else if (option === "--expect")
+      throw new WorkflowError("TDD_EXPECTATION_OVERRIDE", "RED expectation comes from the approved Plan");
     else if (option === "--timeout-ms" && /^[1-9][0-9]{0,5}$/u.test(optionValue)) {
       timeoutMs = Number(optionValue);
       if (timeoutMs > 600_000) throw new WorkflowError("TDD_USAGE", "--timeout-ms cannot exceed 600000");
@@ -87,7 +87,6 @@ export function parseTddCommand(input: string): TddRequest {
     stage,
     scope,
     command: words.slice(separator + 1),
-    ...(expectedFailure === undefined ? {} : { expectedFailure }),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
   };
 }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-
 import { WorkflowError } from "../src/core/errors.ts";
 import {
   type QualityContext,
@@ -12,6 +11,7 @@ import {
   type QualityVerifyEvidence,
 } from "../src/core/quality.ts";
 import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "../src/core/tdd.ts";
+import { observedResult } from "../tests/fixtures/foundation-runtime/test-evidence-fixture.ts";
 
 const CONTEXT: QualityContext = {
   taskId: "verify-task",
@@ -80,8 +80,8 @@ class Repository implements QualityRepository {
 }
 
 class Executor implements ProcessExecutorContract {
-  async execute(command: readonly string[], _options: ProcessExecutionOptions): Promise<ProcessExecution> {
-    return {
+  async execute(command: readonly string[], options: ProcessExecutionOptions): Promise<ProcessExecution> {
+    const result: ProcessExecution = {
       command: [...command],
       exitCode: 0,
       signal: null,
@@ -92,6 +92,7 @@ class Executor implements ProcessExecutorContract {
       termination: "exit",
       durationMs: 1,
     };
+    return options.testRun ? observedResult(result, options.testRun, options.cwd, ["tests/test_example.py"]) : result;
   }
 }
 

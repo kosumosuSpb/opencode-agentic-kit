@@ -6,7 +6,7 @@ import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { QualityRun } from "./quality.ts";
 import { type ReviewResult, validateReviewResult } from "./review-result.ts";
-import type { TddEvidenceView } from "./tdd.ts";
+import { assertTddOperationIntegrity, type TddEvidenceView } from "./tdd.ts";
 
 export type ReviewLevel = "verify" | "full";
 export type ReviewStatus = "pending" | "passed" | "rejected" | "exception" | "aborted";
@@ -100,6 +100,10 @@ function stale(): never {
 
 function assertBinding(expected: ReviewBinding, current: ReviewBinding): void {
   if (Object.entries(current).some(([key, value]) => expected[key as keyof ReviewBinding] !== value)) stale();
+}
+
+function assertReviewTdd(tdd: TddEvidenceView): void {
+  for (const operation of [...tdd.completed, ...tdd.audit]) assertTddOperationIntegrity(operation);
 }
 
 export class ReviewService {
@@ -278,6 +282,7 @@ export class ReviewService {
       )
     )
       stale();
+    assertReviewTdd(tdd);
     const pending = tdd.audit.find((operation) => operation.status === "pending");
     if (pending !== undefined) {
       throw new WorkflowError("REVIEW_TDD_PENDING", "Finish or recover the pending TDD operation before Review", {

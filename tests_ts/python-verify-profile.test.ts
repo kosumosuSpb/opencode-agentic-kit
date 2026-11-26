@@ -10,6 +10,7 @@ import { WorkflowError } from "../src/core/errors.ts";
 import { CommandJournal, type QualityRun, type QualityVerifyEvidence } from "../src/core/quality.ts";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
 import { PythonQualityProfile } from "../src/infrastructure/python-quality-profile.ts";
+import { structuredPythonExecutor } from "../src/infrastructure/python-test-evidence.ts";
 
 const PYTHON = "/usr/bin/python3";
 const runFile = promisify(execFile);
@@ -87,11 +88,7 @@ function project(): string {
   writeFileSync(join(root, "mypy.py"), "import sys\nif '--version' in sys.argv: print('mypy 1.0.0')\n");
   writeFileSync(
     join(root, "pytest.py"),
-    `${[
-      "import os, pathlib, sys",
-      "if '--version' in sys.argv: print('pytest 1.0.0')",
-      "elif os.environ.get('COVERAGE_FILE'): pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')",
-    ].join("\n")}\n`,
+    readFileSync(new URL("../tests/fixtures/python/pytest.py", import.meta.url), "utf8"),
   );
   const lcov = ["app.py", "coverage.py", "mypy.py", "pytest.py", "ruff.py"]
     .map((name) => `SF:${join(root, name)}\nDA:1,1\nend_of_record\n`)
@@ -121,7 +118,7 @@ async function wheelProject(failingSmoke = false): Promise<string> {
   writeFileSync(join(root, "samplepkg", "__init__.py"), "VALUE = 1\n");
   writeFileSync(
     join(root, "tests", "test_public.py"),
-    `from samplepkg import VALUE\ndef test_value():\n    assert VALUE == ${failingSmoke ? 2 : 1}\n`,
+    `import samplepkg\nfrom samplepkg import VALUE\ndef test_value():\n    assert VALUE == (2 if ${failingSmoke ? "True" : "False"} and "/site/" in samplepkg.__file__ else 1)\n`,
   );
   writeFileSync(
     join(root, "pyproject.toml"),
@@ -142,22 +139,7 @@ async function wheelProject(failingSmoke = false): Promise<string> {
   );
   writeFileSync(
     join(site, "pytest.py"),
-    `${[
-      "import os, pathlib, runpy, sys, traceback",
-      "if '--version' in sys.argv: print('pytest 1.0.0')",
-      "elif os.environ.get('COVERAGE_FILE'): pathlib.Path(os.environ['COVERAGE_FILE']).write_text('fresh')",
-      "def main(args):",
-      "    try:",
-      "        root = pathlib.Path(args[1])",
-      "        for path in sorted(root.rglob('test_*.py')):",
-      "            values = runpy.run_path(path)",
-      "            for name, value in values.items():",
-      "                if name.startswith('test_') and callable(value): value()",
-      "        return 0",
-      "    except Exception:",
-      "        traceback.print_exc()",
-      "        return 1",
-    ].join("\n")}\n`,
+    readFileSync(new URL("../tests/fixtures/python/pytest.py", import.meta.url), "utf8"),
   );
   const pytestMetadata = join(site, "pytest-1.0.0.dist-info");
   mkdirSync(pytestMetadata);
@@ -180,8 +162,14 @@ test("VERIFY generates fresh strict LCOV and runs prepared Crapper/Dryer executa
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-1", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-1",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000);
 
   const result = await plan.execute(journal);
 
@@ -230,8 +218,14 @@ test("VERIFY receipt rejects substituted argv and an unstructured Python probe",
   assert.ok(profile.prepareVerify);
   assert.ok(profile.assertVerifyEvidence);
   const fingerprint = "f".repeat(64);
-  const plan = await profile.prepareVerify({ runId: "receipt-integrity", fingerprint });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "receipt-integrity",
+    fingerprint,
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000);
   const result = await plan.execute(journal);
   const run = receipt("receipt-integrity", fingerprint, plan, journal, result);
   await profile.assertVerifyEvidence(plan, run);
@@ -261,8 +255,14 @@ test("VERIFY receipt rejects missing or changed immutable LCOV", async (context)
     assert.ok(profile.assertVerifyEvidence);
     const fingerprint = "f".repeat(64);
     const id = `lcov-${corruption}`;
-    const plan = await profile.prepareVerify({ runId: id, fingerprint });
-    const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+    const plan = await profile.prepareVerify({
+      projectId: "0123456789abcdef0123",
+      taskId: "verify-task",
+      approvalRevisionId: "revision-1",
+      runId: id,
+      fingerprint,
+    });
+    const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000);
     const result = await plan.execute(journal);
     const run = receipt(id, fingerprint, plan, journal, result);
     const artifact = join(root, ...result.coverage.artifact.split("/"));
@@ -323,11 +323,23 @@ test("concurrent VERIFY runs cannot consume each other's LCOV", async (context) 
   const profileB = new PythonQualityProfile(root, { trustedPythonExecutable: PYTHON, ...tools });
   assert.ok(profileA.prepareVerify);
   assert.ok(profileB.prepareVerify);
-  const planA = await profileA.prepareVerify({ runId: runA, fingerprint: "a".repeat(64) });
-  const planB = await profileB.prepareVerify({ runId: runB, fingerprint: "b".repeat(64) });
-  const pendingA = planA.execute(new CommandJournal(new ProcessExecutor(), root, 15_000));
+  const planA = await profileA.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: runA,
+    fingerprint: "a".repeat(64),
+  });
+  const planB = await profileB.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: runB,
+    fingerprint: "b".repeat(64),
+  });
+  const pendingA = planA.execute(new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 15_000));
   await waitFor(started);
-  const pendingB = planB.execute(new CommandJournal(new ProcessExecutor(), root, 15_000));
+  const pendingB = planB.execute(new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 15_000));
   const [evidenceA, evidenceB] = await Promise.all([pendingA, pendingB]);
 
   assert.match(readFileSync(join(root, ".observed-a"), "utf8"), /DA:1,1/u);
@@ -359,10 +371,16 @@ test("Dryer duplicate output fails VERIFY even with exit zero", async (context) 
     trustedDryerExecutable: dryer,
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-2", fingerprint: "f".repeat(64) });
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-2",
+    fingerprint: "f".repeat(64),
+  });
 
   await assert.rejects(
-    plan.execute(new CommandJournal(new ProcessExecutor(), root, 10_000)),
+    plan.execute(new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000)),
     (error: unknown) => error instanceof WorkflowError && error.code === "DRYER_DUPLICATES",
   );
 });
@@ -393,8 +411,14 @@ test("empty, foreign, or incomplete LCOV is rejected before Crapper", async (con
       ...qualityTools(root),
     });
     assert.ok(profile.prepareVerify);
-    const plan = await profile.prepareVerify({ runId: `verify-${invalid}`, fingerprint: "f".repeat(64) });
-    const journal = new CommandJournal(new ProcessExecutor(), root, 10_000);
+    const plan = await profile.prepareVerify({
+      projectId: "0123456789abcdef0123",
+      taskId: "verify-task",
+      approvalRevisionId: "revision-1",
+      runId: `verify-${invalid}`,
+      fingerprint: "f".repeat(64),
+    });
+    const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000);
 
     await assert.rejects(
       plan.execute(journal),
@@ -417,8 +441,14 @@ test("applicable wheel is built, hashed, installed, provenance-checked, and smok
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-wheel", fingerprint: "f".repeat(64) });
-  const executor = new ProcessExecutor();
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-wheel",
+    fingerprint: "f".repeat(64),
+  });
+  const executor = structuredPythonExecutor(new ProcessExecutor());
   const journal = new CommandJournal(
     {
       async execute(command, options) {
@@ -427,7 +457,7 @@ test("applicable wheel is built, hashed, installed, provenance-checked, and smok
           assert.throws(() => readFileSync(join(build, "local.dat")), { code: "ENOENT" });
           assert.throws(() => readFileSync(join(build, "tests", "local.dat")), { code: "ENOENT" });
         }
-        if (command.some((argument) => argument.includes("pytest.main("))) {
+        if (command.some((argument) => argument.includes("AGENTIC_WHEEL_TEST_BRIDGE_V1"))) {
           const smoke = command.at(-3) ?? "";
           assert.equal(readFileSync(join(smoke, "tests", "fixture data.txt"), "utf8"), "42");
           assert.equal(readFileSync(join(smoke, "tests", "helper.py"), "utf8"), "VALUE = 42\n");
@@ -466,8 +496,14 @@ test("wheel smoke failure records failed wheel evidence and fails VERIFY", async
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-wheel-fail", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-wheel-fail",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 30_000);
 
   await assert.rejects(
     plan.execute(journal),
@@ -489,8 +525,14 @@ test("wheel build failure is journaled and marks wheel failed", async (context) 
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-build-fail", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-build-fail",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 30_000);
 
   await assert.rejects(plan.execute(journal), /wheel-build failed/u);
   assert.equal(plan.snapshot().wheel.status, "failed");
@@ -508,8 +550,14 @@ test("wheel import provenance rejects an origin that points at the source checko
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
-  const plan = await profile.prepareVerify({ runId: "verify-provenance-fail", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-provenance-fail",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 30_000);
 
   await assert.rejects(plan.execute(journal), /wheel-import-provenance failed/u);
   assert.equal(plan.snapshot().wheel.status, "failed");
@@ -524,8 +572,14 @@ test("wheel staging rejects inventory links before any build runs", async (conte
   writeFileSync(join(outside, "data.txt"), "outside project");
   symlinkSync(join(outside, "data.txt"), join(root, "tests", "link.txt"));
   const profile = new PythonQualityProfile(root, qualityTools(root));
-  const plan = await profile.prepareVerify({ runId: "verify-wheel-link", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "verify-wheel-link",
+    fingerprint: "f".repeat(64),
+  });
+  const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 30_000);
   await assert.rejects(plan.execute(journal), { code: "WHEEL_SMOKE_SYMLINK" });
   assert.equal(journal.snapshot().at(-1)?.tool, "wheel-applicability");
 });

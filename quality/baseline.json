@@ -7,6 +7,7 @@
     "src/core/design-plan.ts",
     "src/core/errors.ts",
     "src/core/fingerprint.ts",
+    "src/core/json.ts",
     "src/core/project.ts",
     "src/core/quality.ts",
     "src/core/review-result.ts",
@@ -14,6 +15,7 @@
     "src/core/tasks.ts",
     "src/core/tdd-command.ts",
     "src/core/tdd.ts",
+    "src/core/test-evidence.ts",
     "src/core/worktree-stat.ts",
     "src/index.ts",
     "src/infrastructure/approval-files.ts",
@@ -31,6 +33,7 @@
     "src/infrastructure/python-project-inputs.ts",
     "src/infrastructure/python-quality-profile.ts",
     "src/infrastructure/python-test-command.ts",
+    "src/infrastructure/python-test-evidence.ts",
     "src/infrastructure/python-toolchain.ts",
     "src/infrastructure/python-verify-runner.ts",
     "src/infrastructure/review-session.ts",
@@ -57,7 +60,7 @@
       21
     ],
     "src/core/tdd-command.ts export function parseTddCommand(input: string): TddRequest {": [
-      25
+      24
     ],
     "src/index.ts description: \"Inspect or explicitly prepare the Python environment: /env inspect | /env prepare\", / execute: async ({ sessionID, prompt }) => {": [
       27
@@ -117,25 +120,25 @@
     ]
   },
   "graph": {
-    "sources": 47,
-    "edges": 250
+    "sources": 50,
+    "edges": 273
   },
   "duplication": {
-    "percentage": 1.9701970197019703,
+    "percentage": 1.8482033961910123,
     "clones": 17
   },
   "coverage": {
     "lines": {
-      "covered": 3016,
-      "total": 3273
+      "covered": 3243,
+      "total": 3504
     },
     "branches": {
-      "covered": 2454,
-      "total": 2950
+      "covered": 2661,
+      "total": 3176
     },
     "functions": {
-      "covered": 600,
-      "total": 611
+      "covered": 679,
+      "total": 689
     }
   },
   "crap": {
@@ -163,17 +166,14 @@
     "src/infrastructure/approval-files.ts ApprovalFiles.rollback": [
       28.400124999999996
     ],
-    "src/core/tdd-command.ts parseTddCommand": [
-      27.8876953125
-    ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#mutationCheck": [
       27.78652708238507
     ],
+    "src/core/tdd-command.ts parseTddCommand": [
+      27.703703703703717
+    ],
     "src/core/quality.ts assertMutationEvidence": [
       26
-    ],
-    "src/core/tdd.ts testRunner": [
-      22.912000000000003
     ],
     "src/infrastructure/approval-files.ts ApprovalFiles.publish": [
       22.5
@@ -196,11 +196,11 @@
     "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertFastEvidence": [
       19.9814453125
     ],
-    "src/core/review.ts ReviewService.#context": [
-      19.13155976676385
-    ],
     "src/core/approval.ts ApprovalService.#resolveFinalization": [
       19.125
+    ],
+    "src/core/review.ts ReviewService.#context": [
+      19.106962962962964
     ],
     "src/infrastructure/opencode-review.ts checkSession": [
       18.737039819684448
@@ -210,9 +210,6 @@
     ],
     "src/infrastructure/python-environment.ts manifests": [
       18.515625
-    ],
-    "src/core/tdd.ts assertTddOperationIntegrity": [
-      17.76513427401001
     ],
     "src/core/quality.ts assertSuccessfulCommand": [
       17.732813673929375
@@ -240,9 +237,6 @@
     ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#verifyWheel": [
       15.640625
-    ],
-    "src/core/tdd.ts validateRequest": [
-      15.481481481481488
     ],
     "src/index.ts execute": [
       15.201506208019541,
@@ -303,9 +297,6 @@
     "src/infrastructure/python-environment.ts PythonEnvironment.optional": [
       12
     ],
-    "src/infrastructure/sqlite-approval-repository.ts SqliteApprovalRepository.approvalRevision": [
-      12
-    ],
     "src/infrastructure/python-toolchain.ts projectPython": [
       11.968
     ],
@@ -323,9 +314,6 @@
     ],
     "src/infrastructure/approval-files.ts ApprovalFiles.#movePreviousAside": [
       11.103515625
-    ],
-    "src/infrastructure/sqlite-tdd-repository.ts SqliteTddRepository.#map": [
-      10.6591796875
     ],
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.assertEvidence": [
       10.364132908511607

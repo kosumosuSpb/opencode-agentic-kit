@@ -11,7 +11,13 @@ import { assertScope, readJsonReport } from "./tool.mjs";
 export function prepareCoverage(root, artifact, sources) {
   const copy = join(artifact, "instrumented");
   mkdirSync(copy);
-  for (const name of ["package.json", "tests/fixtures/foundation-runtime", "tests_integration"]) {
+  for (const name of [
+    "package.json",
+    "tests/fixtures/foundation-runtime",
+    "tests/fixtures/python",
+    "tests_integration",
+    "adapters/python",
+  ]) {
     cpSync(join(root, name), join(copy, name), {
       recursive: true,
       filter: (path) => !path.endsWith("__pycache__"),

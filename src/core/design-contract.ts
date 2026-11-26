@@ -149,3 +149,11 @@ export function validateDesign(spec: Uint8Array, plan: Uint8Array, specLabel: st
   assertCriteria(specification.criteria, covered, implementation.criteria);
   return { specContent: specification.content, planContent: implementation.content };
 }
+
+/** Read the machine contract from a hash-validated Approval Revision snapshot. */
+export function approvedPlanCycles(plan: string) {
+  const { planBlocks } = scanMarkdown(plan, "Approved Plan");
+  if (planBlocks.length !== 1 || planBlocks[0] === undefined)
+    throw new WorkflowError("DESIGN_PLAN_BLOCK", "Approved Plan requires one agentic-plan block");
+  return validatePlan(planBlocks[0]);
+}

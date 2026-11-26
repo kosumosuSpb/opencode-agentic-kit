@@ -19,6 +19,7 @@ import { SqliteDatabase } from "../../../src/infrastructure/sqlite-database.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
 import { ensureSafeStateDirectory, stateDatabasePath } from "../../../src/infrastructure/state-path.ts";
 import { reviewFixtureService } from "./review-lifecycle.ts";
+import { observedResult } from "./test-evidence-fixture.ts";
 
 const requestSchema = {
   type: "object",
@@ -300,7 +301,25 @@ function passedQualityRun(pending: QualityRun): QualityRun {
     ...pending,
     status: "passed",
     completedAt: "2026-11-23T00:00:01.000Z",
-    commands,
+    commands: commands.map((entry) =>
+      entry.tool === "pytest-coverage"
+        ? {
+            ...entry,
+            testEvidence: observedResult(
+              { ...entry, stdout: "", stderr: "" },
+              {
+                projectId: pending.projectId,
+                taskId: pending.taskId,
+                approvalRevisionId: pending.approvalRevisionId,
+                runId: pending.id,
+                fingerprint: pending.fingerprint,
+              },
+              "/fixture",
+              pending.tests,
+            ).testEvidence,
+          }
+        : entry,
+    ),
     ...(pending.level !== "fast"
       ? {
           coverage: {
@@ -565,6 +584,7 @@ export default Plugin.define({
                 repository: store,
                 executor: pythonWorkflowExecutor(project.root, new ProcessExecutor({ killGraceMs: 20 })),
                 resolveCommand: async (command) => await profile.resolve(command),
+                approvedCycle: (id) => approval.tddCycle(id),
                 activeContext: () => {
                   const taskId = tasks.getActiveContext().taskId;
                   if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
@@ -580,7 +600,7 @@ export default Plugin.define({
                 cycleId: String(raw.cycleId),
                 stage: raw.stage ?? "red",
                 scope: raw.scope ?? "feature",
-                command: raw.command ?? ["python", "-m", "pytest"],
+                command: raw.command ?? ["python", "-m", "unittest", "discover"],
                 ...(raw.expectedFailure === undefined ? {} : { expectedFailure: raw.expectedFailure }),
                 ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
                 ...(signal === undefined ? {} : { signal }),
@@ -626,7 +646,7 @@ export default Plugin.define({
           stage: raw.stage ?? "red",
           scope: raw.scope ?? "feature",
           expectedFailure: raw.expectedFailure ?? "expected failure",
-          command: raw.command ?? ["python", "-m", "pytest"],
+          command: raw.command ?? ["python", "-m", "unittest", "discover"],
           ownerId: randomUUID(),
           ownerPid: process.pid,
           status: "pending",

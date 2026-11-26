@@ -229,7 +229,7 @@ test("same run ID with changed evidence and changed TDD invalidate an existing r
       s.receipt.sources.push("changed.py");
     },
     (s: ReturnType<typeof fixture>["state"]) => {
-      s.evidence.audit.push({ projectId: "project", taskId: "task", approvalRevisionId: "rev" } as TddOperation);
+      s.evidence.audit.push({ ...pendingTdd(), status: "aborted", completedAt: "now", failure: "changed evidence" });
     },
   ]) {
     const { service, state } = fixture();
@@ -358,4 +358,11 @@ test("cancellation immediately before the durable write prevents publishing Revi
     },
   );
   assert.equal(repo.get(record.id)?.status, "pending");
+});
+
+test("Review rejects legacy completed TDD without structured evidence", async () => {
+  const { service, state } = fixture();
+  const legacy = { ...pendingTdd(), status: "completed" as const, completedAt: "now", fingerprintAfter: "tree" };
+  state.evidence.completed.push(legacy);
+  await assert.rejects(service.begin("verify"), code("INVALID_TDD_EVIDENCE"));
 });

@@ -126,6 +126,7 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
     repository: store.tdd,
     executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
     resolveCommand: (command) => profile.resolve(command),
+    approvedCycle: (id) => approval.tddCycle(id),
     activeContext: () => {
       const taskId = tasks.getActiveContext().taskId;
       if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };

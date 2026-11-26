@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ApprovalFiles } from "../infrastructure/approval-files.ts";
-import { validateDesign } from "./design-contract.ts";
+import { approvedPlanCycles, validateDesign } from "./design-contract.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ActiveTaskContext, TaskService } from "./tasks.ts";
 
@@ -90,7 +90,7 @@ function sha256(content: string): string {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function assertSnapshotIntegrity(snapshot: {
+export function assertSnapshotIntegrity(snapshot: {
   id: string;
   specContent: string;
   planContent: string;
@@ -205,6 +205,16 @@ export class ApprovalService {
       );
     }
     return this.#outcome(current, revision);
+  }
+
+  tddCycle(cycleId: string) {
+    const baseline = this.validateCurrent();
+    const revision = this.#repository.currentApproval(baseline.taskId);
+    if (!revision || revision.id !== baseline.revisionId)
+      throw new WorkflowError("TDD_APPROVAL_CHANGED", "Approval Revision changed");
+    const cycle = approvedPlanCycles(revision.planContent).find((item) => item.id === cycleId);
+    if (!cycle) throw new WorkflowError("TDD_CYCLE_NOT_APPROVED", "Select a cycle from the approved Plan", { cycleId });
+    return cycle;
   }
 
   validateCurrent(): ApprovalBaseline {
