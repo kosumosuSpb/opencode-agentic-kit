@@ -143,3 +143,52 @@ python3 "$AGENTIC_RUNNER" --project "$PWD" evidence
 
 Путь Runner относится к installer data и поэтому учитывает `XDG_DATA_HOME`. Остальные
 Runner-команды обычно вызывает plugin: он передаёт точный Git root и допустимые argv.
+
+## Project File Inventory
+
+Kit uses the Git worktree inventory for the fingerprint, Python Quality targets,
+Reviewer, and the project files copied into mutation and wheel workspaces.
+Tracked paths remain in scope even when they match Git ignore rules. New
+untracked files enter scope when Git does not ignore them. This applies equally
+to code, manifests, locks, config files and non-Python test fixtures.
+
+The inventory excludes Kit state, root build and dependency artifacts, Python
+cache directories, and generated egg metadata. Python Quality and staging also
+omit nested Kit state and directories reserved for environments or outputs,
+including `venv`, `.tox`, `dist`, `build`, `target`, and `node_modules`. Fingerprint keeps paths such as tracked
+sources under `dist` and `venv`, distinguishes deleted paths, and records
+symlinks by their link text. Quality selects existing regular files for its
+source, test, and lint lists. Reviewer applies its sensitive path policy.
+Temporary workspaces preserve the selected project-relative paths and reject
+unsafe copies. Wheel smoke includes the selected test files, `conftest.py`,
+and inventory members in test directories, including helpers and fixtures.
+Quality and Review receipts from before the inventory change require a fresh
+gate because the fingerprint format has changed.
+
+Native TDD and Quality share a preflight for known in-project Python tool
+inputs, including configuration, runner modules, and `conftest.py`. TDD checks
+for known configuration names across the worktree, including ignored-only
+directories within the project scope, because a command can start collection
+without a file selector. An explicitly selected pytest config (`-c` or
+`--config-file`) must be a regular inventory file.
+
+TDD also checks direct `.py` selectors, including pytest node IDs. Directory
+and package selectors, pytest `--pyargs`, unittest discovery patterns, and
+automatic collection still resolve in the live checkout. The preflight checks
+known inputs and command-line forms. Plugins and options injected at runtime
+or through the process environment can introduce additional inputs.
+
+### Open Evidence Integrity limitations
+
+An inventoried test can import an ignored project module. For example, native
+Quality can pass when `test_app.py` imports ignored `local_impl.py`, then fail
+after a change to `local_impl.py` while the fingerprint stays the same.
+Checking the origin of collected tests alone leaves this case open. Static
+analyzers can also resolve implicit imports outside the project inventory.
+
+WF-03C should provide structured test evidence shared by TDD and Quality,
+verify the origins of collected tests, and investigate how to bind ordinary
+project imports and static analyzer imports to the inventory. Test code can
+also read arbitrary files. Interpreter and dependency environments are
+separate from the inventory. The preflight and staged workspaces do not
+provide OS sandbox isolation or prove the set of files read by Python tools.

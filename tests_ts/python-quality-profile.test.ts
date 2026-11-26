@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-
 import { WorkflowError } from "../src/core/errors.ts";
+import { fingerprint } from "../src/core/fingerprint.ts";
 import { PythonQualityProfile } from "../src/infrastructure/python-quality-profile.ts";
 
 function fixture(): string {
   const root = mkdtempSync(join(tmpdir(), "agentic-python-profile-"));
+  execFileSync("git", ["init", "-q", root]);
   mkdirSync(join(root, ".venv", "bin"), { recursive: true });
   writeFileSync(join(root, ".venv", "bin", "python"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   mkdirSync(join(root, "src", "pkg"), { recursive: true });
@@ -160,4 +162,59 @@ test("missing tests, sources, interpreter, or uv are explicit errors", async (co
     new PythonQualityProfile(root, { trustedUvExecutable: join(root, "missing-uv") }).prepareFast(),
     (error: unknown) => error instanceof WorkflowError && error.code === "MISSING_QUALITY_TOOL",
   );
+});
+
+test("Quality projects only existing Python files from the fingerprint inventory", async (context) => {
+  const root = fixture();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args]);
+  writeFileSync(join(root, ".gitignore"), "local*.py\ntests/test_local.py\n");
+  for (const name of ["local.py", "local tracked.py", "deleted.py", "новый file.py", "tests/test_local.py"]) {
+    writeFileSync(join(root, name), "VALUE = 1\n");
+  }
+  git("add", "-f", "local tracked.py", "deleted.py");
+  rmSync(join(root, "deleted.py"));
+  mkdirSync(join(root, "src", "pkg", ".ruff_cache"));
+  writeFileSync(join(root, "src", "pkg", ".ruff_cache", "generated.py"), "VALUE = 1\n");
+  git("add", "-f", "src/pkg/.ruff_cache/generated.py");
+  mkdirSync(join(root, "dist"));
+  writeFileSync(join(root, "dist", "maintained.py"), "VALUE = 1\n");
+  git("add", "-f", "dist/maintained.py");
+
+  const plan = await new PythonQualityProfile(root).prepareFast();
+  assert.deepEqual(plan.sources, ["flat.py", "local tracked.py", "src/pkg/core.py", "новый file.py"]);
+  assert.deepEqual(plan.tests, ["tests/test_core.py"]);
+  assert.deepEqual(plan.commands.at(-4)?.command.slice(-5), [
+    "flat.py",
+    "local tracked.py",
+    "src/pkg/core.py",
+    "tests/test_core.py",
+    "новый file.py",
+  ]);
+  const original = await fingerprint(root);
+  for (const name of ["local.py", "tests/test_local.py", "src/pkg/.ruff_cache/generated.py"]) {
+    writeFileSync(join(root, name), "VALUE = 2\n");
+  }
+  assert.equal(await fingerprint(root), original);
+  for (const name of ["deleted.py", "local tracked.py", "новый file.py", "dist/maintained.py"]) {
+    const before = await fingerprint(root);
+    writeFileSync(join(root, name), "VALUE = 3\n");
+    assert.notEqual(await fingerprint(root), before, name);
+  }
+});
+
+test("Quality refuses an ignored implicit pytest conftest", async (context) => {
+  const root = fixture();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, ".gitignore"), "conftest.py\n");
+  writeFileSync(join(root, "tests", "conftest.py"), "raise RuntimeError('untracked configuration ran')\n");
+  await assert.rejects(new PythonQualityProfile(root).prepareFast(), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
+});
+
+test("an ignored uv lock cannot select a Quality backend", async (context) => {
+  const root = fixture();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, ".gitignore"), "uv.lock\n");
+  writeFileSync(join(root, "uv.lock"), "version = 1\n");
+  await assert.rejects(new PythonQualityProfile(root).prepareFast(), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
 });

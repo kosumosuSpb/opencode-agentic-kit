@@ -140,3 +140,17 @@ test("reports an unstable worktree instead of returning an authoritative fingerp
     (error: unknown) => error instanceof WorkflowError && error.code === "WORKTREE_UNSTABLE",
   );
 });
+
+test("fingerprint rejects an inventory path that cannot be represented as UTF-8", async (context) => {
+  const root = repository();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(Buffer.concat([Buffer.from(`${root}/`), Buffer.from([0xff])]), "unrepresentable filename");
+  await assert.rejects(fingerprint(root), { code: "PATH_ENCODING_UNSUPPORTED" });
+});
+
+test("the inventory contract invalidates fingerprints from before inventory-backed Quality", async (context) => {
+  const root = repository();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const legacyEmptyFingerprint = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  assert.notEqual(await fingerprint(root), legacyEmptyFingerprint);
+});

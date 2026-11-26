@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -79,6 +79,7 @@ function receipt(
 
 function project(): string {
   const root = mkdtempSync(join(tmpdir(), "agentic-verify-profile-"));
+  execFileSync("git", ["init", "-q", root]);
   mkdirSync(join(root, "tests"));
   writeFileSync(join(root, "app.py"), "VALUE = 1\n");
   writeFileSync(join(root, "tests", "test_app.py"), "def test_value():\n    assert True\n");
@@ -110,6 +111,7 @@ function project(): string {
 
 async function wheelProject(failingSmoke = false): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "agentic-verify-wheel-"));
+  execFileSync("git", ["init", "-q", root]);
   const environment = join(root, ".venv");
   await runFile(PYTHON, ["-m", "venv", "--system-site-packages", environment]);
   const python = join(environment, "bin", "python");
@@ -406,12 +408,37 @@ test("empty, foreign, or incomplete LCOV is rejected before Crapper", async (con
 test("applicable wheel is built, hashed, installed, provenance-checked, and smoke-tested", async (context) => {
   const root = await wheelProject();
   context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, ".gitignore"), "local.dat\n");
+  writeFileSync(join(root, "local.dat"), "ignored");
+  writeFileSync(join(root, "tests", "local.dat"), "ignored");
+  writeFileSync(join(root, "tests", "fixture data.txt"), "42");
+  writeFileSync(join(root, "tests", "helper.py"), "VALUE = 42\n");
   const profile = new PythonQualityProfile(root, {
     ...qualityTools(root),
   });
   assert.ok(profile.prepareVerify);
   const plan = await profile.prepareVerify({ runId: "verify-wheel", fingerprint: "f".repeat(64) });
-  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  const executor = new ProcessExecutor();
+  const journal = new CommandJournal(
+    {
+      async execute(command, options) {
+        if (command.includes("wheel")) {
+          const build = command.at(-1) ?? "";
+          assert.throws(() => readFileSync(join(build, "local.dat")), { code: "ENOENT" });
+          assert.throws(() => readFileSync(join(build, "tests", "local.dat")), { code: "ENOENT" });
+        }
+        if (command.some((argument) => argument.includes("pytest.main("))) {
+          const smoke = command.at(-3) ?? "";
+          assert.equal(readFileSync(join(smoke, "tests", "fixture data.txt"), "utf8"), "42");
+          assert.equal(readFileSync(join(smoke, "tests", "helper.py"), "utf8"), "VALUE = 42\n");
+          assert.throws(() => readFileSync(join(smoke, "tests", "local.dat")), { code: "ENOENT" });
+        }
+        return await executor.execute(command, options);
+      },
+    },
+    root,
+    30_000,
+  );
 
   const result = await plan.execute(journal);
   assert.ok(profile.assertVerifyEvidence);
@@ -487,4 +514,18 @@ test("wheel import provenance rejects an origin that points at the source checko
   await assert.rejects(plan.execute(journal), /wheel-import-provenance failed/u);
   assert.equal(plan.snapshot().wheel.status, "failed");
   assert.equal(journal.snapshot().at(-1)?.tool, "wheel-import-provenance");
+});
+
+test("wheel staging rejects inventory links before any build runs", async (context) => {
+  const root = await wheelProject();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const outside = mkdtempSync(join(tmpdir(), "agentic-wheel-outside-"));
+  context.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, "data.txt"), "outside project");
+  symlinkSync(join(outside, "data.txt"), join(root, "tests", "link.txt"));
+  const profile = new PythonQualityProfile(root, qualityTools(root));
+  const plan = await profile.prepareVerify({ runId: "verify-wheel-link", fingerprint: "f".repeat(64) });
+  const journal = new CommandJournal(new ProcessExecutor(), root, 30_000);
+  await assert.rejects(plan.execute(journal), { code: "WHEEL_SMOKE_SYMLINK" });
+  assert.equal(journal.snapshot().at(-1)?.tool, "wheel-applicability");
 });

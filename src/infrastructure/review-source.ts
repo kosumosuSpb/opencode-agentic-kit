@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { WorkflowError } from "../core/errors.ts";
-import { fingerprintPaths } from "../core/fingerprint.ts";
+import { projectFilePaths } from "./git.ts";
 import { readableProjectFile, sensitivePath } from "./sensitive-path.ts";
 
 function denied(): never {
@@ -20,7 +20,7 @@ export class ReviewSource {
   }
 
   static async open(root: string): Promise<ReviewSource> {
-    return new ReviewSource(root, await fingerprintPaths(root));
+    return new ReviewSource(root, await projectFilePaths(root));
   }
 
   list(offset: number): { paths: string[]; nextOffset: number | null } {

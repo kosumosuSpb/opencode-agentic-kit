@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +23,7 @@ async function waitFor(path: string): Promise<void> {
 
 function project(mutatorBody: string) {
   const root = mkdtempSync(join(tmpdir(), "agentic-full-profile-"));
+  execFileSync("git", ["init", "-q", root]);
   mkdirSync(join(root, "tests"));
   writeFileSync(join(root, "app.py"), "def value():\n    return 1\n");
   writeFileSync(join(root, "tests", "test_app.py"), "def test_value():\n    assert True\n");
@@ -75,11 +77,22 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
   const fixture = project(
     "assert pathlib.Path('target/coverage/python/lcov.info').is_file()\n" +
       "assert pathlib.Path('tests/test_app.py').is_file()\n" +
+      "assert not pathlib.Path('local.dat').exists()\n" +
+      "assert not pathlib.Path('deleted.dat').exists()\n" +
+      "assert pathlib.Path('fixture.dat').read_text() == 'fixture'\n" +
+      "assert pathlib.Path('coverage.ini').read_text() == 'project config'\n" +
       "pathlib.Path('app.py').write_text('private mutation')\n" +
       "print('Function Namespace Killed Survived Uncovered Sites Score')\n" +
       "print('Total sample 2 0 1 3 100.0%')",
   );
   context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  writeFileSync(join(fixture.root, ".gitignore"), "local.dat\nfixture.dat\n");
+  writeFileSync(join(fixture.root, "local.dat"), "ignored");
+  writeFileSync(join(fixture.root, "fixture.dat"), "fixture");
+  writeFileSync(join(fixture.root, "coverage.ini"), "project config");
+  writeFileSync(join(fixture.root, "deleted.dat"), "tracked");
+  execFileSync("git", ["-C", fixture.root, "add", "-f", "fixture.dat", "deleted.dat"]);
+  rmSync(join(fixture.root, "deleted.dat"));
   const profile = new PythonQualityProfile(fixture.root, fixture.options);
   assert.ok(profile.prepareFull);
   const plan = await profile.prepareFull({ runId: "full-private", fingerprint: "f".repeat(64) });

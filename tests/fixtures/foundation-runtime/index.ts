@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, SQLiteError, type SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { Plugin } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
@@ -15,7 +15,9 @@ import { workflowFingerprint } from "../../../src/infrastructure/environment-sta
 import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
 import { PythonTestCommandProfile } from "../../../src/infrastructure/python-test-command.ts";
 import { pythonWorkflowExecutor } from "../../../src/infrastructure/python-toolchain.ts";
+import { SqliteDatabase } from "../../../src/infrastructure/sqlite-database.ts";
 import { SqliteStore } from "../../../src/infrastructure/sqlite-store.ts";
+import { ensureSafeStateDirectory, stateDatabasePath } from "../../../src/infrastructure/state-path.ts";
 import { reviewFixtureService } from "./review-lifecycle.ts";
 
 const requestSchema = {
@@ -52,6 +54,7 @@ const FoundationTestRpc = Rpc.define({
   methods: {
     rolePermission: rpcMethod,
     storageInfo: rpcMethod,
+    storageWalRetry: rpcMethod,
     environmentFingerprint: rpcMethod,
     createTask: rpcMethod,
     useTask: rpcMethod,
@@ -169,6 +172,56 @@ async function useStore(
     return await callback(store, project);
   } finally {
     store.close();
+  }
+}
+
+async function storageWalRetry(input: Request) {
+  const { id } = await discoverProject(input.projectRoot);
+  const options = { stateRoot: input.stateRoot };
+  const path = stateDatabasePath(id, options);
+  await ensureSafeStateDirectory(path);
+  const blocker = new Database(path, { create: true });
+  const query = SqliteDatabase.prototype.query;
+  const busyErrors: string[] = [];
+  let walAttempts = 0;
+  try {
+    const initialMode = blocker.query("PRAGMA journal_mode = DELETE").get();
+    blocker.exec("BEGIN IMMEDIATE");
+    // Release the real SQLite write lock only after the WAL statement reports contention.
+    SqliteDatabase.prototype.query = function <Row, Bindings extends SQLQueryBindings[]>(
+      this: SqliteDatabase,
+      sql: string,
+    ) {
+      const statement = query.call(this, sql) as ReturnType<typeof query<Row, Bindings>>;
+      if (this.path === path && sql === "PRAGMA journal_mode = WAL") {
+        walAttempts++;
+        if (walAttempts === 1) {
+          const get = statement.get;
+          statement.get = (...parameters) => {
+            statement.get = get;
+            try {
+              return get.apply(statement, parameters);
+            } catch (error: unknown) {
+              if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") {
+                busyErrors.push(error.code);
+                blocker.exec("ROLLBACK");
+              }
+              throw error;
+            }
+          };
+        }
+      }
+      return statement;
+    };
+    const database = await SqliteDatabase.open(id, options);
+    try {
+      return { initialMode, journalMode: database.pragmas().journalMode, busyErrors, walAttempts };
+    } finally {
+      database.close();
+    }
+  } finally {
+    SqliteDatabase.prototype.query = query;
+    blocker.close();
   }
 }
 
@@ -324,6 +377,7 @@ export default Plugin.define({
             })),
           ),
       ),
+      storageWalRetry: withRequest(storageWalRetry),
       createTask: withRequest(
         async (raw) =>
           await capture(raw, () =>
@@ -521,6 +575,7 @@ export default Plugin.define({
               });
               const controller = raw.mode === "cancel" ? new AbortController() : undefined;
               if (controller) setTimeout(() => controller.abort(), 30);
+              const signal = raw.mode === "pre-cancel" ? AbortSignal.abort() : controller?.signal;
               const recorded = await service.record({
                 cycleId: String(raw.cycleId),
                 stage: raw.stage ?? "red",
@@ -528,7 +583,7 @@ export default Plugin.define({
                 command: raw.command ?? ["python", "-m", "pytest"],
                 ...(raw.expectedFailure === undefined ? {} : { expectedFailure: raw.expectedFailure }),
                 ...(raw.timeoutMs === undefined ? {} : { timeoutMs: raw.timeoutMs }),
-                ...(controller === undefined ? {} : { signal: controller.signal }),
+                ...(signal === undefined ? {} : { signal }),
               });
               return {
                 id: recorded.id,

@@ -1,6 +1,6 @@
-import { lstat, readdir } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import type {
@@ -13,25 +13,12 @@ import type {
   QualityVerifyBinding,
   QualityVerifyPlan,
 } from "../core/quality.ts";
+import { projectFilePaths } from "./git.ts";
+import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
 import { projectPython, safeExecutable, uvRunPrefix } from "./python-toolchain.ts";
 import { PythonVerifyRunner, trustedExecutable } from "./python-verify-runner.ts";
+import { regularProjectFile } from "./sensitive-path.ts";
 
-const EXCLUDED_DIRECTORIES = new Set([
-  ".git",
-  ".venv",
-  "venv",
-  ".agentic",
-  ".metrics",
-  "target",
-  "build",
-  "dist",
-  ".mypy_cache",
-  ".pytest_cache",
-  ".ruff_cache",
-  ".tox",
-  "__pycache__",
-  "node_modules",
-]);
 const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
 const DEFAULT_PYTHON_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3"];
 export const COMPANION_NAMES = ["crapper", "dryer", "mutator"] as const;
@@ -90,6 +77,7 @@ interface PythonFiles {
   sources: string[];
   tests: string[];
   lint: string[];
+  inventory: string[];
 }
 
 function isTest(path: string): boolean {
@@ -104,25 +92,12 @@ function isTest(path: string): boolean {
 }
 
 async function discover(root: string): Promise<PythonFiles> {
-  const files: string[] = [];
-  const visit = async (directory: string): Promise<void> => {
-    const entries = await readdir(directory, { withFileTypes: true });
-    entries.sort((left, right) => left.name.localeCompare(right.name));
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (!EXCLUDED_DIRECTORIES.has(entry.name) && !entry.name.endsWith(".egg-info")) await visit(path);
-        continue;
-      }
-      if (!entry.isFile() || !entry.name.endsWith(".py")) continue;
-      const metadata = await lstat(path);
-      if (!metadata.isFile() || metadata.isSymbolicLink()) continue;
-      files.push(relative(root, path).split("\\").join("/"));
-    }
-  };
-  await visit(root);
-  const lint = [...new Set(files)].sort();
+  const inventory = (await projectFilePaths(root)).filter(pythonProjectPath);
+  const lint: string[] = [];
+  for (const path of inventory) {
+    if (path.endsWith(".py") && (await regularProjectFile(root, join(root, path)))) lint.push(path);
+  }
+  lint.sort();
   const tests = lint.filter((path) => {
     const name = basename(path);
     return isTest(path) && (name.startsWith("test_") || name.endsWith("_test.py"));
@@ -132,7 +107,8 @@ async function discover(root: string): Promise<PythonFiles> {
     throw new WorkflowError("NO_PYTHON_TESTS", "NO_PYTHON_TESTS: no Python test files were found");
   if (sources.length === 0)
     throw new WorkflowError("NO_PYTHON_SOURCES", "NO_PYTHON_SOURCES: no production Python files were found");
-  return { sources, tests, lint };
+  await assertPythonProjectInputs(root, inventory, lint);
+  return { sources, tests, lint, inventory };
 }
 
 export class PythonQualityProfile implements QualityProfile {
@@ -266,6 +242,7 @@ export class PythonQualityProfile implements QualityProfile {
       sources: files.sources,
       tests: files.tests,
       lint: files.lint,
+      inventory: files.inventory,
       binding,
       pythonProbe: this.#pythonProbe(expectedPrefix),
     });

@@ -14,6 +14,7 @@
     "src/core/tasks.ts",
     "src/core/tdd-command.ts",
     "src/core/tdd.ts",
+    "src/core/worktree-stat.ts",
     "src/index.ts",
     "src/infrastructure/approval-files.ts",
     "src/infrastructure/environment-state.ts",
@@ -25,7 +26,9 @@
     "src/infrastructure/opencode-tasks.ts",
     "src/infrastructure/opencode-workflow-model.ts",
     "src/infrastructure/process-executor.ts",
+    "src/infrastructure/project-file-copy.ts",
     "src/infrastructure/python-environment.ts",
+    "src/infrastructure/python-project-inputs.ts",
     "src/infrastructure/python-quality-profile.ts",
     "src/infrastructure/python-test-command.ts",
     "src/infrastructure/python-toolchain.ts",
@@ -83,9 +86,6 @@
     "src/infrastructure/python-environment.ts async prepare(": [
       53
     ],
-    "src/infrastructure/python-quality-profile.ts const files: string[] = []; / const visit = async (directory: string): Promise<void> => {": [
-      21
-    ],
     "src/infrastructure/python-verify-runner.ts async #mutationCheck(journal: CommandJournal, coverage: CoverageWorkspace): Promise<void> {": [
       27
     ],
@@ -117,31 +117,28 @@
     ]
   },
   "graph": {
-    "sources": 44,
-    "edges": 229
+    "sources": 47,
+    "edges": 250
   },
   "duplication": {
-    "percentage": 2.0763698977008005,
-    "clones": 18
+    "percentage": 1.9701970197019703,
+    "clones": 17
   },
   "coverage": {
     "lines": {
-      "covered": 2973,
-      "total": 3238
+      "covered": 3016,
+      "total": 3273
     },
     "branches": {
-      "covered": 2413,
-      "total": 2918
+      "covered": 2454,
+      "total": 2950
     },
     "functions": {
-      "covered": 582,
-      "total": 593
+      "covered": 600,
+      "total": 611
     }
   },
   "crap": {
-    "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#copyTests": [
-      72
-    ],
     "src/core/quality.ts assertVerifyEvidence": [
       60.51183263824005
     ],
@@ -223,9 +220,6 @@
     "src/infrastructure/sqlite-quality-repository.ts parseWheel": [
       17.563000000000002
     ],
-    "src/core/fingerprint.ts hashFile": [
-      17.233796296296294
-    ],
     "src/infrastructure/python-quality-profile.ts PythonQualityProfile.assertVerifyEvidence": [
       17.233796296296294
     ],
@@ -247,9 +241,6 @@
     "src/infrastructure/python-verify-runner.ts PythonVerifyRunner.#verifyWheel": [
       15.640625
     ],
-    "src/infrastructure/process-executor.ts ProcessExecutor.execute": [
-      15.533333333333333
-    ],
     "src/core/tdd.ts validateRequest": [
       15.481481481481488
     ],
@@ -258,11 +249,17 @@
       10.5,
       10.5
     ],
+    "src/infrastructure/process-executor.ts ProcessExecutor.execute": [
+      15.066666666666666
+    ],
     "src/infrastructure/process-executor.ts linuxProcessIdentity": [
       14.555393586005827
     ],
     "src/infrastructure/python-quality-profile.ts assertPythonProbe": [
       14.3828125
+    ],
+    "src/core/fingerprint.ts hashFile": [
+      14.184000000000001
     ],
     "src/infrastructure/opencode-review.ts OpenCodeReview.verify": [
       14.058074074074074
@@ -335,15 +332,6 @@
     ],
     "src/infrastructure/sqlite-acceptance-repository.ts SqliteAcceptanceRepository.get": [
       10.291545189504374
-    ],
-    "src/infrastructure/python-quality-profile.ts visit": [
-      10.0244140625
-    ],
-    "src/infrastructure/python-test-command.ts PythonTestCommandProfile.resolve": [
-      10.017146776406035
-    ],
-    "src/infrastructure/sqlite-database.ts SqliteDatabase.#enableWal": [
-      13.125
     ]
   },
   "knip": {

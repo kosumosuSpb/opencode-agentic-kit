@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,7 @@ class MemoryQualityRepository implements QualityRepository {
 }
 
 function project(root: string): void {
+  execFileSync("git", ["init", "-q", root]);
   mkdirSync(join(root, "tests"), { recursive: true });
   writeFileSync(join(root, "app.py"), "VALUE = 1\n");
   writeFileSync(join(root, "tests", "test_app.py"), "def test_ok(): pass\n");

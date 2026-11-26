@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { WorkflowError } from "../core/errors.ts";
 import type {
@@ -32,28 +32,12 @@ import type {
   QualityVerifyPlan,
   QualityWheelResult,
 } from "../core/quality.ts";
+import { copyProjectFiles } from "./project-file-copy.ts";
 
 const COVERAGE_MARKER = "AGENTIC_COVERAGE_EVIDENCE=";
 const WHEEL_MARKER = "AGENTIC_WHEEL_EVIDENCE=";
 const APPLICABILITY_MARKER = "AGENTIC_WHEEL_APPLICABILITY=";
 const TOOLCHAIN_MARKER = "AGENTIC_PYTEST_TOOLCHAIN=";
-const BUILD_EXCLUDED_ENTRIES = new Set([
-  ".agentic",
-  ".git",
-  ".metrics",
-  ".mypy_cache",
-  ".pytest_cache",
-  ".ruff_cache",
-  ".tox",
-  ".venv",
-  "__pycache__",
-  "build",
-  "dist",
-  "node_modules",
-  "target",
-  "venv",
-]);
-
 const COVERAGE_VALIDATOR = `
 import ast, hashlib, json, pathlib, re, sys
 project = pathlib.Path(sys.argv[1]).resolve()
@@ -228,7 +212,7 @@ print(${JSON.stringify(TOOLCHAIN_MARKER)} + json.dumps({'schema': 1, 'purelib': 
 `.trim();
 
 const WHEEL_SMOKE = `
-import pathlib, sys
+import os, pathlib, sys
 site = pathlib.Path(sys.argv[1]).resolve()
 tests = pathlib.Path(sys.argv[2]).resolve()
 source = pathlib.Path(sys.argv[3]).resolve()
@@ -245,6 +229,7 @@ sys.path[:] = [str(site), *kept, str(toolsite)]
 if any((resolved := pathlib.Path(entry).resolve()) == source or source in resolved.parents for entry in sys.path if entry):
     raise RuntimeError('source project leaked into isolated sys.path')
 import pytest
+os.chdir(tests)
 raise SystemExit(pytest.main(['-q', str(tests), '-c', '/dev/null']))
 `.trim();
 
@@ -257,6 +242,7 @@ interface PythonVerifyRunnerOptions {
   sources: string[];
   tests: string[];
   lint: string[];
+  inventory: string[];
   binding: QualityVerifyBinding;
   pythonProbe: string;
 }
@@ -695,13 +681,12 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     try {
       const data = join(scratch, ".coverage");
       const candidate = join(scratch, "target", "coverage", "python", "lcov.info");
-      const config = join(scratch, "coverage.ini");
+      const config = join(scratch, `.${runKey}.coverage.ini`);
       const sourceSha256: Record<string, string> = {};
       await mkdir(dirname(candidate), { recursive: true });
+      await copyProjectFiles(this.#options.root, this.sources, scratch);
       for (const source of this.sources) {
         const destination = join(scratch, source);
-        await mkdir(dirname(destination), { recursive: true });
-        await cp(join(this.#options.root, source), destination, { force: false, errorOnExist: true });
         sourceSha256[source] = createHash("sha256")
           .update(await readFile(destination))
           .digest("hex");
@@ -828,7 +813,9 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "Mutator or Coverage Evidence is unavailable");
     }
     await this.#assertMutationSources(coverage);
-    await this.#stageMutationWorkspace(coverage.root);
+    const sources = new Set(this.sources);
+    const inputs = this.#options.inventory.filter((path) => !sources.has(path));
+    await copyProjectFiles(this.#options.root, inputs, coverage.root);
     const mutatorCommand = command("check", "mutator", [
       mutator,
       "--root",
@@ -921,20 +908,6 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     }
   }
 
-  async #stageMutationWorkspace(destination: string): Promise<void> {
-    const sourceSnapshot = new Set(this.sources);
-    for (const entry of await readdir(this.#options.root)) {
-      if (BUILD_EXCLUDED_ENTRIES.has(entry) || entry.endsWith(".egg-info")) continue;
-      const source = join(this.#options.root, entry);
-      await this.#assertNoSymlinks(source);
-      await cp(source, join(destination, entry), {
-        recursive: true,
-        force: true,
-        filter: (path) => !sourceSnapshot.has(relative(this.#options.root, path).split("\\").join("/")),
-      });
-    }
-  }
-
   async #publishCoverage(coverage: CoverageWorkspace): Promise<void> {
     const current = createHash("sha256")
       .update(await readFile(coverage.lcov))
@@ -983,7 +956,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       const buildSource = join(scratch, "source");
       await mkdir(dist);
       await mkdir(site);
-      await this.#stageBuildSource(buildSource);
+      await copyProjectFiles(this.#options.root, this.#options.inventory, buildSource);
       const uv = basename(this.#options.python[0]) === "uv";
       const build = uv
         ? [
@@ -1093,16 +1066,6 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     return env;
   }
 
-  async #stageBuildSource(destination: string): Promise<void> {
-    await mkdir(destination);
-    for (const entry of await readdir(this.#options.root)) {
-      if (BUILD_EXCLUDED_ENTRIES.has(entry) || entry.endsWith(".egg-info")) continue;
-      const source = join(this.#options.root, entry);
-      await this.#assertNoSymlinks(source);
-      await cp(source, join(destination, entry), { recursive: true, force: false, errorOnExist: true });
-    }
-  }
-
   async #copyTestToolchain(journal: CommandJournal, scratch: string): Promise<string> {
     const probe = await journal.run(
       command("check", "wheel-test-toolchain", [...this.#options.python, "-I", "-c", PYTEST_TOOLCHAIN]),
@@ -1138,33 +1101,19 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
 
   async #copyTests(scratch: string): Promise<string> {
     const destination = join(scratch, "tests");
-    const standard = join(this.#options.root, "tests");
-    try {
-      await this.#assertNoSymlinks(standard);
-      await cp(standard, destination, { recursive: true, force: false, errorOnExist: true });
-      return destination;
-    } catch (error: unknown) {
-      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-    }
-    await mkdir(destination);
-    for (const test of this.tests) {
-      const source = resolve(this.#options.root, test);
-      const canonical = await realpath(source);
-      if (canonical !== source || relative(this.#options.root, source).startsWith("..")) {
-        throw new WorkflowError("WHEEL_SMOKE_SYMLINK", `Unsafe smoke test path: ${test}`);
-      }
-      const target = join(destination, test);
-      await mkdir(dirname(target), { recursive: true });
-      await cp(source, target, { force: false, errorOnExist: true });
-    }
+    const testDirectories = [...new Set(this.tests.map((test) => dirname(test)))].filter((path) => path !== ".");
+    const tests = new Set(this.tests);
+    const inputs = this.#options.inventory.filter((path) => {
+      const directories = path.split("/").slice(0, -1);
+      return (
+        tests.has(path) ||
+        basename(path) === "conftest.py" ||
+        directories.some((directory) => directory === "test" || directory === "tests") ||
+        testDirectories.some((directory) => path.startsWith(`${directory}/`))
+      );
+    });
+    await copyProjectFiles(this.#options.root, inputs, destination);
     return destination;
-  }
-
-  async #assertNoSymlinks(path: string): Promise<void> {
-    const metadata = await lstat(path);
-    if (metadata.isSymbolicLink()) throw new WorkflowError("WHEEL_SMOKE_SYMLINK", `Unsafe smoke path: ${path}`);
-    if (!metadata.isDirectory()) return;
-    for (const entry of await readdir(path)) await this.#assertNoSymlinks(join(path, entry));
   }
 }
 

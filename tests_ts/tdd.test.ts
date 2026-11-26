@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-
 import { WorkflowError } from "../src/core/errors.ts";
+import { fingerprint } from "../src/core/fingerprint.ts";
 import {
   type ProcessExecution,
   type ProcessExecutorContract,
@@ -419,6 +419,10 @@ test("Python profile resolves only project toolchain commands and rejects arbitr
     await writeFile(path, "#!/bin/sh\nexit 0\n");
     await chmod(path, 0o700);
   }
+  execFileSync("git", ["init", "-q", root]);
+  await mkdir(join(root, "tests"));
+  await writeFile(join(root, "tests", "test_math.py"), "");
+  t.after(() => rm(root, { recursive: true, force: true }));
   const profile = new PythonTestCommandProfile(root);
   assert.deepEqual(await profile.resolve(["python", "-m", "pytest", "-q"]), [
     join(root, ".venv", "bin", "python"),
@@ -432,6 +436,7 @@ test("Python profile resolves only project toolchain commands and rejects arbitr
   ]);
   await assert.rejects(profile.resolve([]), { code: "EMPTY_TDD_COMMAND" });
   await assert.rejects(profile.resolve(["python", "-c", "print(1)"]), { code: "TDD_COMMAND_DENIED" });
+  await assert.rejects(profile.resolve(["python", "-m"]), { code: "TDD_COMMAND_DENIED" });
   await assert.rejects(profile.resolve(["python", "-m", "pytest;", "touch", "nope"]), {
     code: "TDD_COMMAND_DENIED",
   });
@@ -440,6 +445,8 @@ test("Python profile resolves only project toolchain commands and rejects arbitr
 
   const linkedRoot = `${root}-linked`;
   await mkdir(join(linkedRoot, ".venv", "bin"), { recursive: true });
+  t.after(() => rm(linkedRoot, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", linkedRoot]);
   await symlink("/bin/sh", join(linkedRoot, ".venv", "bin", "python"));
   assert.deepEqual(await new PythonTestCommandProfile(linkedRoot).resolve(["python", "-m", "unittest"]), [
     join(linkedRoot, ".venv", "bin", "python"),
@@ -448,9 +455,115 @@ test("Python profile resolves only project toolchain commands and rejects arbitr
   ]);
 });
 
+test("explicit Python test files must belong to the project inventory", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "agentic-test-inventory-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", root]);
+  await mkdir(join(root, ".venv", "bin"), { recursive: true });
+  await symlink("/bin/sh", join(root, ".venv", "bin", "python"));
+  await writeFile(join(root, ".gitignore"), "test_*.py\n");
+  await writeFile(join(root, "test_local.py"), "");
+  await writeFile(join(root, "test_tracked.py"), "");
+  execFileSync("git", ["-C", root, "add", "-f", "test_tracked.py"]);
+  const profile = new PythonTestCommandProfile(root);
+  for (const args of [
+    ["pytest", "-q", "test_local.py::test_value"],
+    ["pytest", "--", join(root, "test_local.py")],
+    ["pytest", "tests/../test_tracked.py"],
+    ["unittest", "test_local.py"],
+  ]) {
+    await assert.rejects(profile.resolve(["python", "-m", ...args]), { code: "TDD_TEST_OUTSIDE_INVENTORY" });
+  }
+  const tracked = ["-m", "pytest", "./test_tracked.py::test_value"];
+  assert.deepEqual(await profile.resolve(["python", ...tracked]), [join(root, ".venv", "bin", "python"), ...tracked]);
+});
+
+async function tddProject(context: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "agentic-tdd-inputs-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", root]);
+  await mkdir(join(root, ".venv", "bin"), { recursive: true });
+  for (const name of ["python", "pytest", "py.test"]) {
+    await symlink("/bin/sh", join(root, ".venv", "bin", name));
+  }
+  const uv = join(root, "uv");
+  await writeFile(uv, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  return { root, profile: new PythonTestCommandProfile(root, { trustedUvExecutable: uv }) };
+}
+
+test("TDD checks implicit inputs for explicit and discovery invocations", async (context) => {
+  const { root, profile } = await tddProject(context);
+  const nested = "tests/local/conftest.py";
+  await mkdir(join(root, "tests", "local"), { recursive: true });
+  await writeFile(join(root, ".gitignore"), "tests/local/\nconftest.py\npytest.ini\nuv.toml\n");
+  await writeFile(join(root, "tests", "test_app.py"), "");
+  const commands = [
+    ["pytest", "tests/test_app.py"],
+    ["py.test", "tests"],
+    ["python3", "-m", "pytest"],
+    ["python", "-m", "unittest", "discover"],
+    ["uv", "run", "--locked", "pytest"],
+    ["uv", "run", "--locked", "python", "-m", "pytest"],
+    ["uv", "run", "--locked", "python", "-m", "unittest"],
+  ];
+  const before = await fingerprint(root);
+  const valid = await Promise.all(commands.map((command) => profile.resolve(command)));
+  for (const path of ["tests/conftest.py", "pytest.ini", "uv.toml"]) {
+    await writeFile(join(root, path), "");
+    await assert.rejects(profile.resolve(["uv", "run", "--locked", "pytest", "tests/test_app.py"]), {
+      code: "PYTHON_INPUT_OUTSIDE_INVENTORY",
+      message: `Python tool input must be a regular Git inventory file: ${path}`,
+    });
+    await rm(join(root, path));
+  }
+  await writeFile(join(root, nested), "def pytest_sessionstart(session): assert False\n");
+  assert.equal(await fingerprint(root), before);
+  for (const command of commands) {
+    await assert.rejects(profile.resolve(command), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
+  }
+  execFileSync("git", ["-C", root, "add", "-f", nested]);
+  assert.deepEqual(await Promise.all(commands.map((command) => profile.resolve(command))), valid);
+});
+
+test("TDD validates known explicit pytest configuration options", async (context) => {
+  const { root, profile } = await tddProject(context);
+  const config = "local settings.ini";
+  await writeFile(join(root, ".gitignore"), "*.ini\n");
+  await writeFile(join(root, config), "[pytest]\n");
+  const options = [
+    ["-c", config],
+    [`-c${config}`],
+    [`-c=${config}`],
+    ["--config-file", join(root, config)],
+    [`--config-file=${config}`],
+    ["-qc", config],
+  ];
+  for (const args of options) {
+    await assert.rejects(profile.resolve(["pytest", ...args]), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
+  }
+  execFileSync("git", ["-C", root, "add", "-f", config]);
+  for (const args of options) {
+    assert.deepEqual(await profile.resolve(["pytest", ...args]), [join(root, ".venv", "bin", "pytest"), ...args]);
+  }
+  for (const args of [["-c"], ["-c", "missing.ini"], ["-c", "/dev/null"], ["-c", `tests/../${config}`]]) {
+    await assert.rejects(profile.resolve(["pytest", ...args]), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
+  }
+  await symlink(config, join(root, "linked.ini"));
+  execFileSync("git", ["-C", root, "add", "-f", "linked.ini"]);
+  await assert.rejects(profile.resolve(["pytest", "-c", "linked.ini"]), { code: "PYTHON_INPUT_OUTSIDE_INVENTORY" });
+  assert.deepEqual(await profile.resolve(["python", "-m", "unittest", "-c"]), [
+    join(root, ".venv", "bin", "python"),
+    "-m",
+    "unittest",
+    "-c",
+  ]);
+  assert.deepEqual(await profile.resolve(["pytest", "--", "-c"]), [join(root, ".venv", "bin", "pytest"), "--", "-c"]);
+});
+
 test("Python profile rejects an unpinned executable masquerading as uv", async () => {
   const root = join(tmpdir(), `agentic-fake-uv-${process.pid}-${Date.now()}`);
   await mkdir(root, { recursive: true });
+  execFileSync("git", ["init", "-q", root]);
   const fakeUv = join(root, "uv");
   await writeFile(fakeUv, "#!/bin/sh\nexit 1\n");
   await chmod(fakeUv, 0o700);
@@ -554,6 +667,16 @@ test("ProcessExecutor reports an executable launch failure instead of an exit", 
     timeoutMs: 1_000,
   });
   assert.equal(result.termination, "spawn-error");
+  assert.equal(result.exitCode, null);
+});
+
+test("ProcessExecutor reports cancellation when the signal is already aborted at entry", async () => {
+  const result = await new ProcessExecutor({ killGraceMs: 20 }).execute(["/bin/sleep", "60"], {
+    cwd: process.cwd(),
+    timeoutMs: 500,
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(result.termination, "cancelled");
   assert.equal(result.exitCode, null);
 });
 

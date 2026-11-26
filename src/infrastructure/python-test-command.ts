@@ -1,12 +1,17 @@
 import { constants } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { WorkflowError } from "../core/errors.ts";
+import { projectFilePaths } from "./git.ts";
+import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
 import { projectPython, uvRunPrefix } from "./python-toolchain.ts";
+import { regularProjectFile } from "./sensitive-path.ts";
 
 const MODULES = new Set(["pytest", "unittest"]);
+const PYTHON_NAMES = new Set(["python", "python3"]);
+const SELECTOR_OPTION_VALUES = new Set(["-k", "-m", "-p", "--pattern"]);
 const PREDEFINED_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
 
 export interface PythonTestCommandProfileOptions {
@@ -30,6 +35,17 @@ async function executable(path: string): Promise<string> {
   }
 }
 
+function pytestConfigurations(args: readonly string[]): string[] {
+  const separator = args.indexOf("--");
+  const options = args.slice(0, separator < 0 ? undefined : separator);
+  return options.flatMap((arg, index) => {
+    // Pytest allows -c with a separate or attached value, including in a short flag group.
+    const option = /^(?:--config-file(?:=(.*))?|-[qvslxhV]*c(?:=(.*)|(.+))?)$/su.exec(arg);
+    if (!option) return [];
+    return [option[1] ?? option[2] ?? option[3] ?? options[index + 1] ?? ""];
+  });
+}
+
 export class PythonTestCommandProfile {
   readonly #projectRoot: string;
   readonly #trustedUvPaths: string[];
@@ -47,7 +63,7 @@ export class PythonTestCommandProfile {
     if (invoked === undefined) throw new WorkflowError("EMPTY_TDD_COMMAND", "A test command is required");
     const name = basename(invoked);
     let selected: string;
-    if (name === "python" || name === "python3") {
+    if (PYTHON_NAMES.has(name)) {
       if (command[1] !== "-m" || !MODULES.has(command[2] ?? "")) return this.#denied();
       selected = await this.#projectExecutable(invoked, "python");
     } else if (name === "pytest" || name === "py.test") {
@@ -55,6 +71,7 @@ export class PythonTestCommandProfile {
     } else if (name === "uv") {
       return await this.#resolveUv(invoked, command);
     } else return this.#denied();
+    await this.#assertProjectInputs(command);
     return [selected, ...command.slice(1)];
   }
 
@@ -91,7 +108,42 @@ export class PythonTestCommandProfile {
         "uv TDD requires a prepared project .venv; run /env prepare",
       );
     }
+    await this.#assertProjectInputs(command.slice(3));
     return [...uvRunPrefix(selected, this.#projectRoot), ...command.slice(3)];
+  }
+
+  async #assertProjectInputs(command: readonly string[]): Promise<void> {
+    const moduleInvocation = PYTHON_NAMES.has(basename(command[0] ?? ""));
+    const args = command.slice(moduleInvocation ? 3 : 1);
+    const inventory = await projectFilePaths(this.#projectRoot);
+    await this.#assertFileSelectors(args, new Set(inventory));
+    const projectInputs = inventory.filter(pythonProjectPath);
+    const configurations = moduleInvocation && command[2] === "unittest" ? [] : pytestConfigurations(args);
+    await assertPythonProjectInputs(this.#projectRoot, projectInputs, projectInputs, {
+      discovery: true,
+      configurations,
+    });
+  }
+
+  async #assertFileSelectors(args: readonly string[], inventory: Set<string>): Promise<void> {
+    const separator = args.indexOf("--");
+    const selectors = args
+      .filter((arg, index) => {
+        if (separator !== -1 && index > separator) return true;
+        return !arg.startsWith("-") && !SELECTOR_OPTION_VALUES.has(args[index - 1] ?? "");
+      })
+      .map((arg) => arg.split("::", 1)[0] ?? "")
+      .filter((path) => path.endsWith(".py"));
+    for (const path of selectors) {
+      const absolute = resolve(this.#projectRoot, path);
+      if (
+        path.split("/").includes("..") ||
+        !inventory.has(relative(this.#projectRoot, absolute)) ||
+        !(await regularProjectFile(this.#projectRoot, absolute))
+      ) {
+        throw new WorkflowError("TDD_TEST_OUTSIDE_INVENTORY", `Select a regular Git inventory test file: ${path}`);
+      }
+    }
   }
 
   async #trustedUv(invoked: string): Promise<string> {

@@ -410,6 +410,18 @@ class FoundationRuntimeTests(unittest.TestCase):
         with sqlite_connection(database_path(self.state, self.project)) as database:
             self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (8,))
 
+    def test_storage_retries_wal_after_real_sqlite_busy(self) -> None:
+        result = self.server.rpc("storageWalRetry", self.request())
+        self.assertEqual(result, {
+            "initialMode": {"journal_mode": "delete"},
+            "journalMode": "wal",
+            "busyErrors": ["SQLITE_BUSY"],
+            "walAttempts": 2,
+        })
+        self.assertEqual(self.server.rpc("storageInfo", self.request())["status"], {
+            "activeTask": None, "tasks": [],
+        })
+
     def test_two_processes_can_initialize_the_same_new_database(self) -> None:
         second = OpenCodeServer(self.project)
         try:
@@ -1236,6 +1248,17 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(cancelled["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
 
+        pre_cancelled = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="pre-cancelled", stage="red", scope="feature",
+                expectedFailure="test should fail", mode="pre-cancel",
+                timeoutMs=500, captureErrors=True,
+            ),
+        )
+        self.assertEqual(pre_cancelled["error"]["code"], "TDD_RED_UNTRUSTWORTHY_RESULT")
+        self.assertEqual(pre_cancelled["error"]["details"]["termination"], "cancelled")
+
         self._write_test_backend(1, delay=0.3)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             recording = pool.submit(
@@ -1271,6 +1294,19 @@ class FoundationRuntimeTests(unittest.TestCase):
         command = [
             "python", "-m", "unittest", "discover", "-s", ".", "-p", "test_broken.py"
         ]
+        (self.project / ".gitignore").write_text("unittest.py\n", encoding="utf-8")
+        shadow = self.project / "unittest.py"
+        shadow.write_text("raise AssertionError('ignored unittest module')\n", encoding="utf-8")
+        ignored = self.server.rpc(
+            "recordTdd",
+            self.request(
+                cycleId="ignored-tool-module", stage="red", scope="feature",
+                expectedFailure="ignored unittest module", command=command,
+                captureErrors=True,
+            ),
+        )
+        self.assertEqual(ignored["error"]["code"], "PYTHON_INPUT_OUTSIDE_INVENTORY")
+        shadow.unlink()
         rejected = self.server.rpc(
             "recordTdd",
             self.request(
@@ -2172,6 +2208,11 @@ class FoundationRuntimeTests(unittest.TestCase):
             quality_tests.parent.mkdir(exist_ok=True)
             quality_source.write_text("VALUE = 1\n", encoding="utf-8")
             quality_tests.write_text("def test_value():\n    assert True\n", encoding="utf-8")
+            (self.project / ".gitignore").write_text("local_only.py\ntest_local_only.py\n", encoding="utf-8")
+            (self.project / "local_only.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (quality_tests.parent / "test_local_only.py").write_text(
+                "def test_local():\n    raise AssertionError\n", encoding="utf-8"
+            )
             for stage in ("green", "refactor"):
                 production.request(
                     "session.command", "--param", f"sessionID={session_id}",
@@ -2217,12 +2258,16 @@ class FoundationRuntimeTests(unittest.TestCase):
                     [("superseded",), ("current",)],
                 )
                 quality = database.execute(
-                    "SELECT status, commands_json, wheel_json FROM quality_runs ORDER BY sequence"
+                    "SELECT status, commands_json, wheel_json, sources_json, tests_json FROM quality_runs ORDER BY sequence"
                 ).fetchall()
                 self.assertEqual(len(quality), 1)
                 self.assertEqual(quality[0][0], "passed")
                 self.assertEqual(len(json.loads(quality[0][1])), 8)
                 self.assertEqual(json.loads(quality[0][2])["status"], "not_run")
+                self.assertIn("quality_sample.py", json.loads(quality[0][3]))
+                self.assertIn("tests/test_quality_sample.py", json.loads(quality[0][4]))
+                self.assertNotIn("local_only.py", json.loads(quality[0][3]))
+                self.assertNotIn("tests/test_local_only.py", json.loads(quality[0][4]))
                 database.execute(
                     "UPDATE quality_runs SET commands_json = '[]' "
                     "WHERE sequence = (SELECT MAX(sequence) FROM quality_runs)"
@@ -2307,22 +2352,12 @@ class FoundationRuntimeTests(unittest.TestCase):
                 "import pathlib\n"
                 "import sys\n"
                 "root = pathlib.Path.cwd().resolve()\n"
-                "excluded = {'.git', '.venv', '.agentic', '.metrics', 'target', 'build', "
-                "'dist', '.mypy_cache', '.pytest_cache', '.ruff_cache', '.tox', "
-                "'__pycache__', 'node_modules'}\n"
                 "if '--version' in sys.argv:\n"
                 "    print('Coverage.py, version 7.0.0')\n"
                 "elif 'lcov' in sys.argv:\n"
                 "    output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
-                "    sources = []\n"
-                "    for path in root.rglob('*.py'):\n"
-                "        relative = path.relative_to(root)\n"
-                "        if any(part in excluded for part in relative.parts):\n"
-                "            continue\n"
-                "        if 'tests' in relative.parts[:-1] or relative.name.startswith('test_') "
-                "or relative.name.endswith('_test.py') or relative.name in {'conftest.py', 'setup.py'}:\n"
-                "            continue\n"
-                "        sources.append(path.resolve())\n"
+                "    includes = next(arg for arg in sys.argv if arg.startswith('--include='))\n"
+                "    sources = [root / name for name in includes.split('=', 1)[1].split(',')]\n"
                 "    output.write_text(''.join(\n"
                 "        f'SF:{path}\\nDA:1,1\\nend_of_record\\n' for path in sorted(sources)\n"
                 "    ))\n",

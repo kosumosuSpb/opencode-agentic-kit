@@ -30,3 +30,37 @@ export async function runGit(directory: string, args: readonly string[]): Promis
     );
   });
 }
+
+const GENERATED_ROOTS = new Set([".git", ".venv", ".agentic", ".metrics", "target", "build", "node_modules"]);
+const GENERATED_DIRECTORIES = new Set(["__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"]);
+
+function generated(path: string): boolean {
+  const parts = path.split("/");
+  const root = parts[0] ?? "";
+  return (
+    GENERATED_ROOTS.has(root) ||
+    path === ".coverage" ||
+    parts.some((part) => GENERATED_DIRECTORIES.has(part) || part.endsWith(".egg-info"))
+  );
+}
+
+async function worktreePaths(root: string, args: readonly string[]): Promise<string[]> {
+  const { stdout } = await runGit(root, ["ls-files", "-z", "--others", "--exclude-standard", ...args]);
+  const text = stdout.toString("utf8");
+  if (!Buffer.from(text).equals(stdout)) {
+    throw new WorkflowError("PATH_ENCODING_UNSUPPORTED", "Git path is not valid UTF-8");
+  }
+  return [...new Set(text.split("\0"))]
+    .filter((path) => path !== "" && !generated(path))
+    .sort((left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
+}
+
+/** Tracked (including deleted) and untracked non-ignored Git paths, in byte order. */
+export async function projectFilePaths(root: string): Promise<string[]> {
+  return await worktreePaths(root, ["--cached"]);
+}
+
+/** Find ignored candidates by pathspec without adding them to the project inventory. */
+export async function ignoredProjectPaths(root: string, pathspec: readonly string[]): Promise<string[]> {
+  return await worktreePaths(root, ["--ignored", "--", ...pathspec]);
+}
