@@ -119,7 +119,10 @@ class MemoryTddRepository implements TddRepository {
       const currentIndex = stages.indexOf(current);
       const targetIndex = stages.indexOf(operation.stage);
       const currentScopes = new Set(completed.filter((item) => item.stage === current).map((item) => item.scope));
-      if (targetIndex !== currentIndex && !(targetIndex === currentIndex + 1 && currentScopes.has("feature"))) {
+      if (
+        targetIndex !== currentIndex &&
+        !(targetIndex === currentIndex + 1 && currentScopes.has("feature") && currentScopes.has("regression"))
+      ) {
         throw new WorkflowError("TDD_ORDER", "invalid transition");
       }
     }
@@ -186,6 +189,7 @@ function fixture(resolveCommand: (command: readonly string[]) => Promise<string[
         return observedResult({ ...result, command: [...command] }, options.testRun, options.cwd);
       },
     },
+    approvedPlan: () => ({ cycles: [], criteria: [] }),
     approvedCycle: (id) => {
       const command = id.includes("unittest") ? ["python", "-m", "unittest", "discover"] : ["python", "-m", "pytest"];
       const approved = id.startsWith("uv-") ? ["uv", "run", "--locked", ...command] : command;
@@ -395,7 +399,7 @@ test("Evidence API separates confirmed records from audit operations and rejects
       command: ["python", "-m", "pytest"],
     }),
   );
-  const evidence = context.service.evidence();
+  const evidence = context.service.history();
   assert.deepEqual(
     evidence.completed.map((item) => item.cycleId),
     ["confirmed"],
@@ -407,7 +411,7 @@ test("Evidence API separates confirmed records from audit operations and rejects
   const corrupt = context.repository.operations.find((item) => item.cycleId === "confirmed");
   assert(corrupt?.result);
   corrupt.result.termination = "timeout";
-  assert.throws(() => context.service.evidence(), { code: "INVALID_TDD_EVIDENCE" });
+  assert.throws(() => context.service.history(), { code: "INVALID_TDD_EVIDENCE" });
 });
 
 test("task or approval changes during execution abort evidence", async () => {
@@ -772,7 +776,7 @@ test("TDD rejects a fingerprint changed during execution and retains stable hist
     command: ["python", "-m", "pytest"],
   });
   stable.changeFingerprint();
-  assert.equal(stable.service.evidence().completed.length, 1);
+  assert.equal(stable.service.history().completed.length, 1);
 });
 
 test("Developer cannot supply or replace the approved RED expectation", async () => {

@@ -138,9 +138,12 @@ def design_plan(title: str) -> str:
                 cycle["feature"] = ["python", "-m", "unittest", "discover", "-s", ".", "-p", "test_broken.py"]
                 cycle["regression"] = cycle["feature"]
                 cycle["expectedRed"] = {"testId": "test_broken.ExpectedFailure.test_value", "reason": "1 != 2"}
+    if "Native plan" in title:
+        contract["cycles"] = [cycle for cycle in contract["cycles"] if cycle["id"] == "native-command"]
     for cycle in contract["cycles"]:
         if cycle["id"] == "native-command":
             cycle["feature"] = ["python", "-m", "pytest", "tests/test_feature.py"]
+            cycle["regression"] = cycle["feature"]
     return f"{title.rstrip()}\n\n**Статус:** DRAFT\n\n```agentic-plan\n{json.dumps(contract)}\n```\n"
 
 
@@ -424,7 +427,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite_connection(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
 
     def test_storage_retries_wal_after_real_sqlite_busy(self) -> None:
         result = self.server.rpc("storageWalRetry", self.request())
@@ -752,7 +755,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 6")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -772,7 +775,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 7")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(database.execute("SELECT count(*) FROM acceptance_receipts").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -855,7 +858,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite_connection(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -893,7 +896,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite_connection(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -912,7 +915,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite_connection(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -1014,7 +1017,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
@@ -1040,7 +1043,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", request)
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, mutation_json FROM quality_runs"
@@ -1083,6 +1086,100 @@ class FoundationRuntimeTests(unittest.TestCase):
         lines.append('exec /usr/bin/python3 "$@"')
         python.write_text("\n".join(lines) + "\n", encoding="utf-8")
         python.chmod(0o700)
+
+    def test_completed_tdd_survives_stale_evidence_and_fresh_review(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="continuation"))
+        self.write_drafts("continuation", "# Continuation spec", "# Native plan continuation")
+        self.server.rpc("approve", self.request())
+        prepared = os.environ.get("AGENTIC_EVIDENCE_PYTHON", str(ROOT / ".venv-dev/bin/python"))
+        subprocess.run([prepared, "-m", "venv", "--without-pip", str(self.project / ".venv")], check=True)
+        python = self.project / ".venv/bin/python"
+        site = subprocess.check_output([str(python), "-c", "import site; print(site.getsitepackages()[0])"], text=True).strip()
+        prepared_site = subprocess.check_output([prepared, "-c", "import site; print(site.getsitepackages()[0])"], text=True).strip()
+        Path(site, "development-tools.pth").write_text(prepared_site + "\n")
+        (self.project / "tests").mkdir()
+        (self.project / "pytest.ini").write_text("[pytest]\naddopts = -s\n")
+        source = self.project / "app.py"
+        refresh_output = (
+            "import sys\n"
+            "print('FULL_REFRESH_STDOUT')\n"
+            "print('FULL_REFRESH_STDERR' + 'x' * 6000, file=sys.stderr)\n"
+        )
+        source.write_text("VALUE = 0\n")
+        (self.project / "tests/test_feature.py").write_text("import app\ndef test_behavior():\n assert app.VALUE == 1, 'Missing behavior'\n")
+        command = ["python", "-m", "pytest", "tests/test_feature.py"]
+        for stage in ("red", "green", "refactor"):
+            if stage == "green":
+                source.write_text("VALUE = 1  # implemented\n")
+            for scope in ("regression", "feature"):
+                self.server.rpc("recordTdd", self.request(cycleId="native-command", stage=stage, scope=scope, command=command))
+        path = database_path(self.state, self.project)
+        with sqlite_connection(path) as database:
+            before = database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall()
+        def lifecycle(action: str, **extra):
+            return self.server.rpc("reviewLifecycle", self.request(action=action, **extra))
+        def assert_minimal_refresh(database, status):
+            raw = database.execute("SELECT document FROM current_checks ORDER BY sequence DESC LIMIT 1").fetchone()[0]
+            self.assertNotIn("FULL_REFRESH_STDOUT", raw)
+            self.assertNotIn("FULL_REFRESH_STDERR", raw)
+            check = json.loads(raw)
+            self.assertEqual(check["status"], status)
+            result = check["result"]
+            self.assertNotIn("stdout", result)
+            self.assertNotIn("stderr", result)
+            self.assertRegex(result["outputSha256"], r"^[0-9a-f]{64}$")
+            self.assertIn("x" * 100, result["outputExcerpt"])
+            self.assertLessEqual(len(result["outputExcerpt"]), 4000)
+            self.assertEqual(result["testEvidence"]["binding"], check["binding"])
+
+        self.assertEqual(len(lifecycle("current-ready")), 1)
+        with sqlite_connection(path) as database:
+            database.execute("DROP TABLE current_checks")
+            database.execute("PRAGMA user_version = 9")
+        self.assertEqual(len(lifecycle("current-ready")), 1)
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
+        source.write_text(refresh_output + "VALUE = 1  # lint/review fix\n")
+        self.assertEqual(lifecycle("current-ready", captureErrors=True)["error"]["code"], "CURRENT_CHECK_REQUIRED")
+        self.assertEqual(len(lifecycle("refresh")), 1)
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
+            self.assertEqual(database.execute("SELECT count(*) FROM current_checks").fetchone(), (1,))
+            assert_minimal_refresh(database, "passed")
+        # A live refresh reservation blocks another writer. Dead owners are recovered transactionally.
+        with sqlite_connection(path) as database:
+            document = json.loads(database.execute("SELECT document FROM current_checks").fetchone()[0])
+            document.update(status="pending", result=None, failure=None)
+            document["binding"]["runId"] = "interrupted-refresh"
+            database.execute("INSERT INTO current_checks(id, task_id, approval_revision_id, document, environment_state) SELECT ?, task_id, approval_revision_id, ?, environment_state FROM current_checks LIMIT 1", ("interrupted-refresh", json.dumps(document)))
+        self.assertEqual(lifecycle("refresh", captureErrors=True)["error"]["code"], "CURRENT_CHECK_PENDING")
+        document["ownerPid"] = 2147483647
+        with sqlite_connection(path) as database:
+            database.execute("UPDATE current_checks SET document = ? WHERE id = ?", (json.dumps(document), "interrupted-refresh"))
+        lifecycle("refresh")
+        with sqlite_connection(path) as database:
+            self.assertEqual(json.loads(database.execute("SELECT document FROM current_checks WHERE id = ?", ("interrupted-refresh",)).fetchone()[0])["status"], "failed")
+        # Fresh OpenCode process consumes persisted history and current proof without rerunning tests.
+        self.server.close()
+        self.server = OpenCodeServer(self.project)
+        self.assertEqual(len(lifecycle("current-ready")), 1)
+        lifecycle("refresh")
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT count(*) FROM current_checks").fetchone(), (3,))
+            # Explicit Environment Revision invalidates current proof, not historical TDD.
+            database.execute("INSERT INTO metadata(key, value) VALUES ('environment_revision', ?)", ("11111111-1111-4111-8111-111111111111",))
+        self.assertEqual(lifecycle("current-ready", captureErrors=True)["error"]["code"], "CURRENT_CHECK_REQUIRED")
+        lifecycle("refresh")
+        source.write_text(refresh_output + "VALUE = 0  # refresh must fail\n")
+        self.assertIn("error", lifecycle("refresh", captureErrors=True))
+        self.assertEqual(lifecycle("current-ready", captureErrors=True)["error"]["code"], "CURRENT_CHECK_REQUIRED")
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
+            assert_minimal_refresh(database, "failed")
+        self.write_drafts("continuation", "# Replacement spec", "# Native plan replacement")
+        self.server.rpc("approve", self.request(replace=True))
+        self.assertEqual(lifecycle("historical", captureErrors=True)["error"]["code"], "TDD_INCOMPLETE")
 
     def test_tdd_concurrency_recovery_and_approval_revision_binding(self) -> None:
         self._prepare_tdd()
@@ -2218,6 +2315,18 @@ class FoundationRuntimeTests(unittest.TestCase):
                 }),
             )
 
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "tdd", "text": "--cycle native-command --stage red --scope regression -- python -m pytest tests/test_feature.py"}),
+            )
+            # Historical completeness blocks expensive Review/Finalization before any Quality run.
+            for name in ("review", "finalize"):
+                with self.assertRaises(subprocess.CalledProcessError) as blocked:
+                    production.request("session.command", "--param", f"sessionID={session_id}", "--data", json.dumps({"name": name, "text": ""}))
+                self.assertIn("TDD_INCOMPLETE", blocked.exception.stderr)
+            with sqlite_connection(database_path(command_state, self.project)) as database:
+                self.assertEqual(database.execute("SELECT count(*) FROM quality_runs").fetchone(), (0,))
+
             shutil.rmtree(self.project / ".venv")
             subprocess.run(
                 [sys.executable, "-m", "venv", str(self.project / ".venv")],
@@ -2247,14 +2356,19 @@ class FoundationRuntimeTests(unittest.TestCase):
             (quality_tests.parent / "test_local_only.py").write_text(
                 "def test_local():\n    raise AssertionError\n", encoding="utf-8"
             )
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "gate", "text": "fast"}),
+            )
             for stage in ("green", "refactor"):
-                production.request(
-                    "session.command", "--param", f"sessionID={session_id}",
-                    "--data", json.dumps({
-                        "name": "tdd",
-                        "text": f"--cycle native-command --stage {stage} --scope feature -- python -m pytest tests/test_feature.py",
-                    }),
-                )
+                for scope in ("regression", "feature"):
+                    production.request(
+                        "session.command", "--param", f"sessionID={session_id}",
+                        "--data", json.dumps({
+                            "name": "tdd",
+                            "text": f"--cycle native-command --stage {stage} --scope {scope} -- python -m pytest tests/test_feature.py",
+                        }),
+                    )
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "gate", "text": "fast"}),
@@ -2294,8 +2408,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                 quality = database.execute(
                     "SELECT status, commands_json, wheel_json, sources_json, tests_json FROM quality_runs ORDER BY sequence"
                 ).fetchall()
-                self.assertEqual(len(quality), 1)
-                self.assertEqual(quality[0][0], "passed")
+                self.assertEqual(len(quality), 2)
+                self.assertEqual([row[0] for row in quality], ["passed", "passed"])
                 self.assertEqual(len(json.loads(quality[0][1])), 8)
                 self.assertEqual(json.loads(quality[0][2])["status"], "not_run")
                 self.assertIn("quality_sample.py", json.loads(quality[0][3]))
@@ -2417,7 +2531,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             review_record = completed_review["record"]
             self.assertEqual(review_record["status"], "passed")
             self.assertEqual(completed_review["criteria"], ["AC1"])
-            self.assertEqual(completed_review["tddStages"], ["red", "green", "refactor"])
+            self.assertEqual(completed_review["tddStages"], ["red", "red", "green", "green", "refactor", "refactor"])
             self.assertEqual(review_record["qualityRunId"], completed_review["qualityRunId"])
             self.assertEqual(
                 self.server.rpc("reviewLifecycle", {**review_request, "action": "ready"}),

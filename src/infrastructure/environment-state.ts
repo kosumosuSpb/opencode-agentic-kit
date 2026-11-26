@@ -83,6 +83,7 @@ export function reserveEnvironment(
     }
     const pending = database
       .query<{ pending: number }, []>(`SELECT 1 AS pending WHERE
+      EXISTS (SELECT 1 FROM current_checks WHERE json_extract(document, '$.status') = 'pending') OR
       EXISTS (SELECT 1 FROM tdd_operations WHERE status = 'pending') OR
       EXISTS (SELECT 1 FROM quality_runs WHERE status = 'pending') OR
       EXISTS (SELECT 1 FROM review_runs WHERE status = 'pending')`)

@@ -153,7 +153,7 @@ untracked files enter scope when Git does not ignore them. This applies equally
 to code, manifests, locks, config files and non-Python test fixtures.
 
 The inventory excludes Kit state, root build and dependency artifacts, Python
-cache directories, and generated egg metadata. Python Quality and staging also
+cache directories, and generated egg metadata. Python Quality and isolated Mutation/wheel workspaces also
 omit nested Kit state and directories reserved for environments or outputs,
 including `venv`, `.tox`, `dist`, `build`, `target`, and `node_modules`. Fingerprint keeps paths such as tracked
 sources under `dist` and `venv`, distinguishes deleted paths, and records
@@ -186,9 +186,21 @@ after a change to `local_impl.py` while the fingerprint stays the same.
 Checking the origin of collected tests alone leaves this case open. Static
 analyzers can also resolve implicit imports outside the project inventory.
 
-WF-03C should provide structured test evidence shared by TDD and Quality,
-verify the origins of collected tests, and investigate how to bind ordinary
-project imports and static analyzer imports to the inventory. Test code can
-also read arbitrary files. Interpreter and dependency environments are
-separate from the inventory. The preflight and staged workspaces do not
-provide OS sandbox isolation or prove the set of files read by Python tools.
+TDD and Quality already share structured test evidence and validate collected
+test origins. Binding every ordinary project import and static analyzer input
+to the inventory is [deferred as AUD-04B](technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint),
+not a mandatory WF-03C.2 milestone. Test code can also read arbitrary files.
+Interpreter and dependency environments are separate from the inventory.
+Preflight and the existing isolated Mutation/wheel workspaces do not provide
+OS sandbox isolation or prove the set of files read by Python tools. Ordinary
+TDD and Quality checks do not use staging.
+
+## Approved TDD completeness and current checks (v0.9)
+
+Every cycle in the current Approval Revision's `agentic-plan` must have confirmed RED, GREEN and REFACTOR operations for both feature and regression. Either scope may run first within a stage; both must complete before the next stage. Pending, failed and aborted runs never fulfill a required operation. Diagnostics name missing cycle/stage/scope runs and direct Developer to the approved Plan commands.
+
+Completed TDD is immutable development history for that Approval Revision. Later source fixes do not require repeating RED. Review and Finalization first validate complete history, then automatically refresh missing successful approved commands for the current workflow fingerprint (including Environment Revision), before starting VERIFY/FULL. Identical commands run once when their structured report proves every required test passed. Current TDD successes can supply this proof; a generic Quality PASS cannot.
+
+Review creation, result publication, readiness and Acceptance revalidate history and current checks. A failed refresh blocks readiness and preserves TDD history. Replacing Approval invalidates applicability to the new Plan. Independent `/gate fast`, `/gate verify` and `/gate full` remain available during unfinished development. Reviewer remains read-only and receives historical TDD plus current structured checks.
+
+Fingerprint limitations are documented in [AUD-04B](technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint); ordinary execution is not sandbox isolation.

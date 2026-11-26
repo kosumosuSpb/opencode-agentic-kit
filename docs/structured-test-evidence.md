@@ -58,7 +58,7 @@ preserving the existing isolated import environment.
 
 The TypeScript gate copies the bridge into its instrumented runtime and verifies
 execution from the extracted npm package. Framework integration tests use an already
-prepared interpreter selected with `AGENTIC_EVIDENCE_PYTHON` (default `/usr/bin/python3`);
+prepared interpreter selected with `AGENTIC_EVIDENCE_PYTHON` (default the local `.venv-dev/bin/python`, prepared with `npm run setup:test`);
 it must already provide pytest. The adapters themselves install nothing.
 
 Contracts checked against CPython unittest 3.13.5 and pytest 9.2.0. Public APIs:

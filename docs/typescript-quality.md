@@ -11,7 +11,13 @@ Install both locked dependency trees from the repository root:
 ```sh
 npm ci --ignore-scripts
 npm --prefix quality/depcruise ci --ignore-scripts
+npm run setup:test
 ```
+
+The explicit `setup:test` command prepares the permanent, gitignored `.venv-dev`
+with the pinned development test dependencies. Normal tests and Gates check
+prerequisites without installing anything; `AGENTIC_EVIDENCE_PYTHON` can select
+an absolute prepared interpreter instead. See [development prerequisites](development.md#development-test-prerequisites).
 
 The second tree isolates dependency-cruiser's TypeScript 6 compiler. The
 project still typechecks with TypeScript 7.0.2. The shared `tsconfig.json`

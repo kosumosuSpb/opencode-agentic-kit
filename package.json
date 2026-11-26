@@ -14,13 +14,15 @@
     "opencode": "2.4.1"
   },
   "scripts": {
-    "test": "node --test tests_ts/*.test.ts",
-    "test:integration": "python3 -m unittest discover -s tests_integration -p 'test_*.py' -v",
+    "test": "node quality/development-tests.mjs test",
+    "test:integration": "node quality/development-tests.mjs integration",
     "typecheck": "tsc -p tsconfig.json",
     "lint": "biome check src tests_ts tests/fixtures/foundation-runtime",
     "gate:fast": "node quality/gate.mjs fast",
     "gate:verify": "node quality/gate.mjs verify",
-    "gate:full": "node quality/gate.mjs full"
+    "gate:full": "node quality/gate.mjs full",
+    "setup:test": "node quality/development-tests.mjs prepare",
+    "test:prerequisites": "node quality/development-tests.mjs check"
   },
   "devDependencies": {
     "@barney-media/crap-typescript": "2.0.2",

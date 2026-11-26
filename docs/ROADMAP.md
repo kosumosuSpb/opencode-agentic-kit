@@ -81,3 +81,7 @@ Python, virtual environment, тестового toolchain и зависимос�
 нескольких независимых реальных проектах.
 
 Roadmap не задаёт сроки и не является обещанием реализовать все направления.
+
+## WF-03D scope decision
+
+WF-03C.2 is excluded from the current roadmap. [AUD-04B is deferred technical debt](technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint) and does not block v0.9.0. Staging experiments remain historical materials.

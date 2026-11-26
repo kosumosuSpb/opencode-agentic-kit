@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { ApprovalBaseline, ApprovalRevision } from "./approval.ts";
-import { acceptanceCriterionIds } from "./design-contract.ts";
+import { assertCurrentProofs, type CurrentProof } from "./current-checks.ts";
+import { acceptanceCriterionIds, approvedPlanCycles } from "./design-contract.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ProjectIdentity } from "./project.ts";
 import type { QualityRun } from "./quality.ts";
 import { type ReviewResult, validateReviewResult } from "./review-result.ts";
-import { assertTddOperationIntegrity, type TddEvidenceView } from "./tdd.ts";
+import { assertTddPlanEvidence, type TddEvidenceView } from "./tdd.ts";
 
 export type ReviewLevel = "verify" | "full";
 export type ReviewStatus = "pending" | "passed" | "rejected" | "exception" | "aborted";
@@ -31,6 +32,7 @@ export interface ReviewContext {
   criteria: string[];
   quality: QualityRun;
   tdd: TddEvidenceView;
+  currentChecks: CurrentProof[];
 }
 
 export interface ReviewRecord extends ReviewBinding {
@@ -67,6 +69,9 @@ export interface ReviewServiceOptions {
   latestQuality: (level: ReviewLevel) => QualityRun | undefined;
   /** Uses TDDService.evidence(), not model-supplied reports. */
   tddEvidence: () => TddEvidenceView;
+  currentChecks: (fingerprint: string) => CurrentProof[];
+  refreshChecks: () => Promise<void>;
+  stateToken: () => string;
   fingerprint: () => Promise<string>;
   reviewId?: () => string;
   ownerId?: string;
@@ -102,10 +107,6 @@ function assertBinding(expected: ReviewBinding, current: ReviewBinding): void {
   if (Object.entries(current).some(([key, value]) => expected[key as keyof ReviewBinding] !== value)) stale();
 }
 
-function assertReviewTdd(tdd: TddEvidenceView): void {
-  for (const operation of [...tdd.completed, ...tdd.audit]) assertTddOperationIntegrity(operation);
-}
-
 export class ReviewService {
   readonly #options: ReviewServiceOptions;
   readonly #ownerId: string;
@@ -122,6 +123,10 @@ export class ReviewService {
   }
 
   async begin(level: ReviewLevel): Promise<{ record: ReviewRecord; context: ReviewContext }> {
+    const baseline = this.#options.activeContext();
+    this.#historical();
+    await this.#options.refreshChecks();
+    if (!isDeepStrictEqual(baseline, this.#options.activeContext())) stale();
     const context = await this.#capture(level);
     const record: ReviewRecord = {
       ...context.binding,
@@ -189,9 +194,12 @@ export class ReviewService {
   async ready(level: ReviewLevel): Promise<ReviewRecord> {
     const baseline = this.#options.activeContext();
     const record = this.#options.repository.latest(baseline.taskId, level);
+    if (record && record.approvalRevisionId !== baseline.revisionId) stale();
+    this.#historical();
     if (record?.status !== "passed" || record.sessionId === null || record.completedAt === null) {
       throw new WorkflowError("REVIEW_NOT_PASSED", "The latest Review must be completed and passed");
     }
+    if (record.approvalRevisionId !== baseline.revisionId || record.taskId !== baseline.taskId) stale();
     const context = await this.#capture(level);
     assertBinding(record, context.binding);
     this.assertReadyRecord(record);
@@ -236,9 +244,17 @@ export class ReviewService {
   }
 
   async #capture(level: ReviewLevel): Promise<ReviewContext> {
+    this.#historical();
+    const baseline = this.#options.activeContext();
+    const token = this.#options.stateToken();
     const receipt = await this.#options.readyQuality(level);
     const fingerprint = await this.#options.fingerprint();
-    if (fingerprint !== receipt.fingerprint) stale();
+    if (
+      fingerprint !== receipt.fingerprint ||
+      token !== this.#options.stateToken() ||
+      !isDeepStrictEqual(baseline, this.#options.activeContext())
+    )
+      stale();
     const context = this.#context(level, receipt);
     this.#assertCurrent(context.binding);
     return context;
@@ -248,6 +264,19 @@ export class ReviewService {
     const latest = this.#options.latestQuality(expected.level);
     if (latest === undefined) stale();
     assertBinding(expected, this.#context(expected.level, latest).binding);
+  }
+
+  #historical(): void {
+    const baseline = this.#options.activeContext();
+    const revision = this.#options.currentApproval(baseline.taskId);
+    if (!revision || revision.id !== baseline.revisionId) stale();
+    assertTddPlanEvidence(this.#options.tddEvidence(), {
+      projectId: this.#options.project.id,
+      taskId: baseline.taskId,
+      approvalRevisionId: baseline.revisionId,
+      cycles: approvedPlanCycles(revision.planContent),
+      criteria: acceptanceCriterionIds(revision.specContent, "Spec"),
+    });
   }
 
   #context(level: ReviewLevel, receipt: QualityRun): ReviewContext {
@@ -282,14 +311,19 @@ export class ReviewService {
       )
     )
       stale();
-    assertReviewTdd(tdd);
-    const pending = tdd.audit.find((operation) => operation.status === "pending");
-    if (pending !== undefined) {
-      throw new WorkflowError("REVIEW_TDD_PENDING", "Finish or recover the pending TDD operation before Review", {
-        operationId: pending.id,
-        cycleId: pending.cycleId,
-      });
-    }
+    this.#historical();
+    const currentChecks = this.#options.currentChecks(receipt.fingerprint);
+    assertCurrentProofs(
+      currentChecks,
+      {
+        projectId: project.id,
+        taskId: baseline.taskId,
+        approvalRevisionId: baseline.revisionId,
+        cycles: approvedPlanCycles(revision.planContent),
+        criteria: acceptanceCriterionIds(revision.specContent, "Spec"),
+      },
+      receipt.fingerprint,
+    );
     return {
       binding: {
         projectId: project.id,
@@ -301,13 +335,14 @@ export class ReviewService {
         level,
         qualityRunId: receipt.id,
         qualitySha256: evidenceDigest(receipt),
-        tddSha256: evidenceDigest(tdd),
+        tddSha256: evidenceDigest({ tdd, currentChecks, stateToken: this.#options.stateToken() }),
       },
       spec: revision.specContent,
       plan: revision.planContent,
       criteria: acceptanceCriterionIds(revision.specContent, "Spec"),
       quality: structuredClone(receipt),
       tdd: structuredClone(tdd),
+      currentChecks: structuredClone(currentChecks),
     };
   }
 }

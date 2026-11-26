@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Plugin } from "@opencode/plugin";
+import { currentCheckResult } from "../core/current-checks.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import type { ReviewContext, ReviewRecord } from "../core/review.ts";
@@ -74,6 +75,7 @@ function reviewPrompt(context: ReviewContext): string {
       return { ...operation, result: { ...operation.result, stdout: "", stderr: "" } };
     });
   }
+  const currentChecks = context.currentChecks.map((check) => ({ ...check, result: currentCheckResult(check.result) }));
   return [
     "Perform an independent read-only review of the current project against the approved Spec and Plan.",
     "Use agentic_review_files and agentic_review_read to inspect implementation and tests. Do not modify anything.",
@@ -81,7 +83,7 @@ function reviewPrompt(context: ReviewContext): string {
     "Assess every approved acceptance criterion with concrete evidence; reject unresolved criteria or blocking findings.",
     "Major and process findings block PASS; minor findings may be nonblocking. Use exception if unable to complete.",
     "Submit exactly one structured result using agentic_review_submit, then finish. Plain text is not a verdict.",
-    JSON.stringify({ ...context, tdd }),
+    JSON.stringify({ ...context, tdd, currentChecks }),
   ].join("\n\n");
 }
 

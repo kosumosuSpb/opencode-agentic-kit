@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin";
 import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
 import { type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
+import { CurrentCheckService } from "./core/current-checks.ts";
 import { describeError, WorkflowError } from "./core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
 import { type QualityRun, QualityService } from "./core/quality.ts";
@@ -126,6 +127,7 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
     repository: store.tdd,
     executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
     resolveCommand: (command) => profile.resolve(command),
+    approvedPlan: () => approval.tddPlan(),
     approvedCycle: (id) => approval.tddCycle(id),
     activeContext: () => {
       const taskId = tasks.getActiveContext().taskId;
@@ -133,6 +135,34 @@ function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
       const baseline = approval.validateCurrent();
       return { taskId, approvalRevisionId: baseline.revisionId };
     },
+    fingerprint: () => workflowFingerprint(project.root, store.database),
+  });
+}
+
+function currentCheckService(project: ProjectIdentity, store: SqliteStore): CurrentCheckService {
+  const approval = new ApprovalService(
+    new TaskService(project, store.tasks),
+    store.approvals,
+    new ApprovalFiles(project.root),
+  );
+  const tdd = tddService(project, store);
+  const uv = process.env.AGENTIC_UV_EXECUTABLE;
+  const profile = new PythonTestCommandProfile(project.root, uv === undefined ? {} : { trustedUvExecutable: uv });
+  return new CurrentCheckService({
+    project,
+    repository: store.currentChecks,
+    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
+    resolveCommand: (command) => profile.resolve(command),
+    contract: () => {
+      const baseline = approval.validateCurrent();
+      return {
+        ...approval.tddPlan(),
+        projectId: project.id,
+        taskId: baseline.taskId,
+        approvalRevisionId: baseline.revisionId,
+      };
+    },
+    tddEvidence: () => tdd.evidence(),
     fingerprint: () => workflowFingerprint(project.root, store.database),
   });
 }
@@ -146,6 +176,7 @@ function reviewService(
   const tasks = new TaskService(project, store.tasks);
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   const tdd = tddService(project, store);
+  const checks = currentCheckService(project, store);
   return new ReviewService({
     project,
     repository: store.reviews,
@@ -160,6 +191,9 @@ function reviewService(
     },
     latestQuality: (level) => store.quality.latest(project.id, level),
     tddEvidence: () => tdd.evidence(),
+    currentChecks: (fingerprint) => checks.ready(fingerprint),
+    refreshChecks: () => checks.ensure(),
+    stateToken: () => environmentStateToken(store.database),
     fingerprint: () => workflowFingerprint(project.root, store.database),
   });
 }
@@ -438,6 +472,8 @@ export default Plugin.define({
           const store = await SqliteStore.open(project.id);
           const cancellation = review.watchCancellation(sessionID);
           try {
+            tddService(project, store).evidence();
+            await currentCheckService(project, store).ensure(cancellation.signal);
             const runtime = await review.runtime(project);
             const quality = qualityService(project, store);
             await quality.runVerify(cancellation.signal);
@@ -467,6 +503,8 @@ export default Plugin.define({
           const store = await SqliteStore.open(project.id);
           const cancellation = review.watchCancellation(sessionID);
           try {
+            tddService(project, store).evidence();
+            await currentCheckService(project, store).ensure(cancellation.signal);
             const runtime = await review.runtime(project);
             const quality = qualityService(project, store);
             const full = await quality.runFull(cancellation.signal);

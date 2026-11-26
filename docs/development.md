@@ -128,3 +128,9 @@ installer recovery, symlink safety, coverage и wheel isolation. Node mock suite
 
 Не выполняй commit, tag, push, deploy или publication без отдельного человеческого
 решения.
+
+## Development test prerequisites
+
+Run `npm run setup:test` explicitly once to prepare the permanent, gitignored `.venv-dev` using `requirements-dev-test.txt` (pytest 9.2.0, pytest-cov 7.1.0, coverage 7.17.3). This modifies only the local development environment. Gates never install dependencies. `npm run test:prerequisites` checks the environment and reports actionable errors; `npm test` and TypeScript Quality Gates run the same check before their Python-dependent fixtures.
+
+Set `AGENTIC_EVIDENCE_PYTHON=/absolute/path/to/prepared/python` to override the interpreter. The override must provide the pinned versions. These are Kit development dependencies, not TypeScript Core runtime or future language-profile requirements.

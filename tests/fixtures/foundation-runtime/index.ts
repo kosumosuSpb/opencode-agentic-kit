@@ -584,6 +584,7 @@ export default Plugin.define({
                 repository: store,
                 executor: pythonWorkflowExecutor(project.root, new ProcessExecutor({ killGraceMs: 20 })),
                 resolveCommand: async (command) => await profile.resolve(command),
+                approvedPlan: () => approval.tddPlan(),
                 approvedCycle: (id) => approval.tddCycle(id),
                 activeContext: () => {
                   const taskId = tasks.getActiveContext().taskId;
@@ -671,10 +672,17 @@ export default Plugin.define({
         async (raw) =>
           await capture(raw, () =>
             useStore(raw, async (store, project) => {
-              const { review } = reviewFixtureService(project, store, {
+              const { review, tdd, checks } = reviewFixtureService(project, store, {
                 ...(raw.crapperPath === undefined ? {} : { trustedCrapperExecutable: raw.crapperPath }),
                 ...(raw.dryerPath === undefined ? {} : { trustedDryerExecutable: raw.dryerPath }),
               });
+              if (raw.action === "historical") return tdd.evidence();
+              if (raw.action === "refresh") {
+                await checks.ensure();
+                return checks.ready(await workflowFingerprint(project.root, store.database));
+              }
+              if (raw.action === "current-ready")
+                return checks.ready(await workflowFingerprint(project.root, store.database));
               if (raw.action === "ready") return await review.ready("verify");
               if (raw.action !== "complete") throw new Error("Unknown Review lifecycle action");
               const { record, context } = await review.begin("verify");

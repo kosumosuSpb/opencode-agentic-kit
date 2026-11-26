@@ -4,10 +4,10 @@ import { WorkflowError } from "../core/errors.ts";
 import {
   assertTddApproval,
   assertTddOperationIntegrity,
+  assertTddTransition,
   type ProcessExecution,
   type TddOperation,
   type TddRepository,
-  type TddStage,
 } from "../core/tdd.ts";
 import type { TestEvidence } from "../core/test-evidence.ts";
 import { environmentRevision } from "./environment-state.ts";
@@ -87,7 +87,7 @@ export class SqliteTddRepository implements TddRepository {
         );
       }
       const completed = this.#completedCycle(operation);
-      this.#validateTransition(completed, operation);
+      assertTddTransition(completed, operation);
       this.database.execute(
         `INSERT INTO tdd_operations(id, project_id, task_id, approval_revision_id, cycle_id, stage, scope,
           expected_failure, expected_test_id, command_json, owner_id, owner_pid, status, fingerprint_before, started_at)
@@ -186,30 +186,12 @@ export class SqliteTddRepository implements TddRepository {
     }
   }
 
-  #completedCycle(operation: Pick<TddOperation, "taskId" | "approvalRevisionId" | "cycleId">): SqlTddOperation[] {
+  #completedCycle(operation: Pick<TddOperation, "taskId" | "approvalRevisionId" | "cycleId">): TddOperation[] {
     return this.database
       .query<SqlTddOperation, [string, string, string]>(`${this.#select()}
         WHERE task_id = ? AND approval_revision_id = ? AND cycle_id = ? AND status = 'completed' ORDER BY sequence`)
-      .all(operation.taskId, operation.approvalRevisionId, operation.cycleId);
-  }
-
-  #validateTransition(completed: SqlTddOperation[], operation: Pick<TddOperation, "stage" | "scope">): void {
-    if (completed.some((item) => item.stage === operation.stage && item.scope === operation.scope)) {
-      throw new WorkflowError("TDD_SCOPE_DUPLICATE", `${operation.stage}/${operation.scope} is already recorded`);
-    }
-    if (completed.length === 0) {
-      if (operation.stage !== "red")
-        throw new WorkflowError("TDD_ORDER", `${operation.stage} requires RED feature evidence`);
-      return;
-    }
-    const current = completed.at(-1)?.stage;
-    if (current === undefined) throw new WorkflowError("INVALID_STATE", "TDD cycle has no current stage");
-    const currentIndex = (["red", "green", "refactor"] as TddStage[]).indexOf(current);
-    const targetIndex = (["red", "green", "refactor"] as TddStage[]).indexOf(operation.stage);
-    const scopes = new Set(completed.filter((item) => item.stage === current).map((item) => item.scope));
-    if (targetIndex === currentIndex) return;
-    if (targetIndex === currentIndex + 1 && scopes.has("feature")) return;
-    throw new WorkflowError("TDD_ORDER", `Cannot record ${operation.stage}/${operation.scope} after ${current}`);
+      .all(operation.taskId, operation.approvalRevisionId, operation.cycleId)
+      .map((row) => this.#map(row));
   }
 
   #byId(id: string): SqlTddOperation | undefined {

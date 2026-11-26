@@ -1,5 +1,7 @@
 # AUD-04B staged execution experiment
 
+> Historical record: the former WF-03C.2 recommendation is superseded. [AUD-04B is deferred](../technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint) and does not block v0.9.0. Experimental results below are retained unchanged.
+
 Run `AGENTIC_EVIDENCE_PYTHON=<prepared Python with pytest/pytest-cov/coverage/mypy> node experiments/wf-03c/staged-execution.mjs`.
 The script creates temporary Git projects and calls the production `copyProjectFiles()`.
 It changes only temporary projects/environments; the prepared interpreter and installed

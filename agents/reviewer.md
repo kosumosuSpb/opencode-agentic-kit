@@ -129,3 +129,7 @@ permissions:
   `/accept <review-id>` сохраняется для совместимости и принимает только текущий review.
 
 Не создавай Git-коммиты и не выполняй push/deploy/publish.
+
+## Historical and current evidence (native v0.9)
+
+Require all six confirmed stage/scope operations in every approved Plan cycle. Aborted, failed, foreign or pending operations do not prove completeness. Historical TDD establishes development for one Approval Revision; successful approved command reports at the current workflow fingerprint establish current behavior. Source fixes do not require repeating historical RED. Inspect both supplied views and the current VERIFY/FULL receipt; a generic Quality PASS alone cannot prove a specific approved command or required test. Refresh occurs before the independent session; Reviewer must not execute tests or change evidence.

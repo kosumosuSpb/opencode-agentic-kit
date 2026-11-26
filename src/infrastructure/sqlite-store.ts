@@ -5,6 +5,7 @@ import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import type { ProcessExecution, TddOperation, TddRepository } from "../core/tdd.ts";
 import { SqliteAcceptanceRepository } from "./sqlite-acceptance-repository.ts";
 import { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
+import { SqliteCurrentCheckRepository } from "./sqlite-current-check-repository.ts";
 import { SqliteDatabase } from "./sqlite-database.ts";
 import { SqliteQualityRepository } from "./sqlite-quality-repository.ts";
 import { SqliteReviewRepository } from "./sqlite-review-repository.ts";
@@ -20,10 +21,12 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
   readonly tdd: SqliteTddRepository;
   readonly quality: SqliteQualityRepository;
   readonly reviews: SqliteReviewRepository;
+  readonly currentChecks: SqliteCurrentCheckRepository;
   readonly acceptance: SqliteAcceptanceRepository;
 
   private constructor(database: SqliteDatabase) {
     this.database = database;
+    this.currentChecks = new SqliteCurrentCheckRepository(database);
     this.tasks = new SqliteTaskRepository(database);
     this.approvals = new SqliteApprovalRepository(database, this.tasks);
     this.tdd = new SqliteTddRepository(database, this.tasks, this.approvals);

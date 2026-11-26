@@ -302,7 +302,7 @@ function assertInventory(report: TestReport, evidence: TestEvidence): void {
   }
 }
 
-export function assertTestEvidence(
+function assertTestEvidence(
   evidence: TestEvidence | undefined,
   result: Pick<TestProcess, "command" | "exitCode" | "signal" | "termination" | "outputSha256">,
   binding: TestRunBinding,

@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { AcceptanceService } from "../src/core/acceptance.ts";
 import type { ApprovalRevision } from "../src/core/approval.ts";
 import { WorkflowError } from "../src/core/errors.ts";
 import type { QualityRun } from "../src/core/quality.ts";
 import { type ReviewRecord, type ReviewRepository, ReviewService } from "../src/core/review.ts";
 import type { TddEvidenceView, TddOperation } from "../src/core/tdd.ts";
 
+import { completedPlan, planDocument } from "../tests/fixtures/foundation-runtime/tdd-plan-fixture.ts";
+
 const code = (expected: string) => (error: unknown) => error instanceof WorkflowError && error.code === expected;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const spec = "# Spec\n- AC1: behavior\n- AC2: regression\n```md\nAC99: example\n```\n";
-const plan = "# Plan\n**AC1:** implementation\n- AC2: regression\n```md\nAC98: plan example\n```\n";
+const plan = planDocument;
 const result = {
   verdict: "pass",
   summary: "Reviewed",
@@ -66,8 +69,9 @@ function fixture() {
   const state = {
     revision,
     fingerprint: "tree",
+    token: "environment",
     taskId: "task",
-    evidence: { completed: [], audit: [] } as TddEvidenceView,
+    evidence: { completed: completedPlan(), audit: [] } as TddEvidenceView,
     receipt: {
       id: "gate",
       projectId: "project",
@@ -110,6 +114,15 @@ function fixture() {
     },
     latestQuality: () => structuredClone(state.receipt),
     tddEvidence: () => structuredClone(state.evidence),
+    currentChecks: () =>
+      state.evidence.completed
+        .filter((o) => o.stage === "refactor" && o.result)
+        .map((o) => {
+          assert(o.result?.testEvidence);
+          return { binding: o.result.testEvidence.binding, result: o.result };
+        }),
+    refreshChecks: async () => {},
+    stateToken: () => state.token,
     fingerprint: async () => state.fingerprint,
     reviewId: () => `review-${++sequence}`,
     ownerId: "owner",
@@ -287,7 +300,7 @@ function pendingTdd(): TddOperation {
     projectId: "project",
     taskId: "task",
     approvalRevisionId: "rev",
-    cycleId: "feature",
+    cycleId: "value",
     stage: "red",
     scope: "feature",
     expectedFailure: "missing behavior",
@@ -313,7 +326,7 @@ test("pending TDD blocks Review reservation while historical aborted operations 
   pending.failure = "earlier test execution aborted";
   const { record, context } = await service.begin("verify");
   assert.equal(context.tdd.audit[0]?.status, "aborted");
-  assert.equal(Object.hasOwn(context, "acceptanceChecks"), false);
+  assert.equal(context.currentChecks.length, 2);
   service.assignSession(record.id, "reviewer");
   assert.equal((await service.complete(record.id, "reviewer", result)).status, "passed");
 });
@@ -365,4 +378,85 @@ test("Review rejects legacy completed TDD without structured evidence", async ()
   const legacy = { ...pendingTdd(), status: "completed" as const, completedAt: "now", fingerprintAfter: "tree" };
   state.evidence.completed.push(legacy);
   await assert.rejects(service.begin("verify"), code("INVALID_TDD_EVIDENCE"));
+});
+
+test("empty or partial approved TDD blocks direct VERIFY and FULL before Quality readiness", async () => {
+  for (const completed of [[], completedPlan().slice(0, 5)]) {
+    const { service, state, repo } = fixture();
+    state.evidence.completed = completed;
+    let called = false;
+    state.onReady = () => {
+      called = true;
+    };
+    for (const level of ["verify", "full"] as const) await assert.rejects(service.begin(level), code("TDD_INCOMPLETE"));
+    assert.equal(called, false);
+    assert.equal(repo.records.length, 0);
+  }
+});
+
+test("environment and current proof changes during Review prevent publication and readiness", async () => {
+  for (const change of ["environment", "current-proof"] as const) {
+    const { service, state, repo } = fixture();
+    const { record } = await service.begin("verify");
+    service.assignSession(record.id, "reviewer");
+    repo.beforeWrite = () => {
+      if (change === "environment") state.token = "new-environment";
+      else state.evidence.completed = state.evidence.completed.slice(0, 4);
+    };
+    await assert.rejects(service.complete(record.id, "reviewer", result));
+    assert.equal(repo.get(record.id)?.status, "pending");
+  }
+});
+
+test("Acceptance rechecks incomplete history at preparation and after human confirmation", async () => {
+  const { service, state } = fixture();
+  state.receipt.level = "full";
+  const { record } = await service.begin("full");
+  service.assignSession(record.id, "reviewer");
+  await service.complete(record.id, "reviewer", result);
+  const acceptance = new AcceptanceService({
+    activeTask: () => ({ id: "task", createdAt: "now", completedAt: null }),
+    readyReview: () => service.ready("full"),
+    assertReadyReview: (review) => service.assertReadyRecord(review),
+    repository: {
+      get: () => undefined,
+      accept: (_receipt, guard) => {
+        guard();
+        assert.fail("Incomplete evidence must not be accepted");
+      },
+    },
+  });
+  const prepared = await acceptance.prepare();
+  assert.equal(prepared.kind, "confirm");
+  state.evidence.completed = state.evidence.completed.slice(0, 5);
+  await assert.rejects(acceptance.prepare(), code("TDD_INCOMPLETE"));
+  assert(prepared.kind === "confirm");
+  await assert.rejects(acceptance.acceptPrepared(prepared, "human"), code("TDD_INCOMPLETE"));
+});
+
+test("replacement of valid current proof inside publication invalidates the captured binding", async () => {
+  const { service, options, repo } = fixture();
+  const read = options.currentChecks;
+  let replacement = false;
+  options.currentChecks = (fingerprint) =>
+    read(fingerprint).map((proof) =>
+      replacement ? { ...proof, result: { ...proof.result, outputExcerpt: "later successful execution" } } : proof,
+    );
+  const { record } = await service.begin("verify");
+  service.assignSession(record.id, "reviewer");
+  repo.beforeWrite = () => {
+    replacement = true;
+  };
+  await assert.rejects(service.complete(record.id, "reviewer", result), code("STALE_REVIEW"));
+  assert.equal(repo.get(record.id)?.status, "pending");
+});
+
+test("task changes while refreshing checks stop Review before Quality readiness", async () => {
+  const { service, options, state, repo } = fixture();
+  options.refreshChecks = async () => {
+    state.taskId = "other";
+  };
+  state.onReady = () => assert.fail("Changed task must be rejected before reading Quality");
+  await assert.rejects(service.begin("verify"), code("STALE_REVIEW"));
+  assert.equal(repo.records.length, 0);
 });

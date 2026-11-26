@@ -1,11 +1,12 @@
 import { ApprovalService } from "../../../src/core/approval.ts";
-import { fingerprint } from "../../../src/core/fingerprint.ts";
+import { CurrentCheckService } from "../../../src/core/current-checks.ts";
 import type { ProjectIdentity } from "../../../src/core/project.ts";
 import { QualityService } from "../../../src/core/quality.ts";
 import { ReviewService } from "../../../src/core/review.ts";
 import { TaskService } from "../../../src/core/tasks.ts";
 import { TDDService } from "../../../src/core/tdd.ts";
 import { ApprovalFiles } from "../../../src/infrastructure/approval-files.ts";
+import { environmentStateToken, workflowFingerprint } from "../../../src/infrastructure/environment-state.ts";
 import { ProcessExecutor } from "../../../src/infrastructure/process-executor.ts";
 import {
   PythonQualityProfile,
@@ -20,7 +21,7 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
   const tasks = new TaskService(project, store.tasks);
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   const current = () => approval.validateCurrent();
-  const worktree = () => fingerprint(project.root);
+  const worktree = () => workflowFingerprint(project.root, store.database);
   const executor = pythonWorkflowExecutor(project.root, new ProcessExecutor());
   const testProfile = new PythonTestCommandProfile(project.root);
   const tdd = new TDDService({
@@ -28,6 +29,7 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
     repository: store.tdd,
     executor,
     resolveCommand: (command) => testProfile.resolve(command),
+    approvedPlan: () => approval.tddPlan(),
     approvedCycle: (id) => approval.tddCycle(id),
     activeContext: () => {
       const baseline = current();
@@ -51,6 +53,23 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
     },
     fingerprint: worktree,
   });
+  const checks = new CurrentCheckService({
+    project,
+    repository: store.currentChecks,
+    executor,
+    resolveCommand: (command) => testProfile.resolve(command),
+    contract: () => {
+      const baseline = current();
+      return {
+        ...approval.tddPlan(),
+        projectId: project.id,
+        taskId: baseline.taskId,
+        approvalRevisionId: baseline.revisionId,
+      };
+    },
+    tddEvidence: () => tdd.evidence(),
+    fingerprint: worktree,
+  });
   const review = new ReviewService({
     project,
     repository: store.reviews,
@@ -59,7 +78,10 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
     readyQuality: (level) => (level === "verify" ? quality.readyVerify() : quality.readyFull()),
     latestQuality: (level) => store.quality.latest(project.id, level),
     tddEvidence: () => tdd.evidence(),
+    currentChecks: (fingerprint) => checks.ready(fingerprint),
+    refreshChecks: () => checks.ensure(),
+    stateToken: () => environmentStateToken(store.database),
     fingerprint: worktree,
   });
-  return { review, quality, tdd };
+  return { review, quality, tdd, checks };
 }

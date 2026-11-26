@@ -90,6 +90,7 @@ export interface TDDServiceOptions {
   resolveCommand: (command: readonly string[]) => Promise<string[]>;
   activeContext: () => { taskId: string; approvalRevisionId: string | null };
   fingerprint: () => Promise<string>;
+  approvedPlan: () => Pick<TddPlanContract, "cycles" | "criteria">;
   approvedCycle: (cycleId: string) => { feature: string[]; regression: string[]; expectedRed: ExpectedRed };
   operationId?: () => string;
   now?: () => string;
@@ -144,6 +145,9 @@ export function assertTddOperationIntegrity(operation: TddOperation): void {
 
 function assertOperationProvenance(operation: TddOperation): void {
   if (
+    !STAGES.includes(operation.stage) ||
+    !["feature", "regression"].includes(operation.scope) ||
+    !["pending", "completed", "aborted"].includes(operation.status) ||
     !Array.isArray(operation.command) ||
     !operation.command.length ||
     typeof operation.fingerprintBefore !== "string" ||
@@ -158,8 +162,10 @@ function assertOperationProvenance(operation: TddOperation): void {
 function assertCompletedOperation(operation: TddOperation): void {
   try {
     if (
+      operation.failure !== undefined ||
       !operation.result ||
       operation.fingerprintAfter !== operation.fingerprintBefore ||
+      JSON.stringify(operation.command) !== JSON.stringify(operation.result.command) ||
       !operation.expectedTestId ||
       !operation.expectedFailure ||
       !/^[0-9a-f]{64}$/u.test(operation.result.outputSha256)
@@ -303,6 +309,19 @@ export class TDDService {
   }
 
   evidence(): TddEvidenceView {
+    const view = this.history();
+    const context = this.#options.activeContext();
+    if (context.approvalRevisionId === null) throw new WorkflowError("NO_APPROVAL", "Approve the active task first");
+    assertTddPlanEvidence(view, {
+      ...this.#options.approvedPlan(),
+      projectId: this.#options.project.id,
+      taskId: context.taskId,
+      approvalRevisionId: context.approvalRevisionId,
+    });
+    return view;
+  }
+
+  history(): TddEvidenceView {
     const context = this.#options.activeContext();
     if (context.approvalRevisionId === null)
       throw new WorkflowError("NO_APPROVAL", "The active task has no approved baseline");
@@ -317,4 +336,92 @@ export class TDDService {
       audit: operations.filter((operation) => operation.status !== "completed"),
     };
   }
+}
+
+export interface TddPlanContract {
+  projectId: string;
+  taskId: string;
+  approvalRevisionId: string;
+  cycles: { id: string; criteria: string[]; feature: string[]; regression: string[]; expectedRed: ExpectedRed }[];
+  criteria: string[];
+}
+
+export function assertTddTransition(
+  completed: Pick<TddOperation, "stage" | "scope">[],
+  target: Pick<TddOperation, "stage" | "scope">,
+): void {
+  if (completed.some((item) => item.stage === target.stage && item.scope === target.scope))
+    throw new WorkflowError("TDD_SCOPE_DUPLICATE", `${target.stage}/${target.scope} is already recorded`);
+  const current = completed.at(-1)?.stage ?? "red";
+  const currentIndex = STAGES.indexOf(current);
+  const targetIndex = STAGES.indexOf(target.stage);
+  if (targetIndex === currentIndex) return;
+  const scopes = new Set(completed.filter((item) => item.stage === current).map((item) => item.scope));
+  if (targetIndex === currentIndex + 1 && scopes.has("feature") && scopes.has("regression")) return;
+  throw new WorkflowError(
+    "TDD_ORDER",
+    `Cannot record ${target.stage}/${target.scope}; complete ${current}/feature and ${current}/regression first`,
+  );
+}
+
+function assertPlanOperation(operation: TddOperation, contract: TddPlanContract): void {
+  if (
+    operation.projectId !== contract.projectId ||
+    operation.taskId !== contract.taskId ||
+    operation.approvalRevisionId !== contract.approvalRevisionId
+  )
+    throw new WorkflowError(
+      "INVALID_TDD_EVIDENCE",
+      "TDD evidence belongs to another project, task or Approval Revision",
+    );
+  const cycle = contract.cycles.find((item) => item.id === operation.cycleId);
+  if (!cycle) throw new WorkflowError("INVALID_TDD_EVIDENCE", `Unapproved TDD cycle: ${operation.cycleId}`);
+  assertTddOperationIntegrity(operation);
+  assertTddApproval(operation, cycle);
+}
+
+/** Historical proof is revision-bound, and deliberately does not require today's fingerprint. */
+export function assertTddPlanEvidence(view: TddEvidenceView, contract: TddPlanContract): void {
+  const ids = new Set<string>();
+  const cycles = new Map<string, TddOperation[]>();
+  for (const operation of [...view.completed, ...view.audit]) {
+    assertPlanOperation(operation, contract);
+    if (ids.has(operation.id) || view.completed.includes(operation) !== (operation.status === "completed"))
+      throw new WorkflowError("INVALID_TDD_EVIDENCE", "Duplicate or contradictory TDD history");
+    ids.add(operation.id);
+    if (operation.status === "pending")
+      throw new WorkflowError(
+        "REVIEW_TDD_PENDING",
+        `Finish or recover pending ${operation.cycleId}/${operation.stage}/${operation.scope}`,
+      );
+    if (operation.status !== "completed") continue;
+    const completed = cycles.get(operation.cycleId) ?? [];
+    assertTddTransition(completed, operation);
+    completed.push(operation);
+    cycles.set(operation.cycleId, completed);
+  }
+  assertPlanCompleteness(cycles, contract);
+}
+
+function assertPlanCompleteness(cycles: Map<string, TddOperation[]>, contract: TddPlanContract): void {
+  const missing: string[] = [];
+  if (!contract.cycles.length) missing.push("approved cycles");
+  if (!contract.criteria.length) missing.push("approved acceptance criteria");
+  for (const cycle of contract.cycles) {
+    const completed = cycles.get(cycle.id) ?? [];
+    for (const stage of STAGES) {
+      for (const scope of ["feature", "regression"] as const) {
+        if (!completed.some((operation) => operation.stage === stage && operation.scope === scope))
+          missing.push(`${cycle.id}/${stage}/${scope}`);
+      }
+    }
+  }
+  const covered = new Set(contract.cycles.flatMap((cycle) => cycle.criteria));
+  missing.push(...contract.criteria.filter((id) => !covered.has(id)));
+  if (missing.length)
+    throw new WorkflowError(
+      "TDD_INCOMPLETE",
+      `Missing approved TDD evidence: ${missing.join(", ")}. Complete these runs using the approved Plan commands before /review or /finalize.`,
+      { missing },
+    );
 }

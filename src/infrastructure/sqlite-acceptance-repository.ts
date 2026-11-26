@@ -56,13 +56,14 @@ export class SqliteAcceptanceRepository implements AcceptanceRepository {
       }
       // Do not close a task with work in flight, including independent FAST/VERIFY operations.
       const pending = this.database
-        .query<{ pending: number }, [string, string, string, string]>(`
+        .query<{ pending: number }, [string, string, string, string, string]>(`
         SELECT 1 AS pending WHERE EXISTS (SELECT 1 FROM approval_revisions WHERE task_id = ? AND status = 'pending')
           OR EXISTS (SELECT 1 FROM tdd_operations WHERE task_id = ? AND status = 'pending')
           OR EXISTS (SELECT 1 FROM quality_runs WHERE task_id = ? AND status = 'pending')
           OR EXISTS (SELECT 1 FROM review_runs WHERE task_id = ? AND status = 'pending')
+          OR EXISTS (SELECT 1 FROM current_checks WHERE task_id = ? AND json_extract(document, '$.status') = 'pending')
       `)
-        .get(receipt.taskId, receipt.taskId, receipt.taskId, receipt.taskId);
+        .get(receipt.taskId, receipt.taskId, receipt.taskId, receipt.taskId, receipt.taskId);
       if (pending !== null)
         throw new WorkflowError(
           "ACCEPTANCE_PENDING",

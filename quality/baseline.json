@@ -3,6 +3,7 @@
   "sources": [
     "src/core/acceptance.ts",
     "src/core/approval.ts",
+    "src/core/current-checks.ts",
     "src/core/design-contract.ts",
     "src/core/design-plan.ts",
     "src/core/errors.ts",
@@ -43,6 +44,7 @@
     "src/infrastructure/shell-policy.ts",
     "src/infrastructure/sqlite-acceptance-repository.ts",
     "src/infrastructure/sqlite-approval-repository.ts",
+    "src/infrastructure/sqlite-current-check-repository.ts",
     "src/infrastructure/sqlite-database.ts",
     "src/infrastructure/sqlite-quality-repository.ts",
     "src/infrastructure/sqlite-review-repository.ts",
@@ -120,25 +122,25 @@
     ]
   },
   "graph": {
-    "sources": 50,
-    "edges": 273
+    "sources": 52,
+    "edges": 286
   },
   "duplication": {
-    "percentage": 1.8482033961910123,
+    "percentage": 1.7783735478105454,
     "clones": 17
   },
   "coverage": {
     "lines": {
-      "covered": 3243,
-      "total": 3504
+      "covered": 3435,
+      "total": 3699
     },
     "branches": {
-      "covered": 2661,
-      "total": 3176
+      "covered": 2776,
+      "total": 3302
     },
     "functions": {
-      "covered": 679,
-      "total": 689
+      "covered": 724,
+      "total": 734
     }
   },
   "crap": {
@@ -199,9 +201,6 @@
     "src/core/approval.ts ApprovalService.#resolveFinalization": [
       19.125
     ],
-    "src/core/review.ts ReviewService.#context": [
-      19.106962962962964
-    ],
     "src/infrastructure/opencode-review.ts checkSession": [
       18.737039819684448
     ],
@@ -210,6 +209,9 @@
     ],
     "src/infrastructure/python-environment.ts manifests": [
       18.515625
+    ],
+    "src/core/review.ts ReviewService.#context": [
+      18.147473827947202
     ],
     "src/core/quality.ts assertSuccessfulCommand": [
       17.732813673929375

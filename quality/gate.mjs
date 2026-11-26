@@ -13,6 +13,7 @@ import { createRequire } from "node:module";
 import { delimiter, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ProcessExecutor } from "../src/infrastructure/process-executor.ts";
+import { developmentTestEnvironment } from "./development-tests.mjs";
 import { prepareCoverage, writeCoverageReports } from "./kit-coverage.mjs";
 import { validatePackage } from "./package-validation.mjs";
 import {
@@ -51,6 +52,7 @@ if (threshold < 0 || (mode !== undefined && !measuring) || extra.length) {
 
 const started = performance.now();
 const artifact = createRunDirectory(join(root, "target/typescript-quality"));
+const testEnvironment = developmentTestEnvironment();
 const executor = new ProcessExecutor({ outputLimitBytes: 8 * 1024 * 1024 });
 const controller = new AbortController();
 process.once("SIGINT", () => controller.abort());
@@ -98,7 +100,7 @@ function openCodeEnvironment() {
   const home = join(artifact, "opencode-home");
   mkdirSync(home);
   return {
-    ...process.env,
+    ...testEnvironment,
     HOME: home,
     XDG_CONFIG_HOME: join(home, "config"),
     XDG_DATA_HOME: join(home, "data"),
@@ -256,10 +258,10 @@ async function fast(sources, baseline, prepared) {
   checkDuplication(metrics.duplication.percentage, targets.duplication, duplicationBaseline);
   show(`  ${metrics.duplication.clones} clones, ${metrics.duplication.percentage.toFixed(2)}% duplicated lines`);
 
-  await run("gate-tests", [node, "--test", "quality/tests/*.test.mjs"]);
+  await run("gate-tests", [node, "--test", "quality/tests/*.test.mjs"], { env: testEnvironment });
   const loader = prepared ? ["--import", prepared.loader] : [];
   await run("unit", [node, ...loader, "--test", "--test-reporter=tap", "tests_ts/*.test.ts"], {
-    env: { ...process.env, ...prepared?.unitEnv },
+    env: { ...testEnvironment, ...prepared?.unitEnv },
   });
 }
 

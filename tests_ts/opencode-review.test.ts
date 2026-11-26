@@ -52,7 +52,10 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
           session = { ...input, model: sessionModel, outcome: "succeeded", time: { idle: 2 } };
           return session;
         },
-        prompt: async (input: { sessionID: string; id: string }) => {
+        prompt: async (input: { sessionID: string; id: string; text: string }) => {
+          assert.doesNotMatch(input.text, /FULL_REVIEW_STDOUT|FULL_REVIEW_STDERR/u);
+          assert.match(input.text, /bounded review excerpt/u);
+          assert.match(input.text, /structured review evidence/u);
           promptId = input.id;
           await hooks.get("prompt")?.({ sessionID: input.sessionID, messageID: input.id });
           const context = {
@@ -110,6 +113,17 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
       binding: { taskId: "task" },
       criteria: [],
       tdd: { completed: [], audit: [] },
+      currentChecks: [
+        {
+          binding: { runId: "refresh" },
+          result: {
+            stdout: "FULL_REVIEW_STDOUT",
+            stderr: "FULL_REVIEW_STDERR",
+            outputExcerpt: "bounded review excerpt",
+            testEvidence: { sha256: "structured review evidence" },
+          },
+        },
+      ],
     } as unknown as ReviewContext;
     const record = { id: "review", status: "pending" } as ReviewRecord;
     let completed = false;

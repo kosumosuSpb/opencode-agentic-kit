@@ -251,3 +251,7 @@ feature and regression commands must execute that test. RED requires its sole ca
 AssertionError; import, discovery, fixture and runner errors do not count. GREEN and
 REFACTOR must pass that test. Use the approved cycle/command with /tdd; do not use --expect.
 Skipped and expected-failure tests cannot replace mandatory execution.
+
+## Complete approved TDD and continuation
+
+Record both feature and regression in each approved cycle's RED, GREEN and REFACTOR stages. Either scope may run first; finish both before advancing. All approved cycles are mandatory. A completed cycle remains historical evidence after legal source fixes: do not manufacture another RED. `/review` and `/finalize` validate history and refresh missing approved current tests automatically before expensive Gates. A failed refresh blocks readiness; fix the source and retry. Standalone Quality Gates remain available during incomplete TDD. See `docs/technical-debt.md` for the fingerprint boundary.

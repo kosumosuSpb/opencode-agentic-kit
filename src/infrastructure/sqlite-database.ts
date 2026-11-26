@@ -10,7 +10,7 @@ import {
   stateDatabasePath,
 } from "./state-path.ts";
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const FORMAT = "opencode-agentic-kit.workflow.v0.9";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -86,8 +86,10 @@ export class SqliteDatabase {
   }
 
   #loadOrInitializeLocked(): void {
-    const version = this.#migrateTddEvidence(
-      Number(this.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version),
+    const version = this.#migrateCurrentChecks(
+      this.#migrateTddEvidence(
+        Number(this.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version),
+      ),
     );
     if (version === 0) {
       const tables = this.query<{ name: string }, []>(
@@ -173,10 +175,30 @@ export class SqliteDatabase {
       if (!columns.includes(column)) this.#connection.exec(`ALTER TABLE tdd_operations ADD COLUMN ${column} TEXT`);
     }
     if (version === 8) {
-      this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      return SCHEMA_VERSION;
+      this.#connection.exec("PRAGMA user_version = 9");
+      return 9;
     }
     return version;
+  }
+
+  #migrateCurrentChecks(version: number): number {
+    if (version < 1 || version > 9) return version;
+    this.#createCurrentChecksSchema();
+    if (version !== 9) return version;
+    this.#connection.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    return SCHEMA_VERSION;
+  }
+
+  #createCurrentChecksSchema(): void {
+    this.#connection.exec(`CREATE TABLE IF NOT EXISTS current_checks (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE,
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      approval_revision_id TEXT NOT NULL REFERENCES approval_revisions(id),
+      document TEXT NOT NULL,
+      environment_state TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS current_checks_history ON current_checks(task_id, approval_revision_id, sequence);`);
   }
 
   #createSchema(): void {
@@ -189,6 +211,7 @@ export class SqliteDatabase {
       );
     `);
     this.#createApprovalSchema();
+    this.#createCurrentChecksSchema();
     this.#createTddSchema();
     this.#createQualitySchema();
     this.#createReviewSchema();
@@ -412,6 +435,9 @@ export class SqliteDatabase {
         actual: storedProject,
       });
     }
+    this.query(
+      "SELECT sequence, id, task_id, approval_revision_id, document, environment_state FROM current_checks LIMIT 1",
+    ).all();
     this.query("SELECT id, created_at, completed_at FROM tasks LIMIT 1").all();
     this.query("SELECT singleton, task_id FROM active_task LIMIT 1").all();
     this.query(`SELECT id, task_id, sequence, spec_content, plan_content, spec_sha256, plan_sha256,

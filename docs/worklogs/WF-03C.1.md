@@ -1,5 +1,7 @@
 # WF-03C.1 work log
 
+> Historical record: the former WF-03C.2 recommendation is superseded. [AUD-04B is deferred](../technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint) and does not block v0.9.0. Experimental results below are retained unchanged.
+
 - Verified clean branch refactor/ts-workflow-foundation-v0.9 at d86b41c.
 - Read original ub-mode and existing TDD, approval, quality, Python and SQLite boundaries.
 - Chose one shared versioned report and TypeScript validator, with a Python framework bridge.
