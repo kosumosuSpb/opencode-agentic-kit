@@ -158,6 +158,7 @@ class ReviewModelServer:
         self.design_requests: list[dict] = []
         self.validation_requests: list[dict] = []
         self.validation_verdict = "pass"
+        self.validation_summary = "Design fixture conclusion"
         self.architect_submissions = 1
         self.before_submit = lambda _: None
         self.probe_requests: list[dict] = []
@@ -230,7 +231,7 @@ class ReviewModelServer:
                     if "agentic_design_result" not in calls and verdict != "plain":
                         name = "agentic_design_result"
                         call_id = "call_design_result"
-                        arguments = {"verdict": verdict, "summary": "Design fixture conclusion", "findings": []}
+                        arguments = {"verdict": verdict, "summary": fixture.validation_summary, "findings": []}
                         if verdict == "reject":
                             arguments["findings"] = [{
                                 "reference": "AC1", "description": "The required behavior is missing from the plan",
@@ -1832,10 +1833,10 @@ class FoundationRuntimeTests(unittest.TestCase):
                     self.assertIn("Add a feature", json.dumps(model.design_requests[0]))
                     # Verify instructions actually reach the provider, not just agent.list.
                     for body in model.design_requests:
-                        instructions = json.dumps([
-                            message for message in body["messages"]
+                        instructions = "\n".join(
+                            message["content"] for message in body["messages"]
                             if message.get("role") in ("system", "developer")
-                        ], ensure_ascii=False)
+                        )
                         for requirement in (
                             "require assertion failures and no test errors",
                             "Never plan an unhandled import",
@@ -1843,8 +1844,36 @@ class FoundationRuntimeTests(unittest.TestCase):
                             "mandatory FAST, VERIFY and FULL Quality Gates",
                             "Distinguish runtime dependencies from development tools",
                             "Resolve material unanswered questions",
+                            "Contract First",
+                            "SOLID, DRY, KISS, YAGNI",
+                            "Prefer cohesive object-oriented designs",
+                            "AC[1-9][0-9]{0,3}",
+                            "case-sensitive literal substring",
+                            "call-phase AssertionError",
+                            "load and follow the original ub-mode skill",
+                            "Do not load ub-mode yourself",
+                            "Mandatory Design self-check",
+                            "After a second REJECT",
+                            "advisory observations",
                         ):
                             self.assertIn(requirement, instructions)
+                        example = json.loads(instructions.split("```agentic-plan\n", 1)[1].split("\n```", 1)[0])
+                        self.assertEqual(example["qualityGates"], ["FAST", "VERIFY", "FULL"])
+                        self.assertEqual(example["stages"], {
+                            "red": {"feature": 1, "regression": 1},
+                            "green": {"feature": 0, "regression": 0},
+                            "refactor": {"feature": 0, "regression": 0},
+                        })
+                        cycle, = example["cycles"]
+                        self.assertEqual(cycle["criteria"], ["AC1"])
+                        self.assertEqual(cycle["expectedRed"], {
+                            "testId": "tests/test_feature.py::test_behavior",
+                            "reason": "Expected behavior is missing",
+                        })
+                        tools = {tool["function"]["name"] for tool in body["tools"]}
+                        self.assertNotIn("skill", tools)
+                        self.assertNotIn("bash", tools)
+                        self.assertNotIn("task", tools)
                     for document in ("spec", "plan"):
                         draft = self.project / ".agentic" / "tasks" / "task-1" / "drafts" / f"{document}.md"
                         self.assertTrue(draft.exists(), [
@@ -1883,18 +1912,45 @@ class FoundationRuntimeTests(unittest.TestCase):
                     with self.assertRaises(subprocess.CalledProcessError) as error:
                         command("approve")
                     self.assertIn("DESIGN_VALIDATION_REQUIRED", str(error.exception.stderr))
-                    model.mode = "submit"
+                    def speak(text, **options):
+                        production.request("session.prompt", "--param", f"sessionID={session_id}",
+                                           "--data", json.dumps({"text": text, **options}))
+                        production.request("experimental.session.wait", "--param", f"sessionID={session_id}", timeout=45)
+
+                    model.mode = "idle"
+                    command("task", "use another")
+                    speak("Previous task user text")
+                    command("task", "use task-1")
                     command("design", "This fixture requires a visible behavior")
                     production.request("experimental.session.wait", "--param", f"sessionID={session_id}", timeout=45)
+                    speak("x" * 9000)
+                    speak("First clarification", files=[{
+                        "uri": "data:text/plain;base64,QXR0YWNobWVudCBzZW50aW5lbA==", "name": "requirements.txt",
+                    }])
+                    production.request("session.synthetic", "--param", f"sessionID={session_id}",
+                                       "--data", json.dumps({"text": "Synthetic text", "resume": False}))
+                    model.mode = "submit"
+                    model.validation_summary = "Advisory: The visible behavior may need a human decision."
+                    speak("Later clarification takes precedence")
                     self.assertTrue(model.validation_requests, production._server_output()[-4000:])
                     for body in model.validation_requests:
                         self.assertEqual(body["model"], "design-fixture")
                         self.assertEqual(body["temperature"], 0.123)
-                        self.assertIn("This fixture requires a visible behavior", json.dumps(body["messages"]))
+                        payload, = [json.loads(message["content"]) for message in body["messages"]
+                                    if message["role"] == "user"]
+                        self.assertEqual(payload, {
+                            "spec": (plan_path.parent / "spec.md").read_text(encoding="utf-8"),
+                            "plan": valid_plan,
+                            "requirements": "This fixture requires a visible behavior",
+                            "clarifications": ["First clarification", "Later clarification takes precedence"],
+                            "clarificationsTruncated": True,
+                        })
                         self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"agentic_design_result"})
                         instructions = " ".join(str(message.get("content", "")) for message in body["messages"]
                                                 if message["role"] in ("system", "developer"))
                         self.assertIn("independent Semantic Design Validator", instructions)
+                        self.assertIn("Later explicit user clarifications take precedence", instructions)
+                        self.assertIn("Do not reject an otherwise valid and internally consistent design", instructions)
                         self.assertNotIn("You are the Developer", instructions)
                         self.assertNotIn("You are the independent Reviewer", instructions)
                     with sqlite_connection(db) as database:
@@ -1903,6 +1959,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                         self.assertIsNotNone(receipt, production._server_output()[-4000:])
                         self.assertIsNotNone(receipt[0], production._server_output()[-4000:])
                         self.assertEqual(json.loads(receipt[0])["verdict"], "pass")
+                        self.assertEqual(json.loads(receipt[0])["summary"], model.validation_summary)
                         self.assertEqual(json.loads(receipt[1])["variant"], "budget")
                         self.assertNotEqual(receipt[2], session_id)
                         binding = json.loads(receipt[3])
@@ -1927,6 +1984,14 @@ class FoundationRuntimeTests(unittest.TestCase):
                             production.request("session.command", "--param", f"sessionID={receipt[2]}",
                                                "--data", json.dumps({"name": name, "text": ""}))
                         self.assertIn("Workflow commands are unavailable", denied.exception.stderr)
+                    command("task", "status")
+                    self.assertIn(model.validation_summary, messages())
+                    validation_count = len(model.validation_requests)
+                    speak("Reuse the current validation")
+                    self.assertEqual(len(model.validation_requests), validation_count)
+                    transcript = production.request("session.context", "--param", f"sessionID={session_id}")
+                    assistant = [message for message in transcript.get("data", transcript) if message["type"] == "assistant"]
+                    self.assertIn(model.validation_summary, json.dumps(assistant[-2:]))
                     # The explicit slash command is the human approval, even while Architect is selected.
                     command("approve")
                     self.assertEqual(session()["agent"], "architect")
@@ -2025,6 +2090,9 @@ class FoundationRuntimeTests(unittest.TestCase):
         model.validation_verdict = "reject"
         submit("Reject unchanged submissions")
         self.assertEqual(results(), ["reject"])
+        payload, = [json.loads(message["content"]) for message in model.validation_requests[0]["messages"]
+                    if message["role"] == "user"]
+        self.assertEqual(payload, {"spec": draft.read_text(), "plan": full_plan})
         blocked()
         model.before_submit = lambda index: draft.write_text(design_spec(f"# Spec attempt {index}"))
         submit("Try three changed submissions")

@@ -6,15 +6,16 @@ interface ModelIdentity {
   variant?: string | undefined;
 }
 
+export type DesignInput = { requirements: string; startMessageId: string };
+
 type Purpose =
-  | { role: "architect"; purpose: "design"; approvalRevisionId: string | null }
+  | { role: "architect"; purpose: "design"; approvalRevisionId: string | null; input?: DesignInput | undefined }
   | { role: "developer"; purpose: "implementation"; approvalRevisionId: string };
 
 type Binding = Purpose & {
   projectId: string;
   taskId: string;
   model: ModelIdentity;
-  requirements?: string | undefined;
 };
 
 type PendingBinding = { projectId: string };

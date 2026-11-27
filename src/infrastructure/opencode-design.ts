@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Plugin } from "@opencode/plugin";
 import { ApprovalService } from "../core/approval.ts";
 import { DESIGN_SUBMIT, type DesignBinding, sameDesign } from "../core/design-validation.ts";
@@ -8,7 +9,7 @@ import { ApprovalFiles } from "./approval-files.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import type { SqliteDesignValidation } from "./sqlite-design-validation.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
-import type { WorkflowSessions } from "./workflow-sessions.ts";
+import type { DesignInput, WorkflowSessions } from "./workflow-sessions.ts";
 
 type CommandEditor = Parameters<Parameters<Plugin.Context["command"]["transform"]>[0]>[0];
 type CommandInput = Parameters<Parameters<CommandEditor["add"]>[0]["execute"]>[0];
@@ -43,7 +44,8 @@ function sessionPromptContent(prompt: CommandPrompt) {
 function validationHint(
   snapshot: DesignBinding,
   state: ReturnType<SqliteDesignValidation["latest"]>,
-): string | undefined {
+  replacement: boolean,
+): string {
   if (!state) return "DRAFTS AWAIT DESIGN VALIDATION: continue /design and submit both drafts";
   if (!sameDesign(state.binding, snapshot)) return "STALE DESIGN VALIDATION: continue /design";
   if (state.status === "failed") return "DESIGN VALIDATION EXCEPTION OR CANCELLATION: continue /design";
@@ -51,7 +53,10 @@ function validationHint(
   if (state.result.verdict !== "pass") {
     return `DESIGN VALIDATION ${state.result.verdict.toUpperCase()}: ${state.result.summary}. Continue /design.`;
   }
-  return undefined;
+  const ready = replacement
+    ? "DRAFT CHANGES READY FOR HUMAN REVIEW: use /approve --replace if you accept the validated design"
+    : "DRAFTS READY FOR HUMAN REVIEW: use /approve after reviewing both validated drafts";
+  return `${ready}\nDesign Validation summary: ${state.result.summary}`;
 }
 
 /** A hint, not a new approval or a readiness receipt. */
@@ -67,11 +72,7 @@ export function designNextHint(
     return `DESIGN INCOMPLETE: ${describeError(error)}. Continue /design.`;
   }
   if (draft.specSha256 === current?.specSha256 && draft.planSha256 === current?.planSha256) return undefined;
-  const hint = validationHint(draft, lookup(draft.taskId));
-  if (hint) return hint;
-  return current
-    ? "DRAFT CHANGES READY FOR HUMAN REVIEW: use /approve --replace if you accept the validated design"
-    : "DRAFTS READY FOR HUMAN REVIEW: use /approve after reviewing both validated drafts";
+  return validationHint(draft, lookup(draft.taskId), current !== undefined);
 }
 
 export function designRevision(project: ProjectIdentity, store: SqliteStore, tasks: TaskService): string | null {
@@ -110,6 +111,7 @@ export class OpenCodeDesign {
     project: ProjectIdentity,
     prepare: () => Promise<DesignTarget>,
   ): Promise<string> {
+    const startMessageId = `msg_${randomUUID().replaceAll("-", "")}`;
     const { target } = await this.resume(
       sessionID,
       project,
@@ -118,6 +120,7 @@ export class OpenCodeDesign {
         await this.#ctx.session.prompt({
           ...sessionPromptContent(prompt),
           sessionID,
+          id: startMessageId,
           delivery,
           resume: true,
           text: [
@@ -133,7 +136,7 @@ export class OpenCodeDesign {
           ].join("\n\n"),
         });
       },
-      prompt.text,
+      { requirements: prompt.text, startMessageId },
     );
     return target.taskId;
   }
@@ -143,7 +146,7 @@ export class OpenCodeDesign {
     project: ProjectIdentity,
     prepare: () => Promise<DesignTarget>,
     launch?: (selection: DesignTarget) => Promise<void>,
-    requirements?: string,
+    input?: DesignInput,
   ): Promise<DesignTarget> {
     if (this.#starting.has(sessionID)) throw new WorkflowError("DESIGN_SESSION_BUSY", "Design is already starting");
     this.#starting.add(sessionID);
@@ -167,7 +170,7 @@ export class OpenCodeDesign {
         taskId: selection.target.taskId,
         approvalRevisionId: selection.approvalRevisionId,
         model,
-        requirements,
+        input,
       } as const;
       if (!this.#sessions.finish(sessionID, pending, binding)) {
         throw new WorkflowError("DESIGN_TASK_CHANGED", "Select the task again to restore Design");
@@ -196,7 +199,7 @@ export class OpenCodeDesign {
       const store = await openStore(project.id);
       try {
         const drafts = await this.#checkedDrafts(sessionID, session.location.directory, project, store, stillBound);
-        return drafts && { ...drafts, requirements: bound.requirements };
+        return drafts && { ...drafts, input: bound.input };
       } finally {
         store.close();
       }

@@ -41,8 +41,8 @@ also requires the configured Architect model. When the Architect submits the
 drafts, independent Semantic Design Validation uses the Developer model and
 variant in a separate session with its own checklist and submission-only
 permissions. Its history starts with the current draft snapshots and any
-requirements available in the task binding. The internal Validator takes its
-model configuration from `agents.developer.model`.
+requirements context available from the current Design binding. The internal
+Validator takes its model configuration from `agents.developer.model`.
 Manual role selection in the TUI still follows OpenCode's normal model fallback.
 The same explicit model requirement will apply to `/implement`.
 
@@ -96,8 +96,41 @@ selects Architect and the configured model (including variant). It writes no
 approved documents. A missing model is reported before task creation.
 
 The Architect prepares `.agentic/tasks/<id>/drafts/spec.md` and `plan.md`.
+The native prompt applies Contract First and asks the Architect to design
+small, verifiable changes using the project's existing practices and
+components. The Plan must tell the Developer to load and follow the
+original ub-mode skill before implementation. The Architect has no skill
+permission.
+
 When the current draft validation succeeds, Kit suggests `/approve` (or
-`/approve --replace` for changed drafts of an already approved task).
+`/approve --replace` for changed drafts of an already approved task) and
+shows the Validator summary in the readiness hint. A current PASS also
+returns the same summary when the Architect submits again, without a new
+Validator request.
+
+## Requirements context and advisory observations
+
+A live `/design` binding keeps the initial command text and the ID Kit assigns
+to its starting prompt. At submission, Kit finds that ID in the native
+committed user messages and sends subsequent user text in transcript order
+alongside the Spec and Plan snapshots. The initial command text is sent
+separately. Kit excludes the generated starting prompt, earlier messages,
+attachment data, and assistant, tool, system and synthetic messages.
+
+Clarifications are a suffix of whole messages within a combined budget of
+8,192 UTF-16 code units. The payload marks omissions caused by the budget.
+If the starting message is unavailable, Kit omits the clarifications.
+A binding restored with `/task use` can validate the two drafts without any
+requirements history. Queued turns become eligible when OpenCode commits them.
+The Validator treats the supplied history as potentially incomplete and gives
+later explicit clarifications precedence over the initial request.
+
+Potential discrepancies with user requirements are advisory observations in
+the summary. A PASS can carry these observations and still allow human
+approval. Internal contract failures lead to REJECT with concrete findings.
+The human decides whether the documents satisfy the intended requirements.
+The two snapshots continue to govern approval and implementation. Advisory
+context does not affect PASS reuse or the per-turn attempt limit.
 
 ## Deterministic Design contract
 
@@ -153,7 +186,7 @@ it does not run tests, prove the intended regression scope, verify the RED
 failure, or judge the meaning of requirements. TDD validates structured test evidence against
 the approved expectation: reason is a case-sensitive literal assertion-message substring,
 and both approved commands must execute the exact test ID. See [the evidence contract](structured-test-evidence.md).
-Independent Design Review remains a separate workflow increment.
+Independent Semantic Design Validation follows the deterministic preflight.
 
 The same validator gates readiness hints and `/approve` (including
 `--replace`), and runs again before publication. Errors identify the missing

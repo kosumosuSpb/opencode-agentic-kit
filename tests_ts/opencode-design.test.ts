@@ -73,11 +73,15 @@ test("design checks explicit model before task creation and switches both agent 
     ["switchAgent", { sessionID: "session", agent: "architect" }],
     ["switchModel", { sessionID: "session", model: f.model }],
   ]);
-  const [, prompt] = f.calls[4] as [string, { text: string; delivery: string; resume: boolean }];
+  const [, prompt] = f.calls[4] as [string, { id: string; text: string; delivery: string; resume: boolean }];
   assert.equal(prompt.delivery, "steer");
   assert.equal(prompt.resume, true);
   for (const key of ["files", "agents", "skills"]) assert.equal(Object.hasOwn(prompt, key), false);
   assert.equal(f.design.taskForSession("session"), task.taskId);
+  const binding = f.sessions.lookup("session");
+  assert.equal(binding?.purpose, "design");
+  assert.match(prompt.id, /^msg_[a-f0-9]{32}$/);
+  assert.deepEqual(binding.input, { requirements: "Add a feature", startMessageId: prompt.id });
   assert.equal(f.design.shouldShowHint("session", "hint"), true);
   assert.equal(f.design.shouldShowHint("session", "hint"), false);
   for (const value of [task.taskId, task.draftSpec, task.draftPlan, "Add a feature", "/approve"]) {
@@ -160,6 +164,7 @@ test("design hint depends on draft preflight, validation and actual approval has
     /AWAIT DESIGN VALIDATION/,
   );
   assert.match(designNextHint(() => hashes, pass) ?? "", /\/approve\b/);
+  assert.match(designNextHint(() => hashes, pass) ?? "", /Design Validation summary: Clear/);
   assert.match(
     designNextHint(() => {
       throw new Error("missing plan");

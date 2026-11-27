@@ -33,8 +33,10 @@ const SYSTEM = [
   "Check Spec and Plan alignment, test coverage of acceptance criteria, verifiability of criteria, missing implementation work, and obvious contradictions.",
   "Check the substance of planned RED, GREEN and REFACTOR cycles. RED fails for the missing behavior, GREEN provides the minimum behavior, and REFACTOR preserves it. Check that the planned feature and regression tests make those transitions observable.",
   "The deterministic Design Contract has already passed. Check the substance of the Kit's requirements for test evidence and FAST, VERIFY and FULL planning only where the formal contract cannot establish correctness.",
-  "Do not audit architecture, alternatives, source code, execution evidence, or quality receipts. Do not invent requirements. Assess user requirements only when provided.",
-  "Pass sufficient designs. Reject only concrete blocking violations, each citing an AC, section, or Kit rule and a correction. Use exception only if unable to check.",
+  "Do not perform deep requirements analysis or review architecture, alternatives, source code, execution evidence or quality receipts.",
+  "Initial user requirements and subsequent clarifications are advisory context and may be incomplete. Later explicit user clarifications take precedence over earlier requests. Do not infer missing requirements. Spec and Plan are authoritative for approval and implementation.",
+  "Report obvious potential discrepancies with user requirements as concise advisory observations in the summary. Do not reject an otherwise valid and internally consistent design solely because of an advisory discrepancy. Leave the final requirements decision to the human.",
+  "Reject only concrete blocking violations of the Design Validation contract, each citing an AC, section or Kit rule and a correction. Use exception only if unable to check.",
   "Submit once using agentic_design_result, then finish. Plain text does not submit a verdict.",
 ].join("\n");
 
@@ -60,8 +62,32 @@ const resultSchema = {
 
 type Session = Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
 type Model = NonNullable<Session["model"]>;
-type Snapshot = { spec: string; plan: string; requirements?: string | undefined };
+type Messages = Awaited<ReturnType<Plugin.Context["session"]["context"]>>;
+type Clarifications = { clarifications?: string[]; clarificationsTruncated?: true | undefined };
+type Snapshot = { spec: string; plan: string; requirements?: string | undefined } & Clarifications;
 type Caller = { sessionID: string; agent: string; signal: AbortSignal };
+
+function clarificationsSince(messages: Messages, startMessageId?: string): Clarifications {
+  // The committed user message confirms the generated SDK ID even when tool
+  // execution starts before session.prompt returns to the slash command.
+  const start = messages.findIndex((message) => message.type === "user" && message.id === startMessageId);
+  if (start === -1) return {};
+  const clarifications: string[] = [];
+  let clarificationsTruncated: true | undefined;
+  let remaining = 8192;
+  for (const message of messages.slice(start + 1).reverse()) {
+    if (message.type !== "user") continue;
+    const { text } = message;
+    if (!text) continue;
+    if (text.length > remaining) {
+      clarificationsTruncated = true;
+      break;
+    }
+    clarifications.push(text);
+    remaining -= text.length;
+  }
+  return { clarifications: clarifications.reverse(), clarificationsTruncated };
+}
 
 function fail(message: string): never {
   throw new WorkflowError("DESIGN_VALIDATION_RUNTIME", message);
@@ -295,7 +321,12 @@ export class OpenCodeDesignValidation {
     if (existing) return existing;
     return await this.#sessions.run(
       attempt.validatorSessionId,
-      { spec: snapshot.spec, plan: snapshot.plan, requirements: bound.requirements },
+      {
+        spec: snapshot.spec,
+        plan: snapshot.plan,
+        requirements: bound.input?.requirements,
+        ...clarificationsSince(messages, bound.input?.startMessageId),
+      },
       this.#runtime(project, attempt, model),
       {
         assign: assertCurrent,

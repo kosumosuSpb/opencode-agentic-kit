@@ -113,6 +113,7 @@ test("role hook rejects session overrides, checks drafts, and distinguishes appr
     assert.equal(await effect("edit", ".agentic/tasks/one/drafts/spec.md"), "allow");
     assert.equal(await effect("edit", ".agentic/tasks/two/drafts/spec.md"), "deny");
     assert.equal(await effect("edit", "src/app.py"), "deny");
+    assert.equal(await effect("skill", "ub-mode"), "deny");
     assert.equal(await effect("shell", "touch src/app.py"), "deny");
     assert.equal(await effect("edit", "specs/tasks/one/approved.md"), "deny");
     for (const path of [
