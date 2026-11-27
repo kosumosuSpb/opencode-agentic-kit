@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.parse import urlencode
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1853,7 +1854,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                             "call-phase AssertionError",
                             "load and follow the original ub-mode skill",
                             "Do not load ub-mode yourself",
-                            "Mandatory Design self-check",
+                            "Mandatory Architect self-review",
                             "After a second REJECT",
                             "advisory observations",
                         ):
@@ -2167,14 +2168,25 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.addCleanup(model.close)
         config = model.config()
         config["agents"]["architect"] = {"model": "review-fixture/review-fixture"}
-        config["agents"]["developer"] = {"model": "review-fixture/review-fixture"}
+        config["agents"]["developer"] = {"model": "review-fixture/review-fixture#developer"}
+        validator_options = {"agentic-design-validator": "review-fixture/validator-fixture#validator"}
+        models = config["providers"]["review-fixture"]["models"]
+        models["review-fixture"]["variants"] = [{"id": "developer", "body": {"temperature": 0.234}}]
+        models["validator-fixture"] = {
+            **models["review-fixture"],
+            "variants": [{"id": "validator", "body": {"temperature": 0.456}}],
+        }
+        validator_model = {"providerID": "review-fixture", "id": "validator-fixture", "variant": "validator"}
         env = {"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key", "AGENTIC_STATE_ROOT": str(self.state)}
         db = database_path(self.state, self.project)
         (self.project / "AGENTS.md").write_text("WORKTREE_INSTRUCTIONS_SENTINEL", encoding="utf-8")
 
-        def open_server():
-            server = OpenCodeServer(self.project, plugins=[ROOT, PLUGIN], expected_plugin="agentic-kit.workflow.v0.9",
-                extra_config=config, extra_environment=env)
+        def open_server(options=None):
+            server = OpenCodeServer(self.project, expected_plugin="agentic-kit.workflow.v0.9",
+                extra_config={
+                    **config,
+                    "plugins": [{"package": str(ROOT), "options": options or {}}, str(PLUGIN)],
+                }, extra_environment=env)
             self.addCleanup(server.close)
             return server
 
@@ -2205,7 +2217,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 command("approve", text)
             self.assertIn("DESIGN_VALIDATION_REQUIRED", error.exception.stderr)
 
-        production = open_server()
+        production = open_server(validator_options)
         session_id = create()
         command("task", "new design-check")
         command("task", "use design-check")
@@ -2232,6 +2244,37 @@ class FoundationRuntimeTests(unittest.TestCase):
         model.validation_verdict = "reject"
         submit("Reject unchanged submissions")
         self.assertEqual(results(), ["reject"])
+        for body in model.validation_requests:
+            self.assertEqual(body["model"], "validator-fixture")
+            self.assertEqual(body["temperature"], 0.456)
+            self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"agentic_design_result"})
+        query = urlencode({"location[directory]": str(self.project)})
+        agent_list = production.request("GET", f"/api/agent?{query}")
+        agents = {entry["id"]: entry for entry in agent_list["data"]}
+        validator = agents["agentic-design-validator"]
+        self.assertEqual(validator["model"], validator_model)
+        self.assertTrue(validator["hidden"])
+        self.assertEqual(validator["mode"], "primary")
+        self.assertIn("independent Semantic Design Validator", validator["system"])
+        self.assertEqual([rule for rule in validator["permissions"] if rule["effect"] == "allow"], [
+            {"action": "agentic_design_result", "resource": "*", "effect": "allow"},
+        ])
+        self.assertEqual(agents["developer"]["model"], {
+            "providerID": "review-fixture", "id": "review-fixture", "variant": "developer",
+        })
+        with sqlite_connection(db) as database:
+            stored_model, validator_id = database.execute(
+                "SELECT model, validator_session_id FROM design_validations"
+            ).fetchone()
+        self.assertEqual(json.loads(stored_model), validator_model)
+        isolated = session("session.get", target=validator_id)["data"]
+        self.assertEqual(isolated["model"], validator_model)
+        self.assertNotIn("parentID", isolated)
+        self.assertNotIn("fork", isolated)
+        self.assertEqual(isolated["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "agentic_design_result", "resource": "*", "effect": "allow"},
+        ])
         payload, = [json.loads(message["content"]) for message in model.validation_requests[0]["messages"]
                     if message["role"] == "user"]
         self.assertEqual(payload, {"spec": draft.read_text(), "plan": full_plan})
@@ -2256,6 +2299,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         request_count = len(model.validation_requests)
         submit("A provider error must end validation")
         self.assertEqual(len(model.validation_requests), request_count + 1)
+        self.assertEqual(model.validation_requests[-1]["model"], "validator-fixture")
         self.assertIsNone(results()[-1])
         self.assertEqual(len(results()), 7)
         transcript = session("session.context")
@@ -2319,7 +2363,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         production.process.terminate()
         production.process.wait(timeout=5)
 
-        config["agents"].pop("developer")
+        developer_config = config["agents"].pop("developer")
         production = open_server()
         session_id = create()
         command("task", "use design-check")
@@ -2334,6 +2378,26 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(len(results()), count_before_cache)
         context = session("session.context")
         self.assertIn("agents.developer.model", json.dumps(context))
+        production.process.terminate()
+        production.process.wait(timeout=5)
+
+        config["agents"]["developer"] = developer_config
+        for setting, diagnostic in (
+            ("invalid-model-ref", "INVALID_VALIDATOR_MODEL"),
+            ({"model": validator_options["agentic-design-validator"]}, "INVALID_VALIDATOR_MODEL"),
+            ("review-fixture/missing-model", "DESIGN_VALIDATION_PROVIDER_ERROR: Design Validator failed: provider.no-route"),
+        ):
+            with self.subTest(validator_setting=setting):
+                production = open_server({"agentic-design-validator": setting})
+                session_id = create()
+                command("task", "use design-check")
+                validation_count = len(model.validation_requests)
+                submit("Validate without falling back to Developer")
+                self.assertEqual(len(model.validation_requests), validation_count)
+                self.assertIn(diagnostic, json.dumps(session("session.context")))
+                blocked("--replace")
+                production.process.terminate()
+                production.process.wait(timeout=5)
         self.assertFalse(model.review_requests)
 
     def test_schema_v10_adds_design_validation_storage(self) -> None:

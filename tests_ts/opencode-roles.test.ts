@@ -55,6 +55,25 @@ test("register all roles by upsert, replace default permissions, preserve native
   assert.match(architectSystem, /FAST, VERIFY and FULL/);
   assert.match(architectSystem, /runtime dependencies.*development tools/);
   assert.match(architectSystem, /unanswered.*ask again/);
+  const selfReview = architectSystem.split("## Mandatory Architect self-review\n")[1]?.split("\n## ")[0] ?? "";
+  for (const expectation of [
+    /Before calling agentic_design_submit/,
+    /initial requirements.*available user clarifications/,
+    /complete, unambiguous and verifiable/,
+    /Spec and Plan consistency/,
+    /TDD cycles.*expected RED.*regression checks.*Quality Gates/,
+    /unverified assumptions.*unconfirmed commands/,
+    /boundary cases/,
+    /SOLID, DRY, KISS and YAGNI/,
+    /unjustified abstractions.*scope/,
+    /Fix.*blocking/,
+    /ask the user for clarification/,
+    /Disclose.*non-blocking.*uncertainties/,
+    /Never claim to have verified unavailable information/,
+    /Design Contract.*independent Design Validator.*Human Approval/,
+  ]) {
+    assert.match(selfReview, expectation);
+  }
   assert.deepEqual(agents.get("developer")?.model, model);
   assert.equal(agents.get("architect")?.model, undefined);
   assert.equal(agents.get("reviewer")?.model, undefined);

@@ -31,18 +31,13 @@ host's default model) does not by itself mean that a role has a configured model
 ```
 
 4. Restart OpenCode after editing the configuration. Check that all three roles
-   are available. The same model may be assigned to several roles; independent
-   Review requires a separate session, not a different provider or model.
+   are available. Independent Review runs in a separate session and may use
+   the same provider and model as another role.
 
 The current role registration preserves native model settings. Independent
 Review already requires an explicit Reviewer model because the Review adapter
 binds the session and transcript to that model. The native `/design` command
-also requires the configured Architect model. When the Architect submits the
-drafts, independent Semantic Design Validation uses the Developer model and
-variant in a separate session with its own checklist and submission-only
-permissions. Its history starts with the current draft snapshots and any
-requirements context available from the current Design binding. The internal
-Validator takes its model configuration from `agents.developer.model`.
+also requires the configured Architect model.
 Manual role selection in the TUI still follows OpenCode's normal model fallback.
 The same explicit model requirement will apply to `/implement`.
 
@@ -60,6 +55,65 @@ the two drafts in an active Design binding. Developer is read-only until
 `/implement` exists. All three workflow roles are denied shell access. Commit,
 push, publication and deployment are human operations. Reviewer retains its
 separate session and dedicated source and submission tools.
+
+### Design Validator model
+
+The hidden `agentic-design-validator` agent runs in a separate root session
+with its own checklist and submission-only permissions. Its history starts
+with the current draft snapshots and available requirements context. Kit
+enforces its system instructions, permissions and structured submission.
+
+By default, Validator inherits the Developer model and variant. For example,
+merge this fragment into the configuration above and keep your existing Kit
+plugin entry without the `agentic-design-validator` option. Both roles then
+use GPT-6.2 Sol with the `low` variant.
+
+```json
+{
+  "agents": {
+    "developer": { "model": "opencode/gpt-6.2-sol#low" }
+  }
+}
+```
+
+Set `agentic-design-validator` in the Kit entry's `plugins[].options` to
+select a model that supports the restricted validation session independently
+of the model used for development. Replace your existing Kit plugin entry
+with the object form below, using the same package or local path and keeping
+any other plugin entries and options. The native `provider/model#variant`
+syntax keeps the Validator variant independent too.
+
+```json
+{
+  "agents": {
+    "developer": { "model": "opencode/deepseek-v4.1-flash-free" }
+  },
+  "plugins": [
+    {
+      "package": "/absolute/path/to/opencode-agentic-kit",
+      "options": {
+        "agentic-design-validator": "opencode/gpt-6.2-sol#low"
+      }
+    }
+  ]
+}
+```
+
+Check the model IDs and variants available to your connected providers in
+`/models` and restart OpenCode after editing the configuration. The second
+example explicitly opts into a paid Validator model. There is no automatic
+fallback. A malformed model option or a failure with the selected model is
+reported during validation. Reserve the `agents.agentic-design-validator`
+entry for Kit's internal registration. OpenCode 2.4.1 applies native agent
+overrides after plugin registration, so the model-only plugin option keeps
+Validator's instructions, permissions and visibility under Kit's control.
+
+OpenCode Zen has rejected requests using DeepSeek V4.1 Flash Free from
+agents with restricted permissions. This has also been reproduced with the
+built-in `build` agent under deny-all permissions. If you encounter the issue,
+explicitly configure a different Validator model or provider. See the
+[upstream report](https://github.com/anomalyco/opencode/issues/59387#issuecomment-7226058156)
+and the [related OpenCode issue](https://github.com/anomalyco/opencode/issues/49723).
 
 ### Architect draft tools on OpenCode 2.4.1
 
@@ -113,6 +167,12 @@ selects Architect and the configured model (including variant). It writes no
 approved documents. A missing model is reported before task creation.
 
 The Architect prepares `.agentic/tasks/<id>/drafts/spec.md` and `plan.md`.
+Before submitting the drafts, Architect critically reviews them against the
+requirements and available clarifications, fixes blocking findings and asks
+the user for any decisions needed to finish the design. Architect discloses
+remaining advisory findings and material uncertainties. This self-review is
+part of the Architect's methodology. The deterministic Design Contract,
+independent semantic validation and human approval are still required.
 The native prompt applies Contract First and asks the Architect to design
 small, verifiable changes using the project's existing practices and
 components. The Plan must tell the Developer to load and follow the

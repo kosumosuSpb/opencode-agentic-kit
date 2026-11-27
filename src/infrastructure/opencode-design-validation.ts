@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Plugin } from "@opencode/plugin";
+import { Model as OpenCodeModel, type Plugin } from "@opencode/plugin";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import {
   DESIGN_SUBMIT,
@@ -71,6 +71,22 @@ type Clarifications = { clarifications?: string[]; clarificationsTruncated?: tru
 type Snapshot = { spec: string; plan: string; requirements?: string | undefined } & Clarifications;
 type Caller = { sessionID: string; agent: string; signal: AbortSignal };
 
+function configuredValidatorModel(option: unknown) {
+  if (option === undefined) return undefined;
+  if (typeof option === "string") {
+    try {
+      const { providerID, id, variant } = OpenCodeModel.Ref.parse(option);
+      return { providerID, id, ...(variant === undefined ? {} : { variant }) };
+    } catch {
+      // Report the setting without echoing its contents.
+    }
+  }
+  return new WorkflowError(
+    "INVALID_VALIDATOR_MODEL",
+    `Set the Kit plugin option "${VALIDATOR}" in opencode.json to a model in provider/model or provider/model#variant format.`,
+  );
+}
+
 function clarificationsSince(messages: Messages, startMessageId?: string): Clarifications {
   // The committed user message confirms the generated SDK ID even when tool
   // execution starts before session.prompt returns to the slash command.
@@ -124,6 +140,7 @@ function checkValidator(session: Session, id: string, project: ProjectIdentity, 
 export class OpenCodeDesignValidation {
   readonly #ctx: Plugin.Context;
   readonly #design: OpenCodeDesign;
+  readonly #configuredModel: ReturnType<typeof configuredValidatorModel>;
   readonly #shutdown = new AbortController();
   readonly #sessions = new IndependentSessions<Snapshot, DesignResult>(
     "DESIGN_VALIDATION",
@@ -135,6 +152,7 @@ export class OpenCodeDesignValidation {
   constructor(ctx: Plugin.Context, design: OpenCodeDesign) {
     this.#ctx = ctx;
     this.#design = design;
+    this.#configuredModel = configuredValidatorModel(ctx.options[VALIDATOR]);
   }
 
   async isValidator(id: string, agent?: string): Promise<boolean> {
@@ -178,6 +196,9 @@ export class OpenCodeDesignValidation {
           agent.mode = "primary";
           agent.system = SYSTEM;
           agent.permissions = PERMISSIONS.map((rule) => ({ ...rule }));
+          if (this.#configuredModel && !(this.#configuredModel instanceof WorkflowError)) {
+            agent.model = this.#configuredModel;
+          }
         }),
       ),
       await ctx.permission.hook("evaluate", async (evaluation) => {
@@ -303,19 +324,15 @@ export class OpenCodeDesignValidation {
     const messages = await this.#ctx.session.context({ sessionID: sessionId });
     const turn = messages.findLast((message) => message.type === "user");
     if (!turn) fail("The Architect tool call must be part of an OpenCode user turn");
-    const { data: developer } = await this.#ctx.agent.get({
-      agentID: "developer",
-      location: { directory: project.root },
-    });
-    const model = requireWorkflowModel("developer", developer);
-    const attempt: ValidationAttempt = {
+    const model = await this.#resolveModel(project.root);
+    const attempt = {
       id: randomUUID(),
       binding,
       sessionId,
       turnId: turn.id,
       validatorSessionId: `ses_${randomUUID().replaceAll("-", "")}`,
       model,
-    };
+    } satisfies ValidationAttempt;
     const existing = store.transaction(() => {
       assertCurrent();
       const pass = store.designValidations.pass(binding);
@@ -331,7 +348,7 @@ export class OpenCodeDesignValidation {
         requirements: bound.input?.requirements,
         ...clarificationsSince(messages, bound.input?.startMessageId),
       },
-      this.#runtime(project, attempt, model),
+      this.#runtime(project, attempt.binding.taskId, attempt.model),
       {
         assign: assertCurrent,
         complete: async (result, assertActive) => {
@@ -352,11 +369,14 @@ export class OpenCodeDesignValidation {
     );
   }
 
-  #runtime(
-    project: ProjectIdentity,
-    attempt: ValidationAttempt,
-    model: Model,
-  ): IndependentRuntime<Snapshot, DesignResult> {
+  async #resolveModel(directory: string): Promise<Model> {
+    if (this.#configuredModel instanceof WorkflowError) throw this.#configuredModel;
+    if (this.#configuredModel) return this.#configuredModel;
+    const { data: developer } = await this.#ctx.agent.get({ agentID: "developer", location: { directory } });
+    return requireWorkflowModel("developer", developer);
+  }
+
+  #runtime(project: ProjectIdentity, taskId: string, model: Model): IndependentRuntime<Snapshot, DesignResult> {
     const ctx = this.#ctx;
     const promptId = `msg_${randomUUID().replaceAll("-", "")}`;
     return {
@@ -364,7 +384,7 @@ export class OpenCodeDesignValidation {
         this.#active.set(id, { model, promptId });
         const session = await ctx.session.create({
           id,
-          title: `Agentic Design Validation: ${attempt.binding.taskId}`,
+          title: `Agentic Design Validation: ${taskId}`,
           agent: VALIDATOR,
           model,
           location: { directory: project.root },
