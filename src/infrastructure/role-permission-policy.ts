@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { DESIGN_SUBMIT } from "../core/design-validation.ts";
 import { discoverProject } from "../core/project.ts";
 import { REVIEW_TOOLS } from "./review-session.ts";
 import { readableProjectFile, regularProjectFile } from "./sensitive-path.ts";
@@ -32,6 +33,7 @@ export function rolePermissions(role: Role): Rule[] {
     ...HUMAN_ACTIONS.map((action) => rule(action, "ask")),
   ];
   if (role === "developer") return [...rules, rule("skill", "allow", "ub-mode")];
+  rules.push(rule(DESIGN_SUBMIT, "allow"));
   for (const pattern of DRAFT_PATTERNS) {
     rules.push(rule("edit", "allow", pattern), rule("edit", "allow", `*/${pattern}`));
   }
@@ -41,7 +43,7 @@ export function rolePermissions(role: Role): Rule[] {
 export function permitsTool(role: Role, tool: string): boolean {
   if (role === "reviewer") return REVIEW_TOOLS.has(tool);
   if (READ_ACTIONS.includes(tool)) return true;
-  return role === "architect" ? tool === "write" || tool === "edit" : tool === "skill";
+  return role === "architect" ? [DESIGN_SUBMIT, "write", "edit"].includes(tool) : tool === "skill";
 }
 
 type Drafts = { root: string; paths: readonly string[]; stillBound: () => boolean };
@@ -83,6 +85,8 @@ export class RolePermissionPolicy {
   async #projectAction(role: Role, evaluation: Evaluation, directory: string): Promise<Effect> {
     const { sessionID, action, agent, resources } = evaluation;
     switch (action) {
+      case DESIGN_SUBMIT:
+        return role === "architect" ? "allow" : "deny";
       case "skill":
         return skillAllowed(role, resources) ? "allow" : "deny";
       case "read":

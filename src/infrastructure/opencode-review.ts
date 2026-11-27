@@ -5,6 +5,7 @@ import { currentCheckResult } from "../core/current-checks.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import type { ReviewContext, ReviewRecord } from "../core/review.ts";
+import { sameSessionModel, verifyIndependentTranscript } from "./opencode-independent-session.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import {
   REVIEW_FILES,
@@ -87,14 +88,6 @@ function reviewPrompt(context: ReviewContext): string {
   ].join("\n\n");
 }
 
-function sameReviewModel(actual: Session["model"], expected: Agent["model"]): boolean {
-  if (!actual || !expected) return false;
-  return isDeepStrictEqual(
-    { ...actual, variant: actual.variant === undefined ? "default" : actual.variant },
-    { ...expected, variant: expected.variant === undefined ? "default" : expected.variant },
-  );
-}
-
 function checkSession(session: Session, id: string, project: ProjectIdentity, agent: Agent): void {
   if (
     session.id !== id ||
@@ -103,7 +96,7 @@ function checkSession(session: Session, id: string, project: ProjectIdentity, ag
     session.location.directory !== project.root ||
     session.metadata?.[REVIEW_MARKER] !== true ||
     session.agent !== agent.id ||
-    !sameReviewModel(session.model, agent.model) ||
+    !sameSessionModel(session.model, agent.model) ||
     !isDeepStrictEqual(session.permissions, REVIEW_PERMISSIONS)
   )
     fail(
@@ -342,35 +335,19 @@ export class OpenCodeReview {
         checkSession(session, id, project, agent);
         if (session.outcome !== "succeeded" || (session.time.busy ?? 0) > (session.time.idle ?? 0))
           fail("Reviewer did not finish successfully");
-        const messages = await ctx.session.context({ sessionID: id });
-        const users = messages.filter((message) => message.type === "user");
-        const assistant = messages.filter((message) => message.type === "assistant");
-        const last = assistant.sort((a, b) => a.time.created - b.time.created).at(-1);
-        if (
-          users.length !== 1 ||
-          !users.some(({ id }) => id === promptId) ||
-          !last ||
-          last.finish !== "stop" ||
-          last.error ||
-          !last.time.completed ||
-          assistant.some((message) => message.agent !== agent.id || !sameReviewModel(message.model, agent.model))
-        ) {
-          fail("Reviewer transcript is incomplete or contains unexpected user input");
-        }
-        const calls = assistant.flatMap((message) =>
-          message.content.flatMap((part) =>
-            part.type === "tool" && part.name === REVIEW_SUBMIT ? [{ message, part }] : [],
-          ),
+        await verifyIndependentTranscript(
+          ctx,
+          id,
+          {
+            promptId,
+            agent: agent.id,
+            model: agent.model,
+            tool: REVIEW_SUBMIT,
+            label: "Reviewer",
+          },
+          submission,
+          fail,
         );
-        if (
-          calls.length !== 1 ||
-          !calls.some(
-            ({ message, part }) =>
-              message.id === submission.messageId && part.id === submission.callId && part.state.status === "completed",
-          )
-        ) {
-          fail("Reviewer transcript does not confirm the trusted submission");
-        }
         this.#sources.delete(id);
         this.#promptIds.delete(id);
       },

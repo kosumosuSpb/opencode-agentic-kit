@@ -137,20 +137,44 @@ test("shared role validation reports configuration rather than a fallback", () =
   }
 });
 
-test("design hint depends on draft preflight and actual approval hashes", async () => {
-  const hashes = { specSha256: "spec", planSha256: "plan" };
-  assert.match((await designNextHint(async () => hashes)) ?? "", /\/approve\b/);
+test("design hint depends on draft preflight, validation and actual approval hashes", () => {
+  const hashes = {
+    projectId: project.id,
+    taskId: task.taskId,
+    approvalRevisionId: null,
+    specSha256: "spec",
+    planSha256: "plan",
+    draftSpecSha256: "draft spec",
+    draftPlanSha256: "draft plan",
+  };
+  const pass = () => ({
+    binding: hashes,
+    status: "finished" as const,
+    result: { verdict: "pass" as const, summary: "Clear", findings: [] as [] },
+  });
   assert.match(
-    (await designNextHint(async () => {
+    designNextHint(
+      () => hashes,
+      () => undefined,
+    ) ?? "",
+    /AWAIT DESIGN VALIDATION/,
+  );
+  assert.match(designNextHint(() => hashes, pass) ?? "", /\/approve\b/);
+  assert.match(
+    designNextHint(() => {
       throw new Error("missing plan");
-    })) ?? "",
+    }, pass) ?? "",
     /\/design/,
   );
-  assert.match(
-    (await designNextHint(async () => hashes, { ...hashes, planSha256: "old" })) ?? "",
-    /\/approve --replace/,
+  assert.match(designNextHint(() => hashes, pass, { ...hashes, planSha256: "old" }) ?? "", /\/approve --replace/);
+  assert.equal(
+    designNextHint(
+      () => hashes,
+      () => undefined,
+      hashes,
+    ),
+    undefined,
   );
-  assert.equal(await designNextHint(async () => hashes, hashes), undefined);
 });
 
 test("a pending Design cannot regain its grant after a task switch and return", async () => {

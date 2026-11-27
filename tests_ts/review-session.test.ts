@@ -56,6 +56,7 @@ function fixture(mode = "success") {
     },
     async interrupt() {
       calls.push("interrupt");
+      if (mode === "timeout") throw Error("interrupt failed after submission was revoked");
     },
   };
   return { sessions, calls, service, runtime, id: () => session };

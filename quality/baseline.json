@@ -6,6 +6,7 @@
     "src/core/current-checks.ts",
     "src/core/design-contract.ts",
     "src/core/design-plan.ts",
+    "src/core/design-validation.ts",
     "src/core/errors.ts",
     "src/core/fingerprint.ts",
     "src/core/json.ts",
@@ -22,7 +23,10 @@
     "src/infrastructure/approval-files.ts",
     "src/infrastructure/environment-state.ts",
     "src/infrastructure/git.ts",
+    "src/infrastructure/independent-sessions.ts",
+    "src/infrastructure/opencode-design-validation.ts",
     "src/infrastructure/opencode-design.ts",
+    "src/infrastructure/opencode-independent-session.ts",
     "src/infrastructure/opencode-review.ts",
     "src/infrastructure/opencode-roles.ts",
     "src/infrastructure/opencode-search.ts",
@@ -47,6 +51,7 @@
     "src/infrastructure/sqlite-approval-repository.ts",
     "src/infrastructure/sqlite-current-check-repository.ts",
     "src/infrastructure/sqlite-database.ts",
+    "src/infrastructure/sqlite-design-validation.ts",
     "src/infrastructure/sqlite-quality-repository.ts",
     "src/infrastructure/sqlite-review-repository.ts",
     "src/infrastructure/sqlite-store.ts",
@@ -115,25 +120,25 @@
     ]
   },
   "graph": {
-    "sources": 54,
-    "edges": 308
+    "sources": 59,
+    "edges": 344
   },
   "duplication": {
-    "percentage": 0.801673056814221,
+    "percentage": 0.7466320402532056,
     "clones": 8
   },
   "coverage": {
     "lines": {
-      "covered": 3526,
-      "total": 3795
+      "covered": 3744,
+      "total": 4021
     },
     "branches": {
-      "covered": 2835,
-      "total": 3361
+      "covered": 2995,
+      "total": 3540
     },
     "functions": {
-      "covered": 751,
-      "total": 760
+      "covered": 816,
+      "total": 824
     }
   },
   "crap": {
@@ -236,9 +241,6 @@
     "src/core/fingerprint.ts hashFile": [
       14.184000000000001
     ],
-    "src/infrastructure/opencode-review.ts OpenCodeReview.verify": [
-      14.058074074074074
-    ],
     "src/infrastructure/python-verify-runner.ts mutationTotals": [
       13.492711370262391
     ],
@@ -329,9 +331,6 @@
       1
     ],
     "types: src/core/tdd.ts TddOperationStatus": [
-      1
-    ],
-    "types: src/infrastructure/review-session.ts ReviewSubmission": [
       1
     ],
     "types: src/core/review-result.ts ReviewVerdict": [

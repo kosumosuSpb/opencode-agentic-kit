@@ -37,7 +37,12 @@ host's default model) does not by itself mean that a role has a configured model
 The current role registration preserves native model settings. Independent
 Review already requires an explicit Reviewer model because the Review adapter
 binds the session and transcript to that model. The native `/design` command
-also requires the configured Architect model.
+also requires the configured Architect model. When the Architect submits the
+drafts, independent Semantic Design Validation uses the Developer model and
+variant in a separate session with its own checklist and submission-only
+permissions. Its history starts with the current draft snapshots and any
+requirements available in the task binding. The internal Validator takes its
+model configuration from `agents.developer.model`.
 Manual role selection in the TUI still follows OpenCode's normal model fallback.
 The same explicit model requirement will apply to `/implement`.
 
@@ -57,7 +62,11 @@ push, publication and deployment are human operations. Reviewer retains its
 separate session and dedicated source and submission tools.
 
 `/approve` and `/approve --replace` are direct human commands. Acceptance and
-environment preparation still require separate confirmation.
+environment preparation still require separate confirmation. New and revised
+Approval Revisions require a current independent PASS for both draft
+snapshots. Continue `/design` after a rejection, exception, or stale receipt.
+A new user turn may start a validation. The same turn can retry once after
+REJECT when a draft has changed. Existing identical Approvals are idempotent.
 
 ## File inspection
 

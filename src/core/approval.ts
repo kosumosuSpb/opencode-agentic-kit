@@ -1,7 +1,15 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { ApprovalFiles } from "../infrastructure/approval-files.ts";
 import { operationOwnerId, processIsAlive } from "../process-owner.ts";
-import { acceptanceCriterionIds, approvedPlanCycles, validateDesign } from "./design-contract.ts";
+import { acceptanceCriterionIds, approvedPlanCycles } from "./design-contract.ts";
+import {
+  type DesignBinding,
+  type DesignHashes,
+  designBinding,
+  designSnapshot,
+  draftsChanged,
+  sha256,
+} from "./design-validation.ts";
 import { WorkflowError } from "./errors.ts";
 import type { ActiveTaskContext, TaskService } from "./tasks.ts";
 
@@ -9,7 +17,7 @@ const RUNTIME_OWNER = operationOwnerId();
 
 export type ApprovalRevisionStatus = "pending" | "current" | "superseded" | "aborted";
 
-export interface ApprovalDraft {
+export interface ApprovalDraft extends DesignHashes {
   id: string;
   taskId: string;
   specContent: string;
@@ -20,6 +28,7 @@ export interface ApprovalDraft {
   ownerId: string;
   ownerPid: number;
   replace: boolean;
+  previousRevisionId: string | null;
 }
 
 export interface ApprovalRevision {
@@ -38,6 +47,7 @@ export interface ApprovalRevision {
 }
 
 export interface ApprovalRepository {
+  hasDesignPass(binding: DesignBinding): boolean;
   currentApproval(taskId: string): ApprovalRevision | undefined;
   pendingApproval(taskId: string): ApprovalRevision | undefined;
   approvalRevision(taskId: string, revisionId: string): ApprovalRevision | undefined;
@@ -76,10 +86,6 @@ export interface ApprovalServiceOptions {
   ownerId?: string;
   ownerPid?: number;
   ownerAlive?: (pid: number, ownerId?: string) => boolean;
-}
-
-function sha256(content: string): string {
-  return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
 export function assertSnapshotIntegrity(snapshot: {
@@ -128,14 +134,12 @@ export class ApprovalService {
 
   async prepare(options: { replace?: boolean } = {}): Promise<ApprovalDraft> {
     const target = this.#tasks.getActiveContext();
-    const { specContent, planContent } = this.#validatedDrafts(target);
+    const { spec, plan, ...snapshot } = designSnapshot(this.#files, target);
     return {
       id: this.#revisionId(),
       taskId: target.taskId,
-      specContent,
-      planContent,
-      specSha256: sha256(specContent),
-      planSha256: sha256(planContent),
+      ...snapshot,
+      previousRevisionId: this.#repository.currentApproval(target.taskId)?.id ?? null,
       approvedAt: this.#now(),
       ownerId: this.#ownerId,
       ownerPid: this.#ownerPid,
@@ -161,9 +165,9 @@ export class ApprovalService {
       assertSnapshotIntegrity(interrupted);
       await this.#recoverRevision(target, this.#claimRecovery(interrupted));
     }
-    this.#assertConfirmedDrafts(target, draft);
     let current: ApprovalRevision | undefined;
     const operation = this.#repository.beginApproval(draft, (reservedCurrent) => {
+      this.#assertConfirmedDrafts(target, draft, reservedCurrent);
       current = reservedCurrent;
       if (current) {
         assertSnapshotIntegrity(current);
@@ -296,18 +300,31 @@ export class ApprovalService {
     this.#repository.abortApproval(pending.taskId, pending.id);
   }
 
-  #validatedDrafts(target: ActiveTaskContext) {
-    const [spec, plan] = this.#files.readDrafts(target);
-    return validateDesign(spec, plan, this.#files.relative(target.draftSpec), this.#files.relative(target.draftPlan));
-  }
-
-  #assertConfirmedDrafts(target: ActiveTaskContext, draft: ApprovalDraft): void {
-    const { specContent, planContent } = this.#validatedDrafts(target);
-    if (specContent !== draft.specContent || planContent !== draft.planContent) {
+  #assertConfirmedDrafts(target: ActiveTaskContext, draft: ApprovalDraft, current?: ApprovalRevision): void {
+    const snapshot = designSnapshot(this.#files, target);
+    if (
+      draftsChanged(snapshot, draft) ||
+      snapshot.specContent !== draft.specContent ||
+      snapshot.planContent !== draft.planContent
+    ) {
       throw new WorkflowError(
         "APPROVAL_DRAFT_CHANGED",
         "Spec or Plan changed after human confirmation; run /approve again",
         { taskId: draft.taskId, revisionId: draft.id },
+      );
+    }
+    if (current?.specSha256 === draft.specSha256 && current.planSha256 === draft.planSha256) return;
+    this.#assertDesignPass(designBinding(target, current?.id ?? null, snapshot), draft.previousRevisionId);
+  }
+
+  #assertDesignPass(binding: DesignBinding, expectedRevision: string | null): void {
+    if (binding.approvalRevisionId !== expectedRevision) {
+      throw new WorkflowError("APPROVAL_REVISION_CHANGED", "Approval Revision changed; run /approve again");
+    }
+    if (!this.#repository.hasDesignPass(binding)) {
+      throw new WorkflowError(
+        "DESIGN_VALIDATION_REQUIRED",
+        "The current drafts need a passing independent Design Validation. Continue /design.",
       );
     }
   }

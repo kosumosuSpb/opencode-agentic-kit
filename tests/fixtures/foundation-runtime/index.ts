@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { Plugin } from "@opencode/plugin";
 import { Rpc } from "@opencode/plugin/rpc";
 import { ApprovalService } from "../../../src/core/approval.ts";
+import { designBinding, designSnapshot } from "../../../src/core/design-validation.ts";
 import { WorkflowError } from "../../../src/core/errors.ts";
 import { fingerprint } from "../../../src/core/fingerprint.ts";
 import { discoverProject } from "../../../src/core/project.ts";
@@ -23,6 +24,25 @@ import { ensureSafeStateDirectory, stateDatabasePath } from "../../../src/infras
 import { OPERATION_OWNER_ENV, operationOwnerId } from "../../../src/process-owner.ts";
 import { reviewFixtureService } from "./review-lifecycle.ts";
 import { observedResult } from "./test-evidence-fixture.ts";
+
+function seedDesignPass(store: SqliteStore, tasks: TaskService, files: ApprovalFiles): void {
+  const task = tasks.getActiveContext();
+  const binding = designBinding(task, store.currentApproval(task.taskId)?.id ?? null, designSnapshot(files, task));
+  const attempt = {
+    id: randomUUID(),
+    binding,
+    sessionId: "fixture",
+    turnId: randomUUID(),
+    validatorSessionId: randomUUID(),
+    model: { providerID: "fixture", id: "fixture" },
+  };
+  store.transaction(() => {
+    if (!store.designValidations.pass(binding)) {
+      store.designValidations.reserve(attempt);
+      store.designValidations.finish(attempt, { verdict: "pass", summary: "Trusted test fixture", findings: [] });
+    }
+  });
+}
 
 const requestSchema = {
   type: "object",
@@ -68,6 +88,7 @@ const FoundationTestRpc = Rpc.define({
     corruptActiveTask: rpcMethod,
     crash: rpcMethod,
     approve: rpcMethod,
+    seedDesignPass: rpcMethod,
     approvalStatus: rpcMethod,
     crashApproval: rpcMethod,
     corruptApprovalHash: rpcMethod,
@@ -505,6 +526,13 @@ export default Plugin.define({
         }
         return {};
       }),
+      seedDesignPass: withRequest(
+        async (raw) =>
+          await useStore(raw, (store, project) => {
+            seedDesignPass(store, new TaskService(project, store), new ApprovalFiles(project.root));
+            return {};
+          }),
+      ),
       approve: withRequest(
         async (raw) =>
           await capture(raw, () =>
@@ -517,6 +545,7 @@ export default Plugin.define({
                   }
                 },
               });
+              seedDesignPass(store, tasks, files);
               const outcome = await new ApprovalService(tasks, store, files).approve(
                 raw.replace === undefined ? {} : { replace: raw.replace },
               );
@@ -570,6 +599,7 @@ export default Plugin.define({
             if (index === 0) process.kill(process.pid, "SIGKILL");
           },
         });
+        seedDesignPass(store, tasks, files);
         await new ApprovalService(tasks, store, files).approve(
           raw.replace === undefined ? {} : { replace: raw.replace },
         );

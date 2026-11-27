@@ -156,6 +156,10 @@ class ReviewModelServer:
         self.hold_release = threading.Event()
         self.review_requests: list[dict] = []
         self.design_requests: list[dict] = []
+        self.validation_requests: list[dict] = []
+        self.validation_verdict = "pass"
+        self.architect_submissions = 1
+        self.before_submit = lambda _: None
         self.probe_requests: list[dict] = []
         self.probe: tuple[str, dict] = ("read", {})
         self.tool_names = {
@@ -207,6 +211,42 @@ class ReviewModelServer:
                             "path": f".agentic/tasks/task-1/drafts/{document}.md",
                             "content": (design_spec if document == "spec" else design_plan)(f"# Fixture {document}"),
                         }
+                if "agentic_design_result" in tools:
+                    fixture.validation_requests.append(body)
+                    verdict = fixture.validation_verdict
+                    if verdict == "provider_error":
+                        fixture.validation_verdict = "pass"
+                        failure = b'{"error":{"message":"Fixture temporarily unavailable","type":"server_error"}}'
+                        self.send_response(503)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(failure)))
+                        self.end_headers()
+                        self.wfile.write(failure)
+                        return
+                    if verdict == "hold_pass":
+                        fixture.hold_started.set()
+                        fixture.hold_release.wait(15)
+                        verdict = "pass"
+                    if "agentic_design_result" not in calls and verdict != "plain":
+                        name = "agentic_design_result"
+                        call_id = "call_design_result"
+                        arguments = {"verdict": verdict, "summary": "Design fixture conclusion", "findings": []}
+                        if verdict == "reject":
+                            arguments["findings"] = [{
+                                "reference": "AC1", "description": "The required behavior is missing from the plan",
+                                "correction": "Add the required behavior to the plan",
+                            }]
+                if fixture.mode == "submit" and "agentic_design_submit" in tools:
+                    user_turn = next(i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user")
+                    previous = sum(
+                        call["function"]["name"] == "agentic_design_submit"
+                        for message in messages[user_turn:] if message["role"] == "assistant"
+                        for call in message.get("tool_calls", [])
+                    )
+                    if previous < fixture.architect_submissions:
+                        fixture.before_submit(previous)
+                        name, arguments = "agentic_design_submit", {}
+                        call_id = f"call_design_submit_{user_turn}_{previous}"
                 if fixture.mode == "probe" and tools:
                     fixture.probe_requests.append(body)
                     probe_name, probe_arguments = fixture.probe
@@ -237,8 +277,12 @@ class ReviewModelServer:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.end_headers()
+                    self.wfile.write(data)
+                except ConnectionError:
+                    # Native interruption can close the fixture stream before the response.
+                    pass
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -433,7 +477,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(rejected["error"]["code"], "ASYNC_TRANSACTION_UNSUPPORTED")
         with sqlite_connection(database_path(self.state, self.project)) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
 
     def test_storage_retries_wal_after_real_sqlite_busy(self) -> None:
         result = self.server.rpc("storageWalRetry", self.request())
@@ -904,7 +948,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 6")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(database.execute("SELECT count(*) FROM review_runs").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -924,7 +968,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 7")
         self.server.rpc("storageInfo", self.request())
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(database.execute("SELECT count(*) FROM acceptance_receipts").fetchone(), (0,))
             self.assertEqual(before, {table: database.execute(f"SELECT * FROM {table}").fetchall() for table in tables})
             self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -1007,7 +1051,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(migrated["status"]["activeTask"], "foundation-a")
         with sqlite_connection(foundation_a_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -1045,7 +1089,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             "storageInfo", self.request(stateRoot=str(foundation_b_state))
         )
         with sqlite_connection(foundation_b_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -1064,7 +1108,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 3")
         self.server.rpc("storageInfo", self.request(stateRoot=str(quality_state)))
         with sqlite_connection(quality_db) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(
                 database.execute(
                     "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -1166,7 +1210,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", self.request(stateRoot=str(state)))
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, coverage_json, crapper_json, dryer_json, mutation_json "
@@ -1192,7 +1236,7 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.server.rpc("storageInfo", request)
 
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(
                 database.execute(
                     "SELECT id, level, status, mutation_json FROM quality_runs"
@@ -1287,7 +1331,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             database.execute("PRAGMA user_version = 9")
         self.assertEqual(len(lifecycle("current-ready")), 1)
         with sqlite_connection(path) as database:
-            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (10,))
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
             self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
         source.write_text(refresh_output + "VALUE = 1  # lint/review fix\n")
         self.assertEqual(lifecycle("current-ready", captureErrors=True)["error"]["code"], "CURRENT_CHECK_REQUIRED")
@@ -1730,6 +1774,12 @@ class FoundationRuntimeTests(unittest.TestCase):
                 config = model.config()
                 if configured:
                     config["agents"]["architect"] = {"model": "review-fixture/review-fixture"}
+                    config["agents"]["developer"] = {"model": "review-fixture/design-fixture#budget"}
+                    config["providers"]["review-fixture"]["models"]["design-fixture"] = {
+                        **config["providers"]["review-fixture"]["models"]["review-fixture"],
+                        "name": "Design Validator fixture",
+                        "variants": [{"id": "budget", "body": {"temperature": 0.123}}],
+                    }
                 production = OpenCodeServer(
                     self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
                     extra_config=config,
@@ -1805,14 +1855,14 @@ class FoundationRuntimeTests(unittest.TestCase):
                     self.assertFalse((self.project / "specs/tasks/task-1/approved.md").exists())
                     self.assertFalse((self.project / "plans/tasks/task-1/approved.md").exists())
                     command("task", "status")
-                    self.assertIn("DRAFTS READY FOR HUMAN REVIEW", messages())
+                    self.assertIn("DRAFTS AWAIT DESIGN VALIDATION", messages())
                     command("task", "list")
-                    self.assertIn("TASKS\\n- task-1 (active) — open, unapproved; next: DRAFTS READY FOR HUMAN REVIEW", messages())
+                    self.assertIn("TASKS\\n- task-1 (active) — open, unapproved; next: DRAFTS AWAIT DESIGN VALIDATION", messages())
                     command("task", "new another")
                     self.assertIn("DESIGN INCOMPLETE", messages())
                     command("task", "use task-1")
                     command("task", "status")
-                    self.assertIn("DRAFTS READY FOR HUMAN REVIEW", messages())
+                    self.assertIn("DRAFTS AWAIT DESIGN VALIDATION", messages())
                     with sqlite_connection(db) as database:
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM tasks").fetchone(), (2,))
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
@@ -1829,6 +1879,54 @@ class FoundationRuntimeTests(unittest.TestCase):
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
                     self.assertFalse((self.project / "specs/tasks/task-1/approved.md").exists())
                     plan_path.write_text(valid_plan, encoding="utf-8")
+                    self.assertFalse(model.validation_requests)
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        command("approve")
+                    self.assertIn("DESIGN_VALIDATION_REQUIRED", str(error.exception.stderr))
+                    model.mode = "submit"
+                    command("design", "This fixture requires a visible behavior")
+                    production.request("experimental.session.wait", "--param", f"sessionID={session_id}", timeout=45)
+                    self.assertTrue(model.validation_requests, production._server_output()[-4000:])
+                    for body in model.validation_requests:
+                        self.assertEqual(body["model"], "design-fixture")
+                        self.assertEqual(body["temperature"], 0.123)
+                        self.assertIn("This fixture requires a visible behavior", json.dumps(body["messages"]))
+                        self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"agentic_design_result"})
+                        instructions = " ".join(str(message.get("content", "")) for message in body["messages"]
+                                                if message["role"] in ("system", "developer"))
+                        self.assertIn("independent Semantic Design Validator", instructions)
+                        self.assertNotIn("You are the Developer", instructions)
+                        self.assertNotIn("You are the independent Reviewer", instructions)
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
+                        receipt = database.execute("SELECT result, model, validator_session_id, binding FROM design_validations").fetchone()
+                        self.assertIsNotNone(receipt, production._server_output()[-4000:])
+                        self.assertIsNotNone(receipt[0], production._server_output()[-4000:])
+                        self.assertEqual(json.loads(receipt[0])["verdict"], "pass")
+                        self.assertEqual(json.loads(receipt[1])["variant"], "budget")
+                        self.assertNotEqual(receipt[2], session_id)
+                        binding = json.loads(receipt[3])
+                        self.assertNotEqual(binding["draftSpecSha256"], binding["specSha256"])
+                    validator = production.request("session.get", "--param", f"sessionID={receipt[2]}")
+                    validator = validator.get("data", validator)
+                    self.assertEqual(validator["permissions"], [
+                        {"action": "*", "resource": "*", "effect": "deny"},
+                        {"action": "agentic_design_result", "resource": "*", "effect": "allow"},
+                    ])
+                    self.assertNotIn("parentID", validator)
+                    fork = production.request("session.fork", "--param", f"sessionID={receipt[2]}",
+                                              "--data", "{}")
+                    fork_id = fork.get("data", fork)["id"]
+                    for target in (receipt[2], fork_id):
+                        with self.assertRaises(subprocess.CalledProcessError) as denied:
+                            production.request("session.prompt", "--param", f"sessionID={target}",
+                                               "--data", json.dumps({"text": "Untrusted input"}))
+                        self.assertIn("Design Validator session", denied.exception.stderr)
+                    for name in ("design", "task", "approve"):
+                        with self.assertRaises(subprocess.CalledProcessError) as denied:
+                            production.request("session.command", "--param", f"sessionID={receipt[2]}",
+                                               "--data", json.dumps({"name": name, "text": ""}))
+                        self.assertIn("Workflow commands are unavailable", denied.exception.stderr)
                     # The explicit slash command is the human approval, even while Architect is selected.
                     command("approve")
                     self.assertEqual(session()["agent"], "architect")
@@ -1842,8 +1940,197 @@ class FoundationRuntimeTests(unittest.TestCase):
                     command("approve")
                     with sqlite_connection(db) as database:
                         self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (1,))
+                    plan_path.write_text(valid_plan + "\nRevised Design Plan.\n", encoding="utf-8")
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        command("approve", "--replace")
+                    self.assertIn("DESIGN_VALIDATION_REQUIRED", error.exception.stderr)
+                    command("design", "Validate the revised plan")
+                    production.request("experimental.session.wait", "--param", f"sessionID={session_id}", timeout=45)
+                    command("approve", "--replace")
+                    with sqlite_connection(db) as database:
+                        self.assertEqual(
+                            database.execute("SELECT status FROM approval_revisions ORDER BY sequence").fetchall(),
+                            [("superseded",), ("current",)],
+                        )
                 finally:
                     production.close()
+
+    def test_native_design_validation_verdicts_turn_limits_and_restart(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        config = model.config()
+        config["agents"]["architect"] = {"model": "review-fixture/review-fixture"}
+        config["agents"]["developer"] = {"model": "review-fixture/review-fixture"}
+        env = {"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key", "AGENTIC_STATE_ROOT": str(self.state)}
+        db = database_path(self.state, self.project)
+        (self.project / "AGENTS.md").write_text("WORKTREE_INSTRUCTIONS_SENTINEL", encoding="utf-8")
+
+        def open_server():
+            server = OpenCodeServer(self.project, plugins=[ROOT, PLUGIN], expected_plugin="agentic-kit.workflow.v0.9",
+                extra_config=config, extra_environment=env)
+            self.addCleanup(server.close)
+            return server
+
+        def create(agent="build"):
+            result = production.request("session.create", "--data", json.dumps({
+                "location": {"directory": str(self.project)}, "agent": agent,
+            }))
+            return result.get("data", result)["id"]
+
+        def session(operation, data=None, target=None):
+            arguments = ("--data", json.dumps(data)) if data is not None else ()
+            return production.request(operation, "--param", f"sessionID={target or session_id}", *arguments, timeout=45)
+
+        def command(name, text="", target=None):
+            return session("session.command", {"name": name, "text": text}, target)
+
+        def submit(text):
+            session("session.prompt", {"text": text})
+            session("experimental.session.wait")
+
+        def results():
+            with sqlite_connection(db) as database:
+                return [json.loads(result)["verdict"] if result else None
+                        for (result,) in database.execute("SELECT result FROM design_validations ORDER BY sequence")]
+
+        def blocked(text=""):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                command("approve", text)
+            self.assertIn("DESIGN_VALIDATION_REQUIRED", error.exception.stderr)
+
+        production = open_server()
+        session_id = create()
+        command("task", "new design-check")
+        command("task", "use design-check")
+        draft = self.project / ".agentic/tasks/design-check/drafts/spec.md"
+        plan = draft.with_name("plan.md")
+        self.write_drafts("design-check", "# Spec", "# Plan")
+        model.mode = "submit"
+        model.architect_submissions = 3
+        for actor in ("developer", "reviewer", "architect", "build"):
+            other = create(actor)
+            for action in ("agentic_design_submit", "agentic_design_result"):
+                outcome = production.rpc("rolePermission", self.request(
+                    sessionID=other, action=action, resources=["*"], captureErrors=True,
+                ))
+                self.assertIn("error", outcome)
+
+        full_plan = plan.read_text()
+        plan.write_text("# Incomplete plan\n\n**Статус:** DRAFT\n", encoding="utf-8")
+        submit("Check an invalid draft")
+        self.assertFalse(model.validation_requests)
+        self.assertEqual(results(), [])
+        plan.write_text(full_plan)
+
+        model.validation_verdict = "reject"
+        submit("Reject unchanged submissions")
+        self.assertEqual(results(), ["reject"])
+        blocked()
+        model.before_submit = lambda index: draft.write_text(design_spec(f"# Spec attempt {index}"))
+        submit("Try three changed submissions")
+        self.assertEqual(results(), ["reject", "reject", "reject"])
+        blocked()
+
+        model.validation_verdict = "exception"
+        submit("The exception closes this turn")
+        self.assertEqual(results(), ["reject", "reject", "reject", "exception"])
+        blocked()
+
+        for verdict in ("plain", "invalid"):
+            model.validation_verdict = verdict
+            submit(f"Check {verdict} submission")
+            self.assertIsNone(results()[-1])
+            blocked()
+        self.assertEqual(len(results()), 6)
+        model.validation_verdict = "provider_error"
+        request_count = len(model.validation_requests)
+        submit("A provider error must end validation")
+        self.assertEqual(len(model.validation_requests), request_count + 1)
+        self.assertIsNone(results()[-1])
+        self.assertEqual(len(results()), 7)
+        blocked()
+
+        model.before_submit = lambda _: None
+        model.architect_submissions = 1
+
+        def start_delayed_validation(text):
+            model.hold_started.clear()
+            model.hold_release.clear()
+            model.validation_verdict = "hold_pass"
+            session("session.prompt", {"text": text})
+            self.assertTrue(model.hold_started.wait(10))
+            model.validation_verdict = "pass"
+
+        start_delayed_validation("Cancel a live validation")
+        try:
+            session("session.interrupt", {})
+        finally:
+            model.hold_release.set()
+        session("experimental.session.wait")
+        self.assertIsNone(results()[-1])
+        blocked()
+
+        start_delayed_validation("Change task during validation")
+        try:
+            # Exercise the SQLite task generation, independently of local binding revocation.
+            self.server.rpc("createTask", self.request(taskId="different"))
+            self.server.rpc("useTask", self.request(taskId="design-check"))
+        finally:
+            model.hold_release.set()
+        session("experimental.session.wait")
+        self.assertIsNone(results()[-1])
+        blocked()
+
+        start_delayed_validation("Attempt a result that will be superseded")
+        try:
+            replacement = create()
+            command("task", "use design-check", replacement)
+            session("session.prompt", {"text": "Validate from a newer Architect session"}, replacement)
+            session("experimental.session.wait", target=replacement)
+            self.assertEqual(results()[-1], "pass")
+        finally:
+            model.hold_release.set()
+        session("experimental.session.wait")
+        self.assertEqual(results()[-2:], [None, "pass"])
+        count_before_cache = len(results())
+        model.before_submit = lambda _: None
+        model.validation_verdict = "pass"
+        submit("Pass the new user turn, then reuse its result")
+        self.assertEqual(len(results()), count_before_cache)
+        self.assertTrue(all("WORKTREE_INSTRUCTIONS_SENTINEL" not in json.dumps(body)
+                            for body in model.validation_requests))
+        with sqlite_connection(db) as database:
+            self.assertEqual(database.execute("SELECT COUNT(*) FROM approval_revisions").fetchone(), (0,))
+        production.process.terminate()
+        production.process.wait(timeout=5)
+
+        config["agents"].pop("developer")
+        production = open_server()
+        session_id = create()
+        command("task", "use design-check")
+        submit("Reuse the persistent PASS after restart")
+        self.assertEqual(len(results()), count_before_cache)
+        command("approve")
+        command("approve")
+        draft.write_text(design_spec("# Changed raw snapshot"))
+        blocked("--replace")
+        command("task", "use design-check")
+        submit("Request validation without a Developer model")
+        self.assertEqual(len(results()), count_before_cache)
+        context = session("session.context")
+        self.assertIn("agents.developer.model", json.dumps(context))
+        self.assertFalse(model.review_requests)
+
+    def test_schema_v10_adds_design_validation_storage(self) -> None:
+        self.server.rpc("createTask", self.request(taskId="old"))
+        db = database_path(self.state, self.project)
+        with sqlite_connection(db) as database:
+            database.execute("DROP TABLE design_validations")
+            database.execute("PRAGMA user_version = 10")
+        self.assertEqual(self.server.rpc("storageInfo", self.request())["status"]["activeTask"], "old")
+        with sqlite_connection(db) as database:
+            self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (11,))
+            self.assertEqual(database.execute("SELECT COUNT(*) FROM design_validations").fetchone(), (0,))
 
     def test_native_roles_registered_without_installer_and_preserve_models(self) -> None:
         roles = {"architect", "developer", "reviewer"}
@@ -2040,11 +2327,13 @@ class FoundationRuntimeTests(unittest.TestCase):
             command(second, "task", "use task-1")
             self.assertEqual(permission(second), {"allowed": True})
 
+            production.rpc("seedDesignPass", self.request())
             command(second, "approve")
             self.assertIn("error", permission(second))
             command(second, "task", "use task-1")
             self.assertEqual(permission(second), {"allowed": True})
             draft_path.write_text(resumed_text + "\nRevised design.\n", encoding="utf-8")
+            production.rpc("seedDesignPass", self.request())
             command(second, "approve", "--replace")
             self.assertIn("error", permission(second))
             command(second, "task", "use task-1")
@@ -2324,6 +2613,8 @@ class FoundationRuntimeTests(unittest.TestCase):
 
         command("task", "new interrupt")
         self.write_drafts("interrupt", "# Native interrupt spec", "# Native plan")
+        command_state = production.state_home / "opencode-agentic-kit" / "v0.9"
+        self.server.rpc("seedDesignPass", self.request(stateRoot=str(command_state)))
         command("approve", "")
         backend = self.project / ".venv/bin"
         backend.mkdir(parents=True)
@@ -2518,11 +2809,13 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "--data", json.dumps({"name": "approve", "text": text}),
                 )
 
+            self.server.rpc("seedDesignPass", self.request(stateRoot=str(command_state)))
             approve_command()
             (drafts / "spec.md").write_text(design_spec("# Native spec B"), encoding="utf-8")
             (drafts / "plan.md").write_text(design_plan("# Native plan B"), encoding="utf-8")
             with self.assertRaises(subprocess.CalledProcessError):
                 approve_command()
+            self.server.rpc("seedDesignPass", self.request(stateRoot=str(command_state)))
             approve_command("--replace")
 
             backend = self.project / ".venv" / "bin"

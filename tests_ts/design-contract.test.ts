@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { validateDesign } from "../src/core/design-contract.ts";
+import { validateDesignResult } from "../src/core/design-validation.ts";
 import { WorkflowError } from "../src/core/errors.ts";
 
 const status = "**Статус:** DRAFT";
@@ -145,4 +146,21 @@ test("accepts the supported portable Python runner forms and rejects invalid arg
     spec,
     plan({ ...contract, cycles: [{ ...cycle, expectedRed: { testId: "test", reason: "a".repeat(501) } }] }),
   );
+});
+
+test("semantic validation requires a concrete correction for REJECT and no findings for PASS or EXCEPTION", () => {
+  const finding = { reference: "AC1", description: "Behavior is missing", correction: "Cover AC1 in the Plan" };
+  const result = { verdict: "reject", summary: "One mismatch", findings: [finding] };
+  assert.deepEqual(validateDesignResult(result), result);
+  for (const value of [
+    "pass",
+    { ...result, verdict: "pass" },
+    { ...result, verdict: "exception" },
+    { ...result, findings: [] },
+    { ...result, findings: [{ ...finding, reference: " " }] },
+    { ...result, findings: [{ ...finding, correction: "" }] },
+    { ...result, unknown: true },
+  ]) {
+    assert.throws(() => validateDesignResult(value), { code: "DESIGN_VALIDATION_SUBMISSION" });
+  }
 });

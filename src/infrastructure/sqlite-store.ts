@@ -1,5 +1,6 @@
 import type { SQLQueryBindings } from "bun:sqlite";
 import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../core/approval.ts";
+import type { DesignBinding } from "../core/design-validation.ts";
 import type { TaskRecord, TaskRepository } from "../core/tasks.ts";
 import type { ProcessExecution, TddOperation, TddRepository } from "../core/tdd.ts";
 import { recoverPendingOperations } from "./operation-recovery.ts";
@@ -7,6 +8,7 @@ import { SqliteAcceptanceRepository } from "./sqlite-acceptance-repository.ts";
 import { SqliteApprovalRepository } from "./sqlite-approval-repository.ts";
 import { SqliteCurrentCheckRepository } from "./sqlite-current-check-repository.ts";
 import { SqliteDatabase } from "./sqlite-database.ts";
+import { SqliteDesignValidation } from "./sqlite-design-validation.ts";
 import { SqliteQualityRepository } from "./sqlite-quality-repository.ts";
 import { SqliteReviewRepository } from "./sqlite-review-repository.ts";
 import { SqliteTaskRepository } from "./sqlite-task-repository.ts";
@@ -17,6 +19,7 @@ import type { StatePathOptions } from "./state-path.ts";
 export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepository {
   readonly database: SqliteDatabase;
   readonly tasks: SqliteTaskRepository;
+  readonly designValidations: SqliteDesignValidation;
   readonly approvals: SqliteApprovalRepository;
   readonly tdd: SqliteTddRepository;
   readonly quality: SqliteQualityRepository;
@@ -28,7 +31,8 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
     this.database = database;
     this.currentChecks = new SqliteCurrentCheckRepository(database);
     this.tasks = new SqliteTaskRepository(database);
-    this.approvals = new SqliteApprovalRepository(database, this.tasks);
+    this.designValidations = new SqliteDesignValidation(database);
+    this.approvals = new SqliteApprovalRepository(database, this.tasks, this.designValidations);
     this.tdd = new SqliteTddRepository(database, this.tasks, this.approvals);
     this.quality = new SqliteQualityRepository(database, this.tasks, this.approvals);
     this.reviews = new SqliteReviewRepository(database);
@@ -84,6 +88,10 @@ export class SqliteStore implements TaskRepository, ApprovalRepository, TddRepos
 
   activate(id: string): TaskRecord {
     return this.tasks.activate(id);
+  }
+
+  hasDesignPass(binding: DesignBinding): boolean {
+    return this.approvals.hasDesignPass(binding);
   }
 
   currentApproval(taskId: string): ApprovalRevision | undefined {

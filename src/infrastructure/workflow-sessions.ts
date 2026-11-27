@@ -14,6 +14,7 @@ type Binding = Purpose & {
   projectId: string;
   taskId: string;
   model: ModelIdentity;
+  requirements?: string | undefined;
 };
 
 type PendingBinding = { projectId: string };
@@ -128,7 +129,11 @@ export class WorkflowSessions {
     if (binding && !sameModel(binding.model, model)) this.revoke(sessionID);
   }
 
-  matches(sessionID: string, selection: Selection, target: Omit<Binding, "role" | "purpose" | "model">): boolean {
+  matches(
+    sessionID: string,
+    selection: Selection,
+    target: Pick<Binding, "projectId" | "taskId" | "approvalRevisionId">,
+  ): boolean {
     this.#checkAgent(sessionID, selection.agent);
     this.#checkModel(sessionID, selection.model);
     const binding = this.lookup(sessionID);

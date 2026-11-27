@@ -1,4 +1,4 @@
-import { ApprovalService } from "../core/approval.ts";
+import { designBinding, designSnapshot } from "../core/design-validation.ts";
 import { describeError, WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import { type TaskRecord, TaskService } from "../core/tasks.ts";
@@ -13,8 +13,12 @@ export async function currentDesignHint(project: ProjectIdentity, store: SqliteS
   const tasks = new TaskService(project, store.tasks);
   try {
     const revision = designRevision(project, store, tasks);
-    const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
-    const hint = await designNextHint(() => approval.prepare(), store.approvals.currentApproval(active.id));
+    const task = tasks.getActiveContext();
+    const hint = designNextHint(
+      () => designBinding(task, revision, designSnapshot(new ApprovalFiles(project.root), task)),
+      (taskId) => store.designValidations.latest(taskId),
+      store.approvals.currentApproval(active.id),
+    );
     return (
       hint ??
       (revision === null ? "NEXT: /design" : "APPROVED. Inspect /evidence or check freshness with /ready verify.")

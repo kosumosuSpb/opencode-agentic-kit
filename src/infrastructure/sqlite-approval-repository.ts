@@ -1,6 +1,8 @@
 import type { ApprovalDraft, ApprovalRepository, ApprovalRevision } from "../core/approval.ts";
+import type { DesignBinding } from "../core/design-validation.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { SqliteDatabase } from "./sqlite-database.ts";
+import type { SqliteDesignValidation } from "./sqlite-design-validation.ts";
 import type { SqliteTaskRepository } from "./sqlite-task-repository.ts";
 
 interface SqlApprovalRevision {
@@ -22,9 +24,16 @@ export class SqliteApprovalRepository implements ApprovalRepository {
   readonly database: SqliteDatabase;
   readonly #tasks: SqliteTaskRepository;
 
-  constructor(database: SqliteDatabase, tasks: SqliteTaskRepository) {
+  readonly #design: SqliteDesignValidation;
+
+  constructor(database: SqliteDatabase, tasks: SqliteTaskRepository, design: SqliteDesignValidation) {
+    this.#design = design;
     this.database = database;
     this.#tasks = tasks;
+  }
+
+  hasDesignPass(binding: DesignBinding): boolean {
+    return this.#design.pass(binding) !== undefined;
   }
 
   currentApproval(taskId: string): ApprovalRevision | undefined {

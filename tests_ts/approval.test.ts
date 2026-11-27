@@ -21,6 +21,12 @@ class MemoryStore implements TaskRepository, ApprovalRepository {
   readonly tasks = new Map<string, TaskRecord>();
   readonly revisions = new Map<string, ApprovalRevision>();
   activeId: string | null = null;
+  designPass = true;
+
+  hasDesignPass(): boolean {
+    return this.designPass;
+  }
+
   finalizeFailure: "before" | "after" | null = null;
   afterAbort?: (revision: ApprovalRevision) => void;
 
@@ -747,4 +753,18 @@ test("revision hashes are verified against stored snapshots", async (context) =>
     () => f.approval.history(),
     (error: unknown) => error instanceof WorkflowError && error.code === "APPROVAL_REVISION_CORRUPT",
   );
+});
+
+test("approvePrepared requires independent validation for a new Approval", async () => {
+  const f = fixture();
+  f.store.designPass = false;
+  try {
+    writeRawDrafts(f, validSpec("# Spec"), validPlan("# Plan"));
+    await assert.rejects(f.approval.approvePrepared(await f.approval.prepare()), {
+      code: "DESIGN_VALIDATION_REQUIRED",
+    });
+    assert.equal(f.store.revisions.size, 0);
+  } finally {
+    f.cleanup();
+  }
 });

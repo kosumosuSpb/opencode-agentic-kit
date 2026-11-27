@@ -17,6 +17,7 @@ import {
   workflowFingerprint,
 } from "./infrastructure/environment-state.ts";
 import { designRevision, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
+import { OpenCodeDesignValidation } from "./infrastructure/opencode-design-validation.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { OpenCodeRoles } from "./infrastructure/opencode-roles.ts";
 import { currentDesignHint, executeTaskCommand } from "./infrastructure/opencode-tasks.ts";
@@ -234,6 +235,18 @@ export default Plugin.define({
     const disposeRoles = await roles.register();
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
+    const validation = new OpenCodeDesignValidation(ctx, design);
+    const disposeValidation = await validation.register();
+
+    async function assertCommandAllowed(sessionID: string): Promise<void> {
+      await review.assertCommandAllowed(sessionID);
+      if (await validation.isValidator(sessionID)) {
+        throw new WorkflowError(
+          "DESIGN_VALIDATION_RUNTIME",
+          "Workflow commands are unavailable in Design Validator sessions",
+        );
+      }
+    }
     async function withOperation<T>(
       sessionID: string,
       run: (project: ProjectIdentity, store: SqliteStore, signal: AbortSignal) => Promise<T>,
@@ -241,7 +254,7 @@ export default Plugin.define({
       const cancellation = review.watchCancellation(sessionID);
       let store: SqliteStore | undefined;
       try {
-        await review.assertCommandAllowed(sessionID);
+        await assertCommandAllowed(sessionID);
         const project = await currentProject(ctx, sessionID);
         cancellation.signal.throwIfAborted();
         store = await SqliteStore.open(project.id);
@@ -327,7 +340,7 @@ export default Plugin.define({
         name: "design",
         description: "Start or continue task design with the configured Architect: /design [requirements]",
         execute: async (invocation) => {
-          await review.assertCommandAllowed(invocation.sessionID);
+          await assertCommandAllowed(invocation.sessionID);
           const project = await currentProject(ctx, invocation.sessionID);
           try {
             await design.start(invocation, project, async () => {
@@ -352,7 +365,7 @@ export default Plugin.define({
         name: "env",
         description: "Inspect or explicitly prepare the Python environment: /env inspect | /env prepare",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
+          await assertCommandAllowed(sessionID);
           const operation = String(prompt?.text ?? "").trim() || "inspect";
           if (operation !== "inspect" && operation !== "prepare" && operation !== "prepare --recover")
             throw new Error("ENV_USAGE: /env inspect | /env prepare [--recover]");
@@ -414,7 +427,7 @@ export default Plugin.define({
         name: "task",
         description: "Task management: status, list [--all], new <id>, use <id>",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
+          await assertCommandAllowed(sessionID);
           const project = await currentProject(ctx, sessionID);
           const words = String(prompt?.text ?? "status")
             .trim()
@@ -438,7 +451,7 @@ export default Plugin.define({
         name: "approve",
         description: "Human approval for the active task: /approve [--replace]",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
+          await assertCommandAllowed(sessionID);
           const argument = String(prompt?.text ?? "").trim();
           if (argument !== "" && argument !== "--replace") {
             throw new Error("APPROVE_USAGE: /approve | /approve --replace");
@@ -592,7 +605,7 @@ export default Plugin.define({
         name: "ready",
         description: "Check current native Quality evidence: /ready fast | /ready verify | /ready full",
         execute: async ({ sessionID, prompt }) => {
-          await review.assertCommandAllowed(sessionID);
+          await assertCommandAllowed(sessionID);
           const level = String(prompt?.text ?? "").trim();
           if (level !== "fast" && level !== "verify" && level !== "full") {
             throw new Error("READY_USAGE: /ready fast | /ready verify | /ready full");
@@ -620,6 +633,7 @@ export default Plugin.define({
       await registration.dispose();
       await designIdle.dispose();
       await permissionRegistration.dispose();
+      await disposeValidation();
       await disposeReview();
       await disposeRoles();
       await disposeSessions();
