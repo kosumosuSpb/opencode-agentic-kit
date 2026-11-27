@@ -25,6 +25,24 @@ test("permission policy denies unauthorized edits, secrets, invalid paths and un
     );
     const effect = (role: Role, action: string, resources: string[], sessionID = "owner", agent?: string) =>
       policy.evaluate(role, { sessionID, action, resources, agent }, root);
+    const patch = (hunks: string) => ({ patchText: `*** Begin Patch\n${hunks}*** End Patch` });
+    const add = (path: string) => `*** Add File: ${path}\n+Draft text\n`;
+    const patchAllowed = (input: unknown, agent = "architect") => policy.permitsDraftPatch("owner", agent, root, input);
+    assert.equal(await patchAllowed(patch(add(plan))), true);
+    assert.equal(await patchAllowed(patch(add(plan)), "developer"), false);
+    for (const input of [
+      undefined,
+      { patchText: 1 },
+      { patchText: "incomplete patch" },
+      patch(""),
+      patch(add(`~/${plan}`)),
+      patch(add(`remote:${plan}`)),
+      patch(add(plan) + add(".env")),
+      patch(`*** Delete File: ${spec}\n`),
+      patch(`*** Update File: ${spec}\n*** Move to: ${plan}\n@@\n-draft\n+Draft text\n`),
+    ]) {
+      assert.equal(await patchAllowed(input), false, JSON.stringify(input));
+    }
     assert.equal(await effect("architect", "edit", [spec, plan]), "allow");
     assert.equal(await effect("architect", "read", [spec]), "allow");
     assert.equal(await effect("architect", "read", [plan]), "deny");

@@ -289,16 +289,17 @@ class ReviewModelServer:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def config(self) -> dict:
+    def config(self, model_id: str = "review-fixture") -> dict:
+        model = f"review-fixture/{model_id}"
         return {
-            "model": "review-fixture/review-fixture",
-            "agents": {"reviewer": {"mode": "primary", "model": "review-fixture/review-fixture"}},
+            "model": model,
+            "agents": {"reviewer": {"mode": "primary", "model": model}},
             "providers": {"review-fixture": {
                 "name": "Local Review fixture",
                 "package": "@ai-sdk/openai-compatible",
                 "env": ["AGENTIC_TEST_MODEL_KEY"],
                 "settings": {"baseURL": f"http://127.0.0.1:{self.server.server_port}/v1"},
-                "models": {"review-fixture": {
+                "models": {model_id: {
                     "name": "Review fixture", "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
                     "limit": {"context": 128000, "output": 4096},
                 }},
@@ -2020,6 +2021,147 @@ class FoundationRuntimeTests(unittest.TestCase):
                 finally:
                     production.close()
 
+    def test_native_gpt_patch_checks_all_hunks_before_preparation(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        gpt = "gpt-6.2-sol"
+        config = model.config(gpt)
+        for role in ("architect", "developer"):
+            config["agents"][role] = {"model": f"review-fixture/{gpt}"}
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_config=config, extra_environment={"AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key"},
+        )
+        self.addCleanup(production.close)
+
+        def create(agent):
+            result = production.request("session.create", "--data", json.dumps({
+                "location": {"directory": str(self.project)}, "agent": agent,
+                "permissions": [{"action": "*", "resource": "*", "effect": "allow"}],
+            }))
+            return result.get("data", result)["id"]
+
+        def request(operation, data=None, *, session=None):
+            args = ("--data", json.dumps(data)) if data is not None else ()
+            return production.request(operation, "--param", f"sessionID={session or session_id}", *args, timeout=45)
+
+        def probe(*hunks, session=None):
+            model.mode = "probe"
+            model.probe_requests.clear()
+            model.probe = ("patch", {"patchText": "\n".join(("*** Begin Patch", *hunks, "*** End Patch"))})
+            request("session.prompt", {"text": "Prepare the Design drafts."}, session=session)
+            request("experimental.session.wait", session=session)
+            self.assertTrue(model.probe_requests, production._server_output()[-4000:])
+            offered = {tool["function"]["name"] for tool in model.probe_requests[0]["tools"]}
+            outputs = [message["content"] for body in model.probe_requests for message in body["messages"]
+                       if message["role"] == "tool"]
+            return offered, json.dumps(outputs)
+
+        def add(path, content):
+            return "\n".join((f"*** Add File: {path}", *("+" + line for line in content.splitlines())))
+
+        def update(path, old, new, *, destination=None):
+            header = f"*** Update File: {path}"
+            if destination is not None:
+                header += f"\n*** Move to: {destination}"
+            return f"{header}\n@@\n-{old}\n+{new}"
+
+        session_id = create("build")
+        model.mode = "idle"
+        request("session.command", {"name": "design", "text": "Design a visible feature."})
+        request("experimental.session.wait")
+        drafts = Path(".agentic/tasks/task-1/drafts")
+        spec, plan = drafts / "spec.md", drafts / "plan.md"
+        spec_path, plan_path = self.project / spec, self.project / plan
+        original_spec = design_spec("# Initial spec")
+        original_plan = design_plan("# Initial plan")
+        offered, output = probe(add(spec, original_spec), add(plan_path, original_plan))
+        self.assertEqual(model.probe_requests[0]["model"], gpt)
+        self.assertIn("patch", offered)
+        self.assertFalse({"write", "edit"} & offered, offered)
+        self.assertIn("Success. Updated the following files", output)
+        self.assertEqual(spec_path.read_text(), original_spec)
+        self.assertEqual(plan_path.read_text(), original_plan)
+
+        _, output = probe(update(spec, "# Initial spec", "# Updated spec"),
+                          update(plan, "# Initial plan", "# Updated plan"))
+        self.assertIn("Success. Updated the following files", output)
+        updated_spec = original_spec.replace("# Initial spec", "# Updated spec")
+        updated_plan = original_plan.replace("# Initial plan", "# Updated plan")
+        self.assertEqual(spec_path.read_text(), updated_spec)
+        self.assertEqual(plan_path.read_text(), updated_plan)
+
+        request("session.command", {"name": "task", "text": "new other"})
+        forbidden_paths = [
+            Path("src/app.ts"), Path("tests/test_app.py"), Path(".env.local"),
+            Path("specs/tasks/task-1/approved.md"), Path("plans/tasks/task-1/approved.md"),
+            Path(".agentic/tasks/other/drafts/spec.md"), self.base / "outside.md",
+        ]
+        for target in forbidden_paths:
+            path = self.project / target
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("Fixture original\n")
+        allowed = update(spec, "# Updated spec", "# Unexpected change")
+        forbidden = [
+            update(".env.local", "Missing context", "Unexpected change"),
+            "*** Delete File: .env.local",
+            *(add(target, "Unexpected change") for target in forbidden_paths),
+            "*** Delete File: " + str(plan),
+            update(plan, "# Updated plan", "# Moved plan", destination="src/app.ts"),
+            update(plan, "# Updated plan", "# Moved plan", destination=spec),
+            update("src/app.ts", "Fixture original", "Moved source", destination=plan),
+        ]
+        for hunk in forbidden:
+            with self.subTest(hunk=hunk):
+                _, output = probe(allowed, hunk)
+                self.assertIn("Patch is not permitted in this Design session", output)
+                self.assertEqual(spec_path.read_text(), updated_spec)
+                self.assertEqual(plan_path.read_text(), updated_plan)
+                for target in forbidden_paths:
+                    self.assertEqual((self.project / target).read_text(), "Fixture original\n")
+
+        # Probe both link types at an otherwise authorized path.
+        source = self.project / ".env.local"
+        for make_link in (plan_path.symlink_to, plan_path.hardlink_to):
+            plan_path.unlink()
+            make_link(source)
+            _, output = probe(allowed, update(plan, "Missing context", "Unexpected change"))
+            self.assertIn("Patch is not permitted in this Design session", output)
+            self.assertEqual(spec_path.read_text(), updated_spec)
+            self.assertEqual(source.read_text(), "Fixture original\n")
+        plan_path.unlink()
+        plan_path.write_text(updated_plan)
+
+        for role in ("architect", "developer"):
+            with self.subTest(role=role):
+                offered, output = probe(allowed, session=create(role))
+                if role == "architect":
+                    self.assertIn("Patch is not permitted in this Design session", output)
+                else:
+                    self.assertNotIn("patch", offered)
+                    self.assertNotIn("Success. Updated the following files", output)
+                self.assertEqual(spec_path.read_text(), updated_spec)
+
+        request("session.command", {"name": "task", "text": "use task-1"})
+        model.mode = "submit"
+        request("session.prompt", {"text": "Submit the prepared drafts for validation."})
+        request("experimental.session.wait")
+        self.assertTrue(model.validation_requests, production._server_output()[-4000:])
+        for body in model.validation_requests:
+            self.assertEqual(body["model"], gpt)
+            self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"agentic_design_result"})
+            self.assertIn("# Updated spec", json.dumps(body["messages"]))
+            self.assertIn("# Updated plan", json.dumps(body["messages"]))
+        db = database_path(production.state_home / "opencode-agentic-kit" / "v0.9", self.project)
+        with sqlite_connection(db) as database:
+            results = [json.loads(result) for result, in database.execute("SELECT result FROM design_validations")]
+        self.assertEqual(results, [{"verdict": "pass", "summary": model.validation_summary, "findings": []}])
+
+        request("session.command", {"name": "task", "text": "use other"})
+        _, output = probe(allowed)
+        self.assertIn("Patch is not permitted in this Design session", output)
+        self.assertEqual(spec_path.read_text(), updated_spec)
+
     def test_native_design_validation_verdicts_turn_limits_and_restart(self) -> None:
         model = ReviewModelServer()
         self.addCleanup(model.close)
@@ -2372,6 +2514,14 @@ class FoundationRuntimeTests(unittest.TestCase):
             request(first, "session.prompt", {"text": "Continue editing the selected draft."})
             request(first, "experimental.session.wait")
             self.assertEqual(draft_path.read_text(encoding="utf-8"), resumed_text)
+            model.probe_requests.clear()
+            model.probe = ("edit", {"path": draft,
+                "oldString": "Resumed after restart.", "newString": "Edited after restart.",
+            })
+            request(first, "session.prompt", {"text": "Edit the resumed draft."})
+            request(first, "experimental.session.wait")
+            resumed_text = resumed_text.replace("Resumed after restart.", "Edited after restart.")
+            self.assertEqual(draft_path.read_text(encoding="utf-8"), resumed_text, model.probe_requests[-1]["messages"][-1:])
             model.mode = "design"
 
             with sqlite_connection(database_path(self.state, self.project)) as database:
@@ -2770,7 +2920,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.project,
             plugins=[ROOT],
             expected_plugin="agentic-kit.workflow.v0.9",
-            extra_config=model.config(),
+            extra_config=model.config("gpt-6.2-sol"),
             extra_environment={
                 "AGENTIC_TEST_MODEL_KEY": "local-fixture-not-a-real-key",
                 "AGENTIC_REVIEWER_AGENT": "reviewer",
@@ -3141,6 +3291,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertEqual(json.loads(native_review[3])["summary"], "Runtime fixture conclusion")
             self.assertGreaterEqual(len(model.review_requests), 4)
             for body in model.review_requests:
+                self.assertEqual(body["model"], "gpt-6.2-sol")
                 names = {tool.get("function", {}).get("name") for tool in body.get("tools", [])}
                 self.assertEqual(names, model.tool_names)
             reviewer = production.request("session.get", "--param", f"sessionID={native_review[1]}")

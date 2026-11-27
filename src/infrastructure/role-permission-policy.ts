@@ -1,4 +1,6 @@
 import { resolve } from "node:path";
+import { FSUtil } from "@opencode/util/fs-util";
+import { Patch } from "@opencode/util/patch";
 import { DESIGN_SUBMIT } from "../core/design-validation.ts";
 import { discoverProject } from "../core/project.ts";
 import { REVIEW_TOOLS } from "./review-session.ts";
@@ -43,7 +45,16 @@ export function rolePermissions(role: Role): Rule[] {
 export function permitsTool(role: Role, tool: string): boolean {
   if (role === "reviewer") return REVIEW_TOOLS.has(tool);
   if (READ_ACTIONS.includes(tool)) return true;
-  return role === "architect" ? [DESIGN_SUBMIT, "write", "edit"].includes(tool) : tool === "skill";
+  return role === "architect" ? [DESIGN_SUBMIT, "write", "edit", "patch"].includes(tool) : tool === "skill";
+}
+
+function writablePatchHunk(hunk: Patch.Hunk): boolean {
+  return hunk.type !== "delete" && !(hunk.type === "update" && hunk.movePath !== undefined);
+}
+
+function localPatchPath(path: string): boolean {
+  // Native FileAccess can also interpret home and machine paths.
+  return !/[:\\]/u.test(path) && !path.startsWith("~");
 }
 
 type Drafts = { root: string; paths: readonly string[]; stillBound: () => boolean };
@@ -73,6 +84,16 @@ export class RolePermissionPolicy {
 
   constructor(drafts: (sessionID: string) => Promise<Drafts | undefined>) {
     this.#drafts = drafts;
+  }
+
+  async permitsDraftPatch(sessionID: string, agent: string, directory: string, input: unknown): Promise<boolean> {
+    const patchText = (input as { patchText?: unknown } | null | undefined)?.patchText;
+    if (typeof patchText !== "string") return false;
+    const parsed = Patch.parse(patchText);
+    if (parsed._tag === "Failure" || !parsed.success.every(writablePatchHunk)) return false;
+    const resources = parsed.success.map(({ path }) => FSUtil.windowsPath(path));
+    if (!resources.every(localPatchPath)) return false;
+    return (await this.evaluate("architect", { action: "edit", sessionID, agent, resources }, directory)) === "allow";
   }
 
   async evaluate(role: Role, evaluation: Evaluation, directory: string): Promise<Effect> {

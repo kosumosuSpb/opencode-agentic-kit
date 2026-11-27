@@ -61,6 +61,23 @@ the two drafts in an active Design binding. Developer is read-only until
 push, publication and deployment are human operations. Reviewer retains its
 separate session and dedicated source and submission tools.
 
+### Architect draft tools on OpenCode 2.4.1
+
+The selected model determines whether OpenCode offers native `patch` or
+`write` and `edit`. Architect can add and update both bound drafts in a single
+patch. Use plain local paths with forward slashes. Every hunk must target one of
+the two drafts in the current Design binding. Existing drafts must be regular,
+single-link files. File deletion, moves, home and machine paths, and targets
+outside the two drafts are denied.
+
+OpenCode 2.4.1 reads the update or deletion source to prepare the diff before
+it checks `edit` permissions. Kit uses the same native patch parser to check
+all targets in `execute.before`. A denied hunk rejects the entire call before
+native patch starts. The native `edit` permission check still covers every
+target before application. This permission boundary uses filesystem metadata
+at check time. As with the other role tools, use OS isolation to protect
+against concurrent filesystem changes by hostile processes.
+
 `/approve` and `/approve --replace` are direct human commands. Acceptance and
 environment preparation still require separate confirmation. New and revised
 Approval Revisions require a current independent PASS for both draft

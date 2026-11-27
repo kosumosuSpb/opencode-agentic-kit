@@ -144,6 +144,12 @@ export class OpenCodeRoles {
           if (!roles.every((role) => permitsTool(role, tool))) {
             throw new WorkflowError("ROLE_TOOL_DENIED", "Tool is not permitted for this role");
           }
+          // Native patch reads update/delete sources while preparing its later edit permission request.
+          if (tool === "patch" && roles.includes("architect")) {
+            if (!(await this.#policy.permitsDraftPatch(sessionID, agent, session.location.directory, call.input))) {
+              throw new ToolError({ message: "Patch is not permitted in this Design session" });
+            }
+          }
           if (roles.length !== 0 && isSearchTool(tool)) {
             call.input = await scopeNativeSearch(tool, session.location.directory, call.input);
           }
