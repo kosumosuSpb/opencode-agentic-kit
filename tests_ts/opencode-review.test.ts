@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { Plugin } from "@opencode/plugin";
+import { describeError } from "../src/core/errors.ts";
 import type { ReviewContext, ReviewRecord } from "../src/core/review.ts";
 import { OpenCodeReview } from "../src/infrastructure/opencode-review.ts";
 import { REVIEW_FILES, REVIEW_READ, REVIEW_SUBMIT } from "../src/infrastructure/review-session.ts";
@@ -31,6 +32,8 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
     let session: Record<string, unknown> = {};
     let promptId = "";
     let failed = false;
+    let providerError = false;
+    let submitted = true;
     const call = { messageID: "message", id: "call", signal: new AbortController().signal };
     const ctx = {
       agent: { get: async () => ({ data: agent }) },
@@ -73,31 +76,55 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
           const tool = tools.get(REVIEW_SUBMIT);
           assert.ok(tool);
           await assert.rejects(tool.execute(output, { ...call, sessionID: "developer" }));
-          await tool.execute(output, { ...call, sessionID: input.sessionID });
+          if (submitted) await tool.execute(output, { ...call, sessionID: input.sessionID });
           return { id: input.id };
         },
         wait: async () => {
-          if (failed) session.outcome = "interrupted";
+          if (providerError) session.outcome = "failed";
+          else if (failed) session.outcome = "interrupted";
         },
-        context: async () => [
-          { type: "user", id: promptId },
-          {
-            type: "assistant",
-            id: call.messageID,
-            agent: agent.id,
-            model: transcriptModel,
-            time: { created: 1 },
-            content: [{ type: "tool", name: REVIEW_SUBMIT, id: call.id, state: { status: "completed" } }],
-          },
-          {
-            type: "assistant",
-            agent: agent.id,
-            model: transcriptModel,
-            time: { created: 2, completed: 3 },
-            finish: "stop",
-            content: [],
-          },
-        ],
+        context: async () =>
+          providerError
+            ? [
+                {
+                  type: "assistant",
+                  error: {
+                    type: "provider.free-limit",
+                    status: 429,
+                    message: "SECRET_PROVIDER_MESSAGE",
+                    response: { body: "SECRET_RESPONSE_BODY" },
+                  },
+                },
+                {
+                  type: "idle",
+                  outcome: "failed",
+                  error: {
+                    type: "provider.free-limit",
+                    status: 429,
+                    message: "SECRET_PROVIDER_MESSAGE",
+                    response: { body: "SECRET_RESPONSE_BODY" },
+                  },
+                },
+              ]
+            : [
+                { type: "user", id: promptId },
+                {
+                  type: "assistant",
+                  id: call.messageID,
+                  agent: agent.id,
+                  model: transcriptModel,
+                  time: { created: 1 },
+                  content: [{ type: "tool", name: REVIEW_SUBMIT, id: call.id, state: { status: "completed" } }],
+                },
+                {
+                  type: "assistant",
+                  agent: agent.id,
+                  model: transcriptModel,
+                  time: { created: 2, completed: 3 },
+                  finish: "stop",
+                  content: [],
+                },
+              ],
         interrupt: async () => {},
       },
     } as unknown as Plugin.Context;
@@ -143,6 +170,24 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
     await adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000);
     assert.ok(completed);
     await assert.rejects(adapter.assertCommandAllowed(String(session.id)));
+    providerError = true;
+    for (const hasSubmission of [false, true]) {
+      submitted = hasSubmission;
+      completed = false;
+      aborted = false;
+      await assert.rejects(
+        adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000),
+        (error: unknown) => {
+          assert.match(describeError(error), /REVIEW_PROVIDER_ERROR.*provider.free-limit.*HTTP 429/u);
+          assert.doesNotMatch(JSON.stringify(error), /SECRET/u);
+          return true;
+        },
+      );
+      assert.ok(aborted);
+      assert.ok(!completed);
+    }
+    providerError = false;
+    submitted = true;
     failed = true;
     completed = false;
     await assert.rejects(adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000));

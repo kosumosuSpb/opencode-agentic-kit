@@ -15,7 +15,11 @@ import { discoverProject, type ProjectIdentity } from "../core/project.ts";
 import { ApprovalFiles } from "./approval-files.ts";
 import { type IndependentRuntime, IndependentSessions } from "./independent-sessions.ts";
 import type { OpenCodeDesign } from "./opencode-design.ts";
-import { sameSessionModel, verifyIndependentTranscript } from "./opencode-independent-session.ts";
+import {
+  sameSessionModel,
+  verifyIndependentTranscript,
+  waitForIndependentSession,
+} from "./opencode-independent-session.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import type { ValidationAttempt } from "./sqlite-design-validation.ts";
 import { SqliteStore } from "./sqlite-store.ts";
@@ -380,7 +384,7 @@ export class OpenCodeDesignValidation {
           await ctx.session.interrupt({ sessionID: id });
           fail("Design Validator prompt admission expired or returned an unexpected ID");
         }
-        await ctx.session.wait({ sessionID: id });
+        await waitForIndependentSession(ctx, id, "DESIGN_VALIDATION", "Design Validator");
       },
       verify: async (id, submission) => {
         const session = await ctx.session.get({ sessionID: id });

@@ -16,7 +16,7 @@ export interface IndependentRuntime<Context, Result> {
 interface ActiveSubmission<Context, Result> {
   context: Context;
   accepting: boolean;
-  invalid: boolean;
+  invalid?: { error: unknown };
   submission?: Submission<Result>;
 }
 
@@ -46,13 +46,14 @@ export class IndependentSessions<Context, Result> {
     const active = this.#active.get(id);
     if (!active?.accepting) throw this.#error("SESSION", "has no active assigned session");
     if (active.submission !== undefined || active.invalid) {
-      active.invalid = true;
-      throw this.#error("SUBMISSION", "permits exactly one valid submission");
+      const error = this.#error("SUBMISSION", "received multiple submissions; exactly one is permitted");
+      active.invalid = { error };
+      throw error;
     }
     try {
       active.submission = { messageId, callId, result: this.#validate(value, active.context) };
     } catch (error) {
-      active.invalid = true;
+      active.invalid = { error };
       throw error;
     }
   }
@@ -73,7 +74,7 @@ export class IndependentSessions<Context, Result> {
     timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<Outcome> {
-    const active: ActiveSubmission<Context, Result> = { context, accepting: false, invalid: false };
+    const active: ActiveSubmission<Context, Result> = { context, accepting: false };
     this.#active.set(id, active);
     const deadline = Date.now() + timeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -102,9 +103,11 @@ export class IndependentSessions<Context, Result> {
       active.accepting = true;
       await Promise.race([runtime.run(id, context), timeout]);
       active.accepting = false;
+      assertActive();
+      if (active.invalid) throw active.invalid.error;
       const submission = active.submission;
-      if (submission === undefined || active.invalid) {
-        throw this.#error("SUBMISSION", "did not submit exactly one valid result");
+      if (submission === undefined) {
+        throw this.#error("SUBMISSION", "did not submit a structured result");
       }
       await Promise.race([runtime.verify(id, submission), timeout]);
       assertActive();

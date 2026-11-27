@@ -5,7 +5,11 @@ import { currentCheckResult } from "../core/current-checks.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import type { ReviewContext, ReviewRecord } from "../core/review.ts";
-import { sameSessionModel, verifyIndependentTranscript } from "./opencode-independent-session.ts";
+import {
+  sameSessionModel,
+  verifyIndependentTranscript,
+  waitForIndependentSession,
+} from "./opencode-independent-session.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import {
   REVIEW_FILES,
@@ -328,7 +332,7 @@ export class OpenCodeReview {
           await ctx.session.interrupt({ sessionID: id });
           fail("Review expired during prompt admission");
         }
-        await ctx.session.wait({ sessionID: id });
+        await waitForIndependentSession(ctx, id, "REVIEW", "Reviewer");
       },
       verify: async (id, submission) => {
         const session = await ctx.session.get({ sessionID: id });

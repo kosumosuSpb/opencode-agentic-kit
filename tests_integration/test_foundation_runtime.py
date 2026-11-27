@@ -2258,6 +2258,11 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertEqual(len(model.validation_requests), request_count + 1)
         self.assertIsNone(results()[-1])
         self.assertEqual(len(results()), 7)
+        transcript = session("session.context")
+        rendered = json.dumps(transcript)
+        self.assertIn("DESIGN_VALIDATION_PROVIDER_ERROR", rendered)
+        self.assertIn("HTTP 503", rendered)
+        self.assertNotIn("did not submit exactly one valid result", rendered)
         blocked()
 
         model.before_submit = lambda _: None

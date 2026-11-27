@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Plugin } from "@opencode/plugin";
+import { WorkflowError } from "../core/errors.ts";
 import type { Submission } from "./independent-sessions.ts";
 
 type Session = Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
@@ -14,6 +15,45 @@ export function sameSessionModel(actual: ModelIdentity | undefined, expected: Mo
   return isDeepStrictEqual(
     { ...actual, variant: actual.variant === undefined ? "default" : actual.variant },
     { ...expected, variant: expected.variant === undefined ? "default" : expected.variant },
+  );
+}
+
+/** SDK wait resolves on idle even when generation failed; inspect the terminal state before requiring a result. */
+export async function waitForIndependentSession(
+  ctx: Plugin.Context,
+  id: string,
+  code: string,
+  label: string,
+): Promise<void> {
+  await ctx.session.wait({ sessionID: id });
+  const session = await ctx.session.get({ sessionID: id });
+  if (session.outcome === "interrupted") throw new WorkflowError(`${code}_CANCELLED`, `${label} was cancelled`);
+  if (session.outcome === "succeeded" && (session.time.busy ?? 0) <= (session.time.idle ?? 0)) return;
+  const messages = await ctx.session.context({ sessionID: id });
+  const terminal =
+    messages.findLast((message) => message.type === "idle") ??
+    messages.findLast((message) => message.type === "assistant");
+  const error = terminal?.error;
+  if (error) throw sessionFailure(error, code, label);
+  throw new WorkflowError(`${code}_RUNTIME`, `${label} did not finish successfully`);
+}
+
+function safeHttpStatus(status: number | undefined): number | undefined {
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+}
+
+function sessionFailure(error: NonNullable<Assistant["error"]>, code: string, label: string): WorkflowError {
+  // Only bounded protocol fields cross this boundary. Provider prose, response bodies and headers may contain secrets.
+  const type = /^[a-z][a-z0-9.-]{0,79}$/u.test(error.type) ? error.type : "unknown";
+  const status = safeHttpStatus(error.status);
+  const hint =
+    type === "provider.free-limit"
+      ? "The provider refused free-model usage. Retry after the limit resets or explicitly select another configured model."
+      : "Check the provider and model configuration before retrying.";
+  return new WorkflowError(
+    `${code}_${type.startsWith("provider.") ? "PROVIDER_ERROR" : "RUNTIME"}`,
+    `${label} failed: ${type}${status === undefined ? "" : ` (HTTP ${status})`}. ${hint}`,
+    { type, ...(status === undefined ? {} : { status }) },
   );
 }
 
