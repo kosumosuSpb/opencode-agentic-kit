@@ -23,9 +23,11 @@
     "src/infrastructure/approval-files.ts",
     "src/infrastructure/environment-state.ts",
     "src/infrastructure/git.ts",
+    "src/infrastructure/implementation-state.ts",
     "src/infrastructure/independent-sessions.ts",
     "src/infrastructure/opencode-design-validation.ts",
     "src/infrastructure/opencode-design.ts",
+    "src/infrastructure/opencode-implementation.ts",
     "src/infrastructure/opencode-independent-session.ts",
     "src/infrastructure/opencode-review.ts",
     "src/infrastructure/opencode-roles.ts",
@@ -58,6 +60,7 @@
     "src/infrastructure/sqlite-task-repository.ts",
     "src/infrastructure/sqlite-tdd-repository.ts",
     "src/infrastructure/state-path.ts",
+    "src/infrastructure/workflow-services.ts",
     "src/infrastructure/workflow-sessions.ts",
     "src/process-owner.ts"
   ],
@@ -120,25 +123,25 @@
     ]
   },
   "graph": {
-    "sources": 59,
-    "edges": 344
+    "sources": 62,
+    "edges": 388
   },
   "duplication": {
-    "percentage": 0.7466320402532056,
+    "percentage": 0.690846286701209,
     "clones": 8
   },
   "coverage": {
     "lines": {
-      "covered": 3744,
-      "total": 4021
+      "covered": 4105,
+      "total": 4383
     },
     "branches": {
-      "covered": 2995,
-      "total": 3540
+      "covered": 3291,
+      "total": 3850
     },
     "functions": {
-      "covered": 816,
-      "total": 824
+      "covered": 895,
+      "total": 903
     }
   },
   "crap": {

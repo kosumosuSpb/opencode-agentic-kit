@@ -3,6 +3,7 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import { WorkflowError } from "../core/errors.ts";
 import { filterNativeSearch, isSearchTool, scopeNativeSearch } from "./opencode-search.ts";
 import { isRole, permitsTool, ROLES, RolePermissionPolicy, rolePermissions } from "./role-permission-policy.ts";
+import { IMPLEMENTATION_TOOLS } from "./workflow-sessions.ts";
 
 const ROLE_TEXT = {
   architect: {
@@ -70,13 +71,21 @@ const ROLE_TEXT = {
     ].join("\n"),
   },
   developer: {
-    description: "Software Developer — read-only implementation discussion",
+    description: "Software Developer — approved implementation through ub-mode and TDD",
     system: [
-      "You are the Developer. Discuss implementation and TDD without modifying the project.",
-      "Use glob and grep to find worktree files and read to inspect individual files.",
-      "Do not use shell, start implementation, approve or accept a task.",
-      "Every approved cycle requires both feature and regression at RED, GREEN and REFACTOR; complete both scopes before advancing.",
-      "Completed TDD remains historical after source fixes. /review and /finalize refresh missing approved current checks automatically; do not repeat RED for freshness.",
+      "You are the Developer. Implement only the current approved Spec and Plan through /implement. Without an implementation binding you are read-only.",
+      "Before modifying any source or test, load the original ub-mode through native skill({id: 'ub-mode'}). Follow the original skill; never replace it with a summary or another skill. If absent or loading fails, stop and report the blocker.",
+      "Read the approved Spec and Plan. Apply Contract First, SOLID, DRY, KISS and YAGNI. Preserve the existing architecture; make minimal implementation changes, without unrelated refactors or speculative abstractions.",
+      "Use glob, grep and read for project inspection and native write, edit or patch for allowed files. Do not use shell or invoke other roles. After a write/edit/patch denial, stop and report the exact path and error; never seek a permission bypass.",
+      "For each new approved behavior, write the test before its implementation. Execute both feature and regression at RED, confirm the exact expected assertion failure, implement minimally, then execute both scopes at GREEN and both at REFACTOR. All six runs are mandatory for every approved cycle.",
+      "Use agentic_tdd with cycleId, stage and scope; approved argv, framework and expected RED are supplied by Core. Never substitute pytest for approved unittest. Import, discovery, fixture, setup and runner errors cannot prove RED.",
+      "Use verified continuation evidence: continue an incomplete cycle at its legal next stage/scope without repeating completed runs. One completed cycle does not complete the whole task. Only current Approval Revision evidence applies after replacement.",
+      "Completed TDD remains historical after fixes or Review REJECT. Do not manufacture a new RED for freshness. Refresh approved current checks with agentic_current_checks and run agentic_fast. /review and /finalize automatically refresh required current checks too.",
+      "Run FAST after each coherent implementation unit and resolve failures honestly. Use agentic_implementation_evidence for current status. Never weaken tests, acceptance criteria, mandatory checks or Gate configuration to pass.",
+      "Use the supplied Environment Setup inspection; do not search for an alternative Python, install dependencies, change environment configuration or prepare silently. If blocked, tell the human to inspect /env inspect and explicitly confirm /env prepare, then resume /implement.",
+      "At a material requirements, environment, permission or technical blocker, stop and report concrete diagnostics. Do not alter approved documents or invent requirements. Do not claim unperformed checks or model prose as evidence.",
+      "Report changed files, completed and incomplete TDD cycles, actual checks and remaining risks. Suggest /review only when verified mandatory TDD, current checks and FAST are ready. Do not run /review, /finalize, /accept or Approval yourself.",
+      "Never commit, push, publish, deploy, write to a network service or directly modify workflow state, SQLite, evidence or receipts. Respect permissions; they are not OS sandbox isolation for processes or executable project tests.",
       "Communicate in the user's language.",
     ].join("\n"),
   },
@@ -96,9 +105,13 @@ export class OpenCodeRoles {
   readonly #ctx: Plugin.Context;
   readonly #policy: RolePermissionPolicy;
 
-  constructor(ctx: Plugin.Context, drafts: ConstructorParameters<typeof RolePermissionPolicy>[0]) {
+  constructor(
+    ctx: Plugin.Context,
+    drafts: ConstructorParameters<typeof RolePermissionPolicy>[0],
+    implementation?: ConstructorParameters<typeof RolePermissionPolicy>[1],
+  ) {
     this.#ctx = ctx;
-    this.#policy = new RolePermissionPolicy(drafts);
+    this.#policy = new RolePermissionPolicy(drafts, implementation);
   }
 
   async register(): Promise<() => Promise<void>> {
@@ -155,6 +168,9 @@ export class OpenCodeRoles {
               throw new ToolError({ message: "Patch is not permitted in this Design session" });
             }
           }
+          if (roles.includes("developer") && ["write", "edit", "patch"].includes(tool)) {
+            await this.#checkDeveloperEdit(tool, sessionID, agent, session.location.directory, call.input);
+          }
           if (roles.length !== 0 && isSearchTool(tool)) {
             call.input = await scopeNativeSearch(tool, session.location.directory, call.input);
           }
@@ -187,9 +203,35 @@ export class OpenCodeRoles {
     return dispose;
   }
 
+  async #checkDeveloperEdit(
+    tool: string,
+    sessionID: string,
+    agent: string,
+    directory: string,
+    input: unknown,
+  ): Promise<void> {
+    const path = String((input as { path?: unknown } | null)?.path ?? "");
+    const allowed =
+      tool === "patch"
+        ? await this.#policy.permitsImplementationPatch(sessionID, agent, directory, input)
+        : (await this.#policy.evaluate(
+            "developer",
+            { sessionID, agent, action: "edit", resources: [path] },
+            directory,
+          )) === "allow";
+    if (!allowed)
+      throw new ToolError({
+        message:
+          "File change is not permitted in this Implementation session; load the original ub-mode after /implement and respect protected paths",
+      });
+  }
+
   async #toolFilter(sessionID: string, agent: string): Promise<(tool: string) => boolean> {
     const session = await this.#ctx.session.get({ sessionID });
     const roles = [agent, session.agent].filter(isRole);
-    return (tool) => roles.every((role) => permitsTool(role, tool));
+    const granted = !roles.includes("developer") || (await this.#policy.implementationGranted(sessionID));
+    return (tool) =>
+      roles.every((role) => permitsTool(role, tool)) &&
+      (granted || !(["write", "edit", "patch"].includes(tool) || IMPLEMENTATION_TOOLS.has(tool)));
   }
 }

@@ -6,16 +6,33 @@ interface ModelIdentity {
   variant?: string | undefined;
 }
 
+export const IMPLEMENTATION_EVIDENCE = "agentic_implementation_evidence";
+export const IMPLEMENTATION_TDD = "agentic_tdd";
+export const IMPLEMENTATION_FAST = "agentic_fast";
+export const IMPLEMENTATION_CHECKS = "agentic_current_checks";
+export const IMPLEMENTATION_TOOLS = new Set([
+  IMPLEMENTATION_EVIDENCE,
+  IMPLEMENTATION_TDD,
+  IMPLEMENTATION_FAST,
+  IMPLEMENTATION_CHECKS,
+]);
+
 export type DesignInput = { requirements: string; startMessageId: string };
 
 type Purpose =
   | { role: "architect"; purpose: "design"; approvalRevisionId: string | null; input?: DesignInput | undefined }
-  | { role: "developer"; purpose: "implementation"; approvalRevisionId: string };
+  | {
+      role: "developer";
+      purpose: "implementation";
+      approvalRevisionId: string;
+      skill?: { path: string; sha256: string };
+    };
 
 type Binding = Purpose & {
   projectId: string;
   taskId: string;
   model: ModelIdentity;
+  directory?: string;
 };
 
 type PendingBinding = { projectId: string };
@@ -38,6 +55,8 @@ function sameModel(expected: ModelIdentity, selected?: ModelIdentity): boolean {
 export class WorkflowSessions {
   readonly #bindings = new Map<string, Binding>();
   readonly #pending = new Map<string, PendingBinding>();
+  readonly #skills = new WeakSet<Binding>();
+  readonly #cancellations = new WeakMap<Binding, AbortController>();
   #watchers = 0;
 
   async watch(ctx: Plugin.Context): Promise<() => Promise<void>> {
@@ -69,7 +88,7 @@ export class WorkflowSessions {
       .finally(() => {
         this.#watchers -= 1;
         if (this.#watchers === 0) {
-          this.#bindings.clear();
+          for (const sessionID of this.#bindings.keys()) this.revoke(sessionID);
           this.#pending.clear();
         }
       })
@@ -81,7 +100,23 @@ export class WorkflowSessions {
   }
 
   bind(sessionID: string, binding: Binding): void {
+    this.revoke(sessionID);
     this.#bindings.set(sessionID, binding);
+    this.#cancellations.set(binding, new AbortController());
+  }
+
+  skillLoaded(sessionID: string, binding: Binding): void {
+    if (binding.purpose === "implementation" && this.lookup(sessionID) === binding) this.#skills.add(binding);
+  }
+
+  hasSkill(sessionID: string): boolean {
+    const binding = this.lookup(sessionID);
+    return binding !== undefined && this.#skills.has(binding);
+  }
+
+  signal(sessionID: string): AbortSignal | undefined {
+    const binding = this.lookup(sessionID);
+    return binding && this.#cancellations.get(binding)?.signal;
   }
 
   begin(sessionID: string, projectId: string): PendingBinding {
@@ -107,8 +142,25 @@ export class WorkflowSessions {
   }
 
   revoke(sessionID: string): void {
+    const binding = this.lookup(sessionID);
+    if (binding) {
+      this.#cancellations.get(binding)?.abort();
+      this.#skills.delete(binding);
+    }
     this.#bindings.delete(sessionID);
     this.#pending.delete(sessionID);
+  }
+
+  approvalReplaced(projectId: string, taskId: string, previousRevisionId: string): void {
+    for (const [sessionID, binding] of this.#bindings) {
+      if (
+        binding.purpose === "implementation" &&
+        binding.projectId === projectId &&
+        binding.taskId === taskId &&
+        binding.approvalRevisionId === previousRevisionId
+      )
+        this.revoke(sessionID);
+    }
   }
 
   taskSelected(projectId: string, taskId: string, initiatingDesign?: string): void {

@@ -35,7 +35,7 @@ async function executable(path: string): Promise<string> {
   }
 }
 
-function pytestConfigurations(args: readonly string[]): string[] {
+export function pytestConfigurations(args: readonly string[]): string[] {
   const separator = args.indexOf("--");
   const options = args.slice(0, separator < 0 ? undefined : separator);
   return options.flatMap((arg, index) => {

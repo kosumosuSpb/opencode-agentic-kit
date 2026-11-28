@@ -37,9 +37,9 @@ host's default model) does not by itself mean that a role has a configured model
 The current role registration preserves native model settings. Independent
 Review already requires an explicit Reviewer model because the Review adapter
 binds the session and transcript to that model. The native `/design` command
-also requires the configured Architect model.
+also requires the configured Architect model. `/implement` requires the configured Developer model, including its variant.
 Manual role selection in the TUI still follows OpenCode's normal model fallback.
-The same explicit model requirement will apply to `/implement`.
+An explicit native role model is required even when the TUI already displays a model.
 
 The workflow contract requires a configured model for the role about to be invoked. A missing model must produce a clear, actionable
 message naming the role and the `agents.<role>.model` setting, without invoking
@@ -51,8 +51,7 @@ The role registration replaces inherited permissions. Kit also checks tool use
 and permission requests against the session and the executing role, including
 requests allowed by a broader session rule. Manual selection lets Architect and
 Developer inspect safe files and discuss the project. Architect can edit only
-the two drafts in an active Design binding. Developer is read-only until
-`/implement` exists. All three workflow roles are denied shell access. Commit,
+the two drafts in an active Design binding. Developer is read-only without a valid `/implement` binding and a successful native load of the original ub-mode skill. All three workflow roles are denied shell access. Commit,
 push, publication and deployment are human operations. Reviewer retains its
 separate session and dedicated source and submission tools.
 
@@ -279,8 +278,7 @@ or database schema is required.
   includes completed tasks. The list marks the active task and reports recorded
   approval state and available commands without running gates or a model.
 - `/task status` reports persisted task state and recomputes the next Design
-  hint from the drafts and Approval. Evidence freshness is checked by the
-  existing `/ready` and Review commands.
+  hint from the drafts and Approval. For an approved task it also derives the implementation continuation hint from current TDD, FAST and approved current-check evidence. It does not run checks or a model.
 - `/task use <id>` selects a task and restores Design for an open task when the
   Architect model is explicitly configured and any current Approval passes
   its integrity checks. This also works in a new session after a restart.
@@ -296,6 +294,106 @@ rerun TDD, start implementation, or accept the task. If configuration or state
 prevents restoration, the task can still be selected and the command explains
 the blocker.
 
-The `/implement` command and Developer's native TDD and Quality tools remain
-separate increments. The binding is a role permission check within a single
-OpenCode process and does not coordinate independent OpenCode processes.
+The binding is a role permission check within a single OpenCode process and
+does not coordinate independent OpenCode processes.
+
+
+## Starting and continuing implementation
+
+After human Approval, use `/implement [additional context]`. Kit validates the
+active open task, exact Approval Revision and published Spec/Plan integrity,
+requires `agents.developer.model`, looks up native skill ID `ub-mode`, inspects
+the existing Python environment, and supplies compact verified evidence.
+It selects Developer and the configured model/variant, binds that session to
+the task and Approval, and starts the model through the native Session SDK.
+Additional context is quoted data and cannot change the approved requirements,
+permissions or mandatory checks. Missing or corrupt Approval, a completed task,
+a missing model/skill, or an environment blocker prevents binding and launch.
+No Approval is created automatically.
+
+The original ub-mode must already be installed in a location discovered by
+OpenCode, for example `~/.agents/skills/ub-mode/SKILL.md`. Kit neither copies nor
+summarizes it and does not install or download skills. The native registry must
+expose the original as ID `ub-mode`; the human controls the authenticity of that
+local installation. Developer must call native `skill` with `{"id":"ub-mode"}`
+before editing source or tests. A textual claim, another skill, and a skill
+loaded before the current binding cannot unlock writes.
+
+Kit pairs native `execute.before` and successful `execute.after` by session,
+message and tool-call ID and records success only on the exact process-local
+implementation binding. The native registry path and content digest must still
+match that binding. Failed loading revokes the initiating binding; a late
+result cannot grant or revoke a newer binding. Restarting OpenCode or running
+`/implement` again requires loading the original skill again. There is no new
+SQLite skill ledger.
+
+If the environment inspection reports missing tools, dependencies or the
+project `.venv`, use `/env inspect`, then explicitly confirm `/env prepare`.
+Preparation may install dependencies and remains a separate human-confirmed
+action. Retry `/implement` afterward. Kit does not install silently, select an
+arbitrary alternative Python or rewrite environment configuration.
+
+### Developer tools
+
+| Tool | Input | Behavior |
+| --- | --- | --- |
+| `agentic_implementation_evidence` | `{}` | Current Approval-bound cycles, legal next stage/scope, environment-independent evidence freshness, recent failures and next action. |
+| `agentic_tdd` | `cycleId`, `stage`, `scope` | Execute one approved cycle through TDDService. Stages: `red`, `green`, `refactor`; scopes: `feature`, `regression`. Approved argv/framework/test ID/assertion reason are resolved from the Plan; overrides are rejected. |
+| `agentic_fast` | `{}` | Run FAST through QualityService and return actual results and current evidence. |
+| `agentic_current_checks` | `{}` | Refresh approved commands through CurrentCheckService after historical TDD is complete, preserving every historical stage. |
+
+The tools and human `/tdd` and `/gate fast` use the same service factories,
+command profiles, ProcessExecutor and durable repositories. Tool results contain
+bounded process excerpts and concrete technical failures, not full logs.
+Known inherited credential values, common credential assignments and bearer tokens are redacted; arbitrary secrets
+embedded in project output cannot be identified by name alone. Native tool
+cancellation, binding revocation and Core operation ownership remain in force.
+Interrupted runs never become completed TDD or passing Quality evidence.
+
+Each approved cycle requires all six stage/scope runs. Developer writes the
+test before implementation, records both RED scopes for the precise expected
+assertion failure, implements minimally, then records both GREEN and both
+REFACTOR scopes. Continue an unfinished cycle at a legal missing scope/stage.
+A completed cycle does not prove the whole task complete. Replaced Approval
+uses only its own revision's evidence.
+
+After completed TDD or Review REJECT, preserve historical runs and make the
+required fixes without manufacturing RED. Refresh approved current checks and
+FAST. `/review` and `/finalize` still refresh missing mandatory current checks
+automatically. The readiness hint suggests `/review` only when historical TDD,
+applicable FAST and approved current checks are verified current. An assistant
+completion message alone never completes implementation or accepts a task.
+Use `/implement` to resume an approved task after restart. `/task status` and
+`/task list` do not start a model.
+
+### Implementation permissions and guarantees
+
+Immediately before protected operations Kit revalidates project, active open
+task, exact Approval Revision and published document hashes, session, Developer
+role, configured and selected model/variant, and original-skill binding.
+Changing the task, Approval, role, model or session location invalidates an
+incompatible binding. Re-selecting the old role/model does not restore it.
+
+A valid grant allows native `write`, `edit` and `patch` for ordinary project
+files. Every patch source and destination is checked before native patch can
+read a source to prepare its later edit permission request. The entire call is
+denied when any target is unsafe. Approved Spec/Plan for all tasks, drafts and
+other Kit artifacts, external state, Git internals, sensitive files, symlinks,
+hardlinks, traversal, evidence/receipts and configuration controlling gates or
+the workflow remain protected. Manifest/environment and ignore configuration
+changes require human action; a denied edit is a blocker, not permission to
+use another tool. Arbitrary shell, SQLite writes, network writes and tools of
+other workflow roles remain denied.
+
+Core deterministically validates revision binding, approved commands, stage
+ordering, all six required operations, structured exact-test assertion evidence,
+current checks, fingerprints and Quality receipts. It rejects discovery, import,
+fixture, setup and runner failures as RED. It does not prove that the Developer
+actually wrote the test before implementation or that the test expresses the
+intended requirement. Those remain Developer obligations under original
+ub-mode, reviewed independently by a human and Reviewer.
+
+Permissions check filesystem metadata at operation boundaries. They do not
+isolate concurrent processes of the same OS user or code executed by project
+tests. Use a separate OS account or CI runner for hostile code. Existing
+fingerprint/input limitations, including AUD-04B, remain unchanged.

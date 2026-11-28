@@ -4,7 +4,8 @@ import { Patch } from "@opencode/util/patch";
 import { DESIGN_SUBMIT } from "../core/design-validation.ts";
 import { discoverProject } from "../core/project.ts";
 import { REVIEW_TOOLS } from "./review-session.ts";
-import { readableProjectFile, regularProjectFile } from "./sensitive-path.ts";
+import { readableProjectFile, regularProjectFile, writableProjectFile } from "./sensitive-path.ts";
+import { IMPLEMENTATION_TOOLS } from "./workflow-sessions.ts";
 
 export const ROLES = ["architect", "developer", "reviewer"] as const;
 export type Role = (typeof ROLES)[number];
@@ -34,7 +35,13 @@ export function rolePermissions(role: Role): Rule[] {
     ...READ_ACTIONS.map((action) => rule(action, "allow")),
     ...HUMAN_ACTIONS.map((action) => rule(action, "ask")),
   ];
-  if (role === "developer") return [...rules, rule("skill", "allow", "ub-mode")];
+  if (role === "developer")
+    return [
+      ...rules,
+      rule("skill", "allow", "ub-mode"),
+      rule("edit", "allow"),
+      ...[...IMPLEMENTATION_TOOLS].map((name) => rule(name, "allow")),
+    ];
   rules.push(rule(DESIGN_SUBMIT, "allow"));
   for (const pattern of DRAFT_PATTERNS) {
     rules.push(rule("edit", "allow", pattern), rule("edit", "allow", `*/${pattern}`));
@@ -45,7 +52,9 @@ export function rolePermissions(role: Role): Rule[] {
 export function permitsTool(role: Role, tool: string): boolean {
   if (role === "reviewer") return REVIEW_TOOLS.has(tool);
   if (READ_ACTIONS.includes(tool)) return true;
-  return role === "architect" ? [DESIGN_SUBMIT, "write", "edit", "patch"].includes(tool) : tool === "skill";
+  return role === "architect"
+    ? [DESIGN_SUBMIT, "write", "edit", "patch"].includes(tool)
+    : ["skill", "write", "edit", "patch"].includes(tool) || IMPLEMENTATION_TOOLS.has(tool);
 }
 
 function writablePatchHunk(hunk: Patch.Hunk): boolean {
@@ -58,6 +67,7 @@ function localPatchPath(path: string): boolean {
 }
 
 type Drafts = { root: string; paths: readonly string[]; stillBound: () => boolean };
+type Implementation = { root: string; stillBound: () => boolean; protectedPaths?: readonly string[] };
 interface Evaluation {
   sessionID: string;
   action: string;
@@ -71,7 +81,7 @@ function skillAllowed(role: Role, resources: readonly string[]): boolean {
 }
 
 function editAllowed(role: Role, agent?: string): boolean {
-  return role === "architect" && (agent === undefined || agent === role);
+  return (role === "architect" || role === "developer") && (agent === undefined || agent === role);
 }
 
 async function fileAllowed(root: string, path: string, action: "read" | "edit", drafts?: Drafts): Promise<boolean> {
@@ -81,9 +91,36 @@ async function fileAllowed(root: string, path: string, action: "read" | "edit", 
 
 export class RolePermissionPolicy {
   readonly #drafts: (sessionID: string) => Promise<Drafts | undefined>;
+  readonly #implementation: (sessionID: string) => Promise<Implementation | undefined>;
 
-  constructor(drafts: (sessionID: string) => Promise<Drafts | undefined>) {
+  constructor(
+    drafts: (sessionID: string) => Promise<Drafts | undefined>,
+    implementation: (sessionID: string) => Promise<Implementation | undefined> = async () => undefined,
+  ) {
     this.#drafts = drafts;
+    this.#implementation = implementation;
+  }
+
+  async implementationGranted(sessionID: string): Promise<boolean> {
+    const grant = await this.#implementation(sessionID);
+    return grant?.stillBound() ?? false;
+  }
+
+  async permitsImplementationPatch(
+    sessionID: string,
+    agent: string,
+    directory: string,
+    input: unknown,
+  ): Promise<boolean> {
+    const patchText = (input as { patchText?: unknown } | null | undefined)?.patchText;
+    if (typeof patchText !== "string") return false;
+    const parsed = Patch.parse(patchText);
+    if (parsed._tag === "Failure") return false;
+    const resources = parsed.success.flatMap((hunk) =>
+      hunk.type === "update" && hunk.movePath !== undefined ? [hunk.path, hunk.movePath] : [hunk.path],
+    );
+    if (!resources.every(localPatchPath)) return false;
+    return (await this.evaluate("developer", { action: "edit", sessionID, agent, resources }, directory)) === "allow";
   }
 
   async permitsDraftPatch(sessionID: string, agent: string, directory: string, input: unknown): Promise<boolean> {
@@ -100,6 +137,8 @@ export class RolePermissionPolicy {
     const { action, source } = evaluation;
     if (role === "reviewer") return REVIEW_TOOLS.has(action) ? "allow" : "deny";
     if (HUMAN_ACTIONS.includes(action)) return source === undefined ? "ask" : "deny";
+    if (IMPLEMENTATION_TOOLS.has(action))
+      return role === "developer" && (await this.implementationGranted(evaluation.sessionID)) ? "allow" : "deny";
     return await this.#projectAction(role, evaluation, directory);
   }
 
@@ -129,15 +168,36 @@ export class RolePermissionPolicy {
   ): Promise<Effect> {
     if (resources.length === 0) return "deny";
     try {
-      const drafts = role === "architect" ? await this.#drafts(sessionID) : undefined;
-      const root = drafts?.root ?? (await discoverProject(directory)).root;
-      const paths = resources.map((resource) => resolve(directory, resource));
-      const results = await Promise.all(paths.map((path) => fileAllowed(root, path, action, drafts)));
-      if (!results.every(Boolean)) return "deny";
-      if (drafts && paths.some((path) => drafts.paths.includes(path)) && !drafts.stillBound()) return "deny";
-      return "allow";
+      if (role === "developer" && action === "edit")
+        return await this.#implementationFiles(sessionID, resources, directory);
+      return await this.#projectFiles(role, sessionID, action, resources, directory);
     } catch {
       return "deny";
     }
+  }
+
+  async #projectFiles(
+    role: Role,
+    sessionID: string,
+    action: "read" | "edit",
+    resources: readonly string[],
+    directory: string,
+  ): Promise<Effect> {
+    const drafts = role === "architect" ? await this.#drafts(sessionID) : undefined;
+    const root = drafts?.root ?? (await discoverProject(directory)).root;
+    const paths = resources.map((resource) => resolve(directory, resource));
+    const results = await Promise.all(paths.map((path) => fileAllowed(root, path, action, drafts)));
+    if (!results.every(Boolean)) return "deny";
+    if (drafts && paths.some((path) => drafts.paths.includes(path)) && !drafts.stillBound()) return "deny";
+    return "allow";
+  }
+
+  async #implementationFiles(sessionID: string, resources: readonly string[], directory: string): Promise<Effect> {
+    const grant = await this.#implementation(sessionID);
+    if (!grant || resources.some((path) => !localPatchPath(path) || path.split("/").includes(".."))) return "deny";
+    const paths = resources.map((path) => resolve(directory, path));
+    if (paths.some((path) => grant.protectedPaths?.includes(path))) return "deny";
+    const results = await Promise.all(paths.map((path) => writableProjectFile(grant.root, path)));
+    return results.every(Boolean) && grant.stillBound() ? "allow" : "deny";
   }
 }

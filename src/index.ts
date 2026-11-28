@@ -1,13 +1,11 @@
 import { Plugin } from "@opencode/plugin";
 import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
 import { type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
-import { CurrentCheckService } from "./core/current-checks.ts";
 import { describeError, WorkflowError } from "./core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
-import { type QualityRun, QualityService } from "./core/quality.ts";
+import type { QualityRun, QualityService } from "./core/quality.ts";
 import { ReviewService } from "./core/review.ts";
 import { TaskService } from "./core/tasks.ts";
-import { TDDService } from "./core/tdd.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
 import {
@@ -16,17 +14,17 @@ import {
   reserveEnvironment,
   workflowFingerprint,
 } from "./infrastructure/environment-state.ts";
+import { ImplementationState } from "./infrastructure/implementation-state.ts";
 import { designRevision, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
 import { OpenCodeDesignValidation } from "./infrastructure/opencode-design-validation.ts";
+import { OpenCodeImplementation } from "./infrastructure/opencode-implementation.ts";
 import { OpenCodeReview, renderReview } from "./infrastructure/opencode-review.ts";
 import { OpenCodeRoles } from "./infrastructure/opencode-roles.ts";
 import { currentDesignHint, executeTaskCommand } from "./infrastructure/opencode-tasks.ts";
 import { ProcessExecutor } from "./infrastructure/process-executor.ts";
 import { PythonEnvironment, renderEnvironment } from "./infrastructure/python-environment.ts";
-import { PythonQualityProfile } from "./infrastructure/python-quality-profile.ts";
-import { PythonTestCommandProfile } from "./infrastructure/python-test-command.ts";
-import { pythonWorkflowExecutor } from "./infrastructure/python-toolchain.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
+import { currentCheckService, pythonProfile, qualityService, tddService } from "./infrastructure/workflow-services.ts";
 import { WorkflowSessions } from "./infrastructure/workflow-sessions.ts";
 
 async function currentProject(ctx: Plugin.Context, sessionID: string): Promise<ProjectIdentity> {
@@ -77,95 +75,6 @@ function renderQuality(run: QualityRun, ready = false): string {
     `wheel: ${wheel}`,
     `mutation: ${mutation}`,
   ].join("\n");
-}
-
-function pythonProfile(project: ProjectIdentity): PythonQualityProfile {
-  const {
-    AGENTIC_UV_EXECUTABLE: uv,
-    AGENTIC_PYTHON_EXECUTABLE: python,
-    AGENTIC_CRAPPER_EXECUTABLE: crapper,
-    AGENTIC_DRYER_EXECUTABLE: dryer,
-    AGENTIC_MUTATOR_EXECUTABLE: mutator,
-  } = process.env;
-  return new PythonQualityProfile(project.root, {
-    ...(uv === undefined ? {} : { trustedUvExecutable: uv }),
-    ...(python === undefined ? {} : { trustedPythonExecutable: python }),
-    ...(crapper ? { trustedCrapperExecutable: crapper } : {}),
-    ...(dryer ? { trustedDryerExecutable: dryer } : {}),
-    ...(mutator ? { trustedMutatorExecutable: mutator } : {}),
-  });
-}
-
-function qualityService(project: ProjectIdentity, store: SqliteStore): QualityService {
-  const tasks = new TaskService(project, store.tasks);
-  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
-  return new QualityService({
-    project,
-    repository: store.quality,
-    profile: pythonProfile(project),
-    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
-    activeContext: () => {
-      const task = tasks.getActiveContext();
-      const baseline = approval.validateCurrent();
-      return {
-        taskId: task.taskId,
-        approvalRevisionId: baseline.revisionId,
-        specSha256: baseline.specSha256,
-        planSha256: baseline.planSha256,
-      };
-    },
-    fingerprint: async () => await workflowFingerprint(project.root, store.database),
-  });
-}
-
-function tddService(project: ProjectIdentity, store: SqliteStore): TDDService {
-  const tasks = new TaskService(project, store);
-  const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
-  const uv = process.env.AGENTIC_UV_EXECUTABLE;
-  const profile = new PythonTestCommandProfile(project.root, uv === undefined ? {} : { trustedUvExecutable: uv });
-  return new TDDService({
-    project,
-    repository: store.tdd,
-    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
-    resolveCommand: (command) => profile.resolve(command),
-    approvedPlan: () => approval.tddPlan(),
-    approvedCycle: (id) => approval.tddCycle(id),
-    activeContext: () => {
-      const taskId = tasks.getActiveContext().taskId;
-      if (!store.currentApproval(taskId)) return { taskId, approvalRevisionId: null };
-      const baseline = approval.validateCurrent();
-      return { taskId, approvalRevisionId: baseline.revisionId };
-    },
-    fingerprint: () => workflowFingerprint(project.root, store.database),
-  });
-}
-
-function currentCheckService(project: ProjectIdentity, store: SqliteStore): CurrentCheckService {
-  const approval = new ApprovalService(
-    new TaskService(project, store.tasks),
-    store.approvals,
-    new ApprovalFiles(project.root),
-  );
-  const tdd = tddService(project, store);
-  const uv = process.env.AGENTIC_UV_EXECUTABLE;
-  const profile = new PythonTestCommandProfile(project.root, uv === undefined ? {} : { trustedUvExecutable: uv });
-  return new CurrentCheckService({
-    project,
-    repository: store.currentChecks,
-    executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
-    resolveCommand: (command) => profile.resolve(command),
-    contract: () => {
-      const baseline = approval.validateCurrent();
-      return {
-        ...approval.tddPlan(),
-        projectId: project.id,
-        taskId: baseline.taskId,
-        approvalRevisionId: baseline.revisionId,
-      };
-    },
-    tddEvidence: () => tdd.evidence(),
-    fingerprint: () => workflowFingerprint(project.root, store.database),
-  });
 }
 
 function reviewService(
@@ -219,6 +128,19 @@ async function showResult(ctx: Plugin.Context, sessionID: string, result: string
   });
 }
 
+async function idleWorkflowHint(
+  project: ProjectIdentity,
+  store: SqliteStore,
+  agent: string | undefined,
+  boundTask: string,
+): Promise<string> {
+  if (store.tasks.active()?.id !== boundTask)
+    return "WORKFLOW TASK CHANGED: use /task use <id> for the currently selected task";
+  return agent === "developer"
+    ? (await new ImplementationState(project, store).evidence()).next
+    : await currentDesignHint(project, store);
+}
+
 // OpenCode can independently load the module for multiple location scopes in one process.
 const bindingKey = Symbol.for("agentic-kit.workflow.v0.9.sessions");
 const host = globalThis as typeof globalThis & { [bindingKey]?: WorkflowSessions };
@@ -231,7 +153,13 @@ export default Plugin.define({
     const sessions = workflowSessions;
     const disposeSessions = await sessions.watch(ctx);
     const design = new OpenCodeDesign(ctx, sessions);
-    const roles = new OpenCodeRoles(ctx, (sessionID) => design.drafts(sessionID, (id) => SqliteStore.open(id)));
+    const implementation = new OpenCodeImplementation(ctx, sessions, (id) => SqliteStore.open(id));
+    const disposeImplementation = await implementation.register();
+    const roles = new OpenCodeRoles(
+      ctx,
+      (sessionID) => design.drafts(sessionID, (id) => SqliteStore.open(id)),
+      (sessionID) => implementation.grant(sessionID),
+    );
     const disposeRoles = await roles.register();
     const review = new OpenCodeReview(ctx);
     const disposeReview = await review.register();
@@ -318,14 +246,11 @@ export default Plugin.define({
       if (boundTask === undefined) return;
       try {
         const session = await ctx.session.get({ sessionID });
-        if (session.agent !== "architect" || (await review.isReviewer(sessionID))) return;
+        if (!["architect", "developer"].includes(session.agent ?? "") || (await review.isReviewer(sessionID))) return;
         const project = await currentProject(ctx, sessionID);
         const store = await SqliteStore.open(project.id);
         try {
-          const hint =
-            store.tasks.active()?.id === boundTask
-              ? await currentDesignHint(project, store)
-              : "DESIGN TASK CHANGED: use /task use <id> for the currently selected task";
+          const hint = await idleWorkflowHint(project, store, session.agent, boundTask);
           if (hint && design.shouldShowHint(sessionID, hint)) await showResult(ctx, sessionID, hint);
         } finally {
           store.close();
@@ -359,6 +284,15 @@ export default Plugin.define({
           } catch (error) {
             throw new Error(describeError(error), { cause: error });
           }
+        },
+      });
+      editor.add({
+        name: "implement",
+        description: "Start or continue the approved task with Developer: /implement [additional context]",
+        execute: async (invocation) => {
+          await withOperation(invocation.sessionID, async (project, _store, signal) => {
+            await implementation.start(invocation, project, signal);
+          });
         },
       });
       editor.add({
@@ -464,10 +398,15 @@ export default Plugin.define({
             // The explicit native command is the human approval, not an agent tool call.
             // ApprovalService still validates the task, draft hashes and publication transaction.
             try {
+              const outcome = await approval.approve({ replace: argument === "--replace" });
+              const { taskId, previousRevisionId } = outcome.revision;
+              if (outcome.kind === "replaced" && previousRevisionId !== null) {
+                sessions.approvalReplaced(project.id, taskId, previousRevisionId);
+              }
               await showResult(
                 ctx,
                 sessionID,
-                renderApproval(await approval.approve({ replace: argument === "--replace" })),
+                `${renderApproval(outcome)}\nAPPROVED: use /implement; if environment preparation is required, confirm /env prepare first.`,
               );
             } catch (error) {
               throw new Error(describeError(error), { cause: error });
@@ -636,6 +575,7 @@ export default Plugin.define({
       await disposeValidation();
       await disposeReview();
       await disposeRoles();
+      await disposeImplementation();
       await disposeSessions();
     };
   },

@@ -87,3 +87,57 @@ test("pending grants are isolated by project, canceled on revoke and cannot repl
   sessions.cancel("owner", fourth);
   assert.equal(sessions.finish("owner", fourth, binding), false);
 });
+
+test("original skill success and cancellation belong only to the exact implementation binding", () => {
+  const sessions = new WorkflowSessions();
+  const binding = {
+    projectId: "project",
+    taskId: "task",
+    approvalRevisionId: "approval",
+    role: "developer",
+    purpose: "implementation",
+    model: { providerID: "fixture", id: "model", variant: "budget" },
+  } as const;
+  sessions.bind("session", binding);
+  assert.equal(sessions.hasSkill("session"), false);
+  const oldSignal = sessions.signal("session");
+  sessions.skillLoaded("session", binding);
+  assert.equal(sessions.hasSkill("session"), true);
+  sessions.bind("session", { ...binding });
+  assert.equal(oldSignal?.aborted, true);
+  sessions.skillLoaded("session", binding);
+  assert.equal(sessions.hasSkill("session"), false);
+  const current = sessions.lookup("session");
+  assert.ok(current);
+  sessions.skillLoaded("session", current);
+  const signal = sessions.signal("session");
+  sessions.taskSelected("project", "other");
+  assert.equal(signal?.aborted, true);
+  assert.equal(sessions.hasSkill("session"), false);
+  assert.equal(sessions.signal("session"), undefined);
+});
+
+test("Approval replacement revokes only implementation grants for the superseded revision", () => {
+  const sessions = new WorkflowSessions();
+  const old = { ...binding, role: "developer", purpose: "implementation" } as const;
+  const newer = { ...old, approvalRevisionId: "replacement" };
+  sessions.bind("old", old);
+  sessions.skillLoaded("old", old);
+  const oldSignal = sessions.signal("old");
+  sessions.bind("newer", { ...old });
+  sessions.bind("newer", newer);
+  sessions.skillLoaded("newer", newer);
+  const newSignal = sessions.signal("newer");
+  sessions.bind("architect", binding);
+  sessions.bind("other-project", { ...old, projectId: "other" });
+  sessions.bind("other-task", { ...old, taskId: "other" });
+  sessions.approvalReplaced(old.projectId, old.taskId, old.approvalRevisionId);
+  assert.equal(sessions.lookup("old"), undefined);
+  assert.equal(oldSignal?.aborted, true);
+  assert.equal(sessions.lookup("newer"), newer);
+  assert.equal(sessions.hasSkill("newer"), true);
+  assert.equal(newSignal?.aborted, false);
+  assert.equal(sessions.lookup("architect"), binding);
+  assert.ok(sessions.lookup("other-project"));
+  assert.ok(sessions.lookup("other-task"));
+});

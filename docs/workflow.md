@@ -204,3 +204,23 @@ Completed TDD is immutable development history for that Approval Revision. Later
 Review creation, result publication, readiness and Acceptance revalidate history and current checks. A failed refresh blocks readiness and preserves TDD history. Replacing Approval invalidates applicability to the new Plan. Independent `/gate fast`, `/gate verify` and `/gate full` remain available during unfinished development. Reviewer remains read-only and receives historical TDD plus current structured checks.
 
 Fingerprint limitations are documented in [AUD-04B](technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint); ordinary execution is not sandbox isolation.
+
+
+## Native Developer implementation (v0.9)
+
+The native `/implement` command supersedes the legacy Runner-based launch
+context described above. It uses the approved task's TypeScript Approval,
+TDD, Quality and CurrentCheck services, with no Python Runner CLI, `--expect`
+or shell execution. Human Approval leads to `/implement`; an environment
+blocker leads to explicit `/env prepare` and then `/implement` again.
+
+Developer loads the installed original native skill ID `ub-mode` before source
+or test edits. Binding-scoped native tool success controls write access.
+Continuation uses current-revision historical TDD and current-check evidence;
+fixes preserve completed history. Only verified required TDD, FAST and current
+checks produce the `/review` readiness hint. Developer never invokes Review,
+Finalization or Acceptance on behalf of the human.
+
+See [the native Developer contracts](native-roles.md#starting-and-continuing-implementation)
+for exact tools, permissions, environment preparation, restart behavior and the
+boundary between deterministic Core guarantees and Developer methodology.

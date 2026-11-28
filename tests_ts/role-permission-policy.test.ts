@@ -5,6 +5,45 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { type Role, RolePermissionPolicy } from "../src/infrastructure/role-permission-policy.ts";
+import { IMPLEMENTATION_TOOLS } from "../src/infrastructure/workflow-sessions.ts";
+
+test("Developer execution actions require a live grant and cannot be borrowed by other roles", async () => {
+  let active = false;
+  let current = true;
+  const policy = new RolePermissionPolicy(
+    async () => undefined,
+    async () =>
+      active
+        ? {
+            root: "/project",
+            stillBound: () => current,
+          }
+        : undefined,
+  );
+  const effect = (role: Role, action: string) =>
+    policy.evaluate(
+      role,
+      {
+        sessionID: "session",
+        agent: role,
+        action,
+        resources: ["*"],
+        source: { type: "tool" },
+      },
+      "/project",
+    );
+  for (const action of IMPLEMENTATION_TOOLS) {
+    assert.equal(await effect("developer", action), "deny");
+    active = true;
+    assert.equal(await effect("developer", action), "allow");
+    assert.equal(await effect("architect", action), "deny");
+    assert.equal(await effect("reviewer", action), "deny");
+    current = false;
+    assert.equal(await effect("developer", action), "deny");
+    active = false;
+    current = true;
+  }
+});
 
 test("permission policy denies unauthorized edits, secrets, invalid paths and untrusted actions", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "ak-policy-")));

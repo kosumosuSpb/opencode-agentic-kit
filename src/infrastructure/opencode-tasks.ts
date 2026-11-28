@@ -3,6 +3,7 @@ import { describeError, WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import { type TaskRecord, TaskService } from "../core/tasks.ts";
 import { ApprovalFiles } from "./approval-files.ts";
+import { ImplementationState } from "./implementation-state.ts";
 import { designNextHint, designRevision, type OpenCodeDesign } from "./opencode-design.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
 import type { WorkflowSessions } from "./workflow-sessions.ts";
@@ -19,10 +20,11 @@ export async function currentDesignHint(project: ProjectIdentity, store: SqliteS
       (taskId) => store.designValidations.latest(taskId),
       store.approvals.currentApproval(active.id),
     );
-    return (
-      hint ??
-      (revision === null ? "NEXT: /design" : "APPROVED. Inspect /evidence or check freshness with /ready verify.")
-    );
+    if (revision === null) return hint ?? "NEXT: /design";
+    const implementation = await new ImplementationState(project, store).evidence();
+    return [hint, `APPROVED. ${implementation.next}. If environment preparation is required, use /env prepare.`]
+      .filter(Boolean)
+      .join("\n");
   } catch (error) {
     return describeError(error);
   }

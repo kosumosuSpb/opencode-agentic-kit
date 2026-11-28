@@ -39,3 +39,19 @@ export async function regularProjectFile(root: string, path: string, allowMissin
 export async function readableProjectFile(root: string, path: string): Promise<boolean> {
   return !sensitivePath(relative(root, path)) && (await regularProjectFile(root, path));
 }
+
+const MANAGED_DIRECTORY =
+  /^(?:specs|plans|quality|runner|\.agentic|\.git|\.opencode|\.agents|\.codex|\.github|target|dist|build|node_modules|\.venv|\.venv-dev)$/iu;
+const PYTHON_RUNNER =
+  /^(?:(?:ruff|mypy|pytest|_pytest|unittest|coverage|pip)(?:\.py)?|sitecustomize\.py|usercustomize\.py)$/iu;
+const CHECK_CONFIGURATION =
+  /^(?:AGENTS\.md|SKILL\.md|\.gitignore|\.gitattributes|\.gitmodules|\.ignore|\.coverage.*|uv\.toml|\.python-version|opencode\..*|workflow\.sqlite3.*|pyproject\.toml|uv\.lock|requirements.*\.txt|setup\.(?:cfg|py)|tox\.ini|pytest\.ini|conftest\.py|ruff\.toml|\.ruff\.toml|mypy\.ini|\.coveragerc|package(?:-lock)?\.json|tsconfig.*\.json|biome\.json|.*(?:gate|receipt|evidence)[._-].*)$/iu;
+
+/** Developer grants exclude workflow artifacts and inputs controlling mandatory checks. */
+export async function writableProjectFile(root: string, path: string): Promise<boolean> {
+  const parts = relative(root, path).split(sep);
+  if (sensitivePath(relative(root, path))) return false;
+  if (parts.some((part) => MANAGED_DIRECTORY.test(part) || CHECK_CONFIGURATION.test(part) || PYTHON_RUNNER.test(part)))
+    return false;
+  return await regularProjectFile(root, path, true);
+}
