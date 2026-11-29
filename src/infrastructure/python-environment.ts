@@ -8,6 +8,7 @@ import { fingerprint } from "../core/fingerprint.ts";
 import type { ProcessExecutorContract } from "../core/tdd.ts";
 import { COMPANION_NAMES, type PythonQualityProfile } from "./python-quality-profile.ts";
 import { pythonEnvironment } from "./python-toolchain.ts";
+import { boundedDiagnostic } from "./workflow-output.ts";
 
 const QUALITY_PACKAGES = ["ruff", "mypy", "pytest", "pytest-cov", "coverage", "packaging"] as const;
 // Temporary v0.9 distribution until upstream publishes supported packages.
@@ -434,7 +435,7 @@ export class PythonEnvironment {
           throw new WorkflowError(
             "ENVIRONMENT_PREPARE_FAILED",
             `Preparation failed at step ${step} (${label}; ${result.termination}, exit ${result.exitCode}); environment may be partially changed` +
-              `\n${(result.stderr.trim() || result.stdout.trim() || "No subprocess output").slice(-4000).replace(/(https?:\/\/)[^\s/@]+@/gu, "$1[redacted]@")}`,
+              `\n${boundedDiagnostic(result.stderr.trim() || result.stdout.trim() || "No subprocess output")}`,
           );
       }
       await onProgress?.("ENVIRONMENT PREPARATION: verifying installed environment");

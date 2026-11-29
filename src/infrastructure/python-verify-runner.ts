@@ -762,18 +762,25 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
           `Strict LCOV validation failed: ${validation.outputExcerpt}`.slice(0, 1000),
         );
       }
-      const facts = parseMarker(validation.stdout, COVERAGE_MARKER, "INVALID_COVERAGE_ARTIFACT");
-      if (
-        facts.schema !== 1 ||
-        !validHash(facts.sha256) ||
-        !Array.isArray(facts.sources) ||
-        facts.sources.join("\0") !== this.sources.join("\0") ||
-        facts.source_records !== this.sources.length ||
-        !Number.isSafeInteger(facts.line_records) ||
-        Number(facts.line_records) <= 0
-      ) {
-        throw new WorkflowError("INVALID_COVERAGE_ARTIFACT", "Coverage validation returned contradictory evidence");
-      }
+      const facts = journal.validateLast(() => {
+        const facts = parseMarker(validation.stdout, COVERAGE_MARKER, "INVALID_COVERAGE_ARTIFACT");
+        if (
+          facts.schema !== 1 ||
+          !validHash(facts.sha256) ||
+          !Array.isArray(facts.sources) ||
+          facts.sources.join("\0") !== this.sources.join("\0") ||
+          facts.source_records !== this.sources.length ||
+          !Number.isSafeInteger(facts.line_records) ||
+          Number(facts.line_records) <= 0
+        ) {
+          throw new WorkflowError("INVALID_COVERAGE_ARTIFACT", "Coverage validation returned contradictory evidence");
+        }
+        return {
+          sha256: facts.sha256,
+          sourceRecords: Number(facts.source_records),
+          lineRecords: Number(facts.line_records),
+        };
+      });
       this.#coverage = {
         status: "verified",
         runId: this.#options.binding.runId,
@@ -781,8 +788,8 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         artifact: `target/coverage/python/runs/${runKey}/lcov.info`,
         sha256: facts.sha256,
         sources: [...this.sources],
-        sourceRecords: Number(facts.source_records),
-        lineRecords: Number(facts.line_records),
+        sourceRecords: facts.sourceRecords,
+        lineRecords: facts.lineRecords,
       };
       return {
         root: scratch,
@@ -808,22 +815,26 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       ]),
       { cwd: coverage.root },
     );
-    if (!/CRAP Report/iu.test(`${crapper.stdout}\n${crapper.stderr}`)) {
-      throw new WorkflowError("INVALID_CRAPPER_OUTPUT", "Crapper returned no recognizable report");
-    }
-    this.#crapper = { status: "passed", threshold: 10, outputSha256: crapper.outputSha256 };
+    journal.validateLast(() => {
+      if (!/CRAP Report/iu.test(`${crapper.stdout}\n${crapper.stderr}`)) {
+        throw new WorkflowError("INVALID_CRAPPER_OUTPUT", "Crapper returned no recognizable report");
+      }
+      this.#crapper = { status: "passed", threshold: 10, outputSha256: crapper.outputSha256 };
+    });
 
     const dryer = await journal.run(
       command("check", "dryer", [this.#options.dryer, "--threshold", "0.8", ...this.sources]),
     );
-    const output = `${dryer.stdout}\n${dryer.stderr}`;
-    if (/^DUPLICATE\s+score=/imu.test(output)) {
-      throw new WorkflowError("DRYER_DUPLICATES", "Dryer found duplication at or above 0.8");
-    }
-    if (!/No duplicate candidates found\./u.test(output)) {
-      throw new WorkflowError("INVALID_DRYER_OUTPUT", "Dryer returned no recognizable result");
-    }
-    this.#dryer = { status: "passed", threshold: 0.8, outputSha256: dryer.outputSha256 };
+    journal.validateLast(() => {
+      const output = `${dryer.stdout}\n${dryer.stderr}`;
+      if (/^DUPLICATE\s+score=/imu.test(output)) {
+        throw new WorkflowError("DRYER_DUPLICATES", "Dryer found duplication at or above 0.8");
+      }
+      if (!/No duplicate candidates found\./u.test(output)) {
+        throw new WorkflowError("INVALID_DRYER_OUTPUT", "Dryer returned no recognizable result");
+      }
+      this.#dryer = { status: "passed", threshold: 0.8, outputSha256: dryer.outputSha256 };
+    });
   }
 
   #mutationTestCommand(): string {
@@ -832,7 +843,8 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
 
   async #mutationCheck(journal: CommandJournal, coverage: CoverageWorkspace): Promise<void> {
     const mutator = this.#options.mutator;
-    if (mutator === undefined || this.#coverage === null) {
+    const coverageEvidence = this.#coverage;
+    if (mutator === undefined || coverageEvidence === null) {
       throw new WorkflowError("INCOMPLETE_FULL_EVIDENCE", "Mutator or Coverage Evidence is unavailable");
     }
     await this.#assertMutationSources(coverage);
@@ -853,36 +865,38 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     ]);
     try {
       const result = await journal.run(mutatorCommand, { cwd: coverage.root, allowFailure: true });
-      if (result.termination !== "exit" || (result.exitCode !== 0 && result.exitCode !== 3)) {
-        throw new WorkflowError("MUTATION_RUN_FAILED", `Mutator failed with exit ${result.exitCode}`);
-      }
-      const totals = mutationTotals(`${result.stdout}\n${result.stderr}`);
-      const processed = totals.killed + totals.survived;
-      if (processed === 0 || totals.score === null) {
-        throw new WorkflowError("NO_EXECUTED_MUTATIONS", "FULL requires at least one executed mutation");
-      }
-      if (result.exitCode === 3 || totals.survived > 0) {
-        throw new WorkflowError("SURVIVING_MUTANTS", `Mutator reported ${totals.survived} surviving mutants`);
-      }
-      if (result.exitCode !== 0 || totals.survived !== 0 || totals.killed !== processed || totals.score !== 1) {
-        throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator exit status and totals are contradictory");
-      }
-      this.#mutation = {
-        status: "verified",
-        runId: this.#options.binding.runId,
-        coverageRunId: this.#coverage.runId,
-        coverageSha256: this.#coverage.sha256,
-        command: [...result.command],
-        exitCode: 0,
-        termination: "exit",
-        outputSha256: result.outputSha256,
-        processed,
-        killed: totals.killed,
-        survived: totals.survived,
-        uncovered: totals.uncovered,
-        score: totals.score,
-        policy: "all_executed_killed",
-      };
+      journal.validateLast(() => {
+        if (result.termination !== "exit" || (result.exitCode !== 0 && result.exitCode !== 3)) {
+          throw new WorkflowError("MUTATION_RUN_FAILED", `Mutator failed with exit ${result.exitCode}`);
+        }
+        const totals = mutationTotals(`${result.stdout}\n${result.stderr}`);
+        const processed = totals.killed + totals.survived;
+        if (processed === 0 || totals.score === null) {
+          throw new WorkflowError("NO_EXECUTED_MUTATIONS", "FULL requires at least one executed mutation");
+        }
+        if (result.exitCode === 3 || totals.survived > 0) {
+          throw new WorkflowError("SURVIVING_MUTANTS", `Mutator reported ${totals.survived} surviving mutants`);
+        }
+        if (result.exitCode !== 0 || totals.survived !== 0 || totals.killed !== processed || totals.score !== 1) {
+          throw new WorkflowError("INVALID_MUTATION_OUTPUT", "Mutator exit status and totals are contradictory");
+        }
+        this.#mutation = {
+          status: "verified",
+          runId: this.#options.binding.runId,
+          coverageRunId: coverageEvidence.runId,
+          coverageSha256: coverageEvidence.sha256,
+          command: [...result.command],
+          exitCode: 0,
+          termination: "exit",
+          outputSha256: result.outputSha256,
+          processed,
+          killed: totals.killed,
+          survived: totals.survived,
+          uncovered: totals.uncovered,
+          score: totals.score,
+          policy: "all_executed_killed",
+        };
+      });
     } catch (error) {
       // CommandJournal records exit, timeout and cancellation before throwing.
       // Preserve those observations as audit evidence; they can never confirm FULL.
@@ -897,8 +911,8 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         this.#mutation = {
           status: "failed",
           runId: this.#options.binding.runId,
-          coverageRunId: this.#coverage.runId,
-          coverageSha256: this.#coverage.sha256,
+          coverageRunId: coverageEvidence.runId,
+          coverageSha256: coverageEvidence.sha256,
           command: [...record.command],
           exitCode: record.exitCode,
           termination: record.termination,
@@ -954,19 +968,22 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
         this.#options.root,
       ]),
     );
-    const applicability = parseMarker(result.stdout, APPLICABILITY_MARKER, "INVALID_PACKAGING_METADATA");
-    if (applicability.schema !== 1 || applicability.status !== "valid" || typeof applicability.reason !== "string") {
-      throw new WorkflowError(
-        "INVALID_PACKAGING_METADATA",
-        typeof applicability.reason === "string" ? applicability.reason : "Packaging applicability is invalid",
-      );
-    }
-    if (applicability.applicable === false) {
+    const applicability = journal.validateLast(() => {
+      const facts = parseMarker(result.stdout, APPLICABILITY_MARKER, "INVALID_PACKAGING_METADATA");
+      if (facts.schema !== 1 || facts.status !== "valid" || typeof facts.reason !== "string") {
+        throw new WorkflowError(
+          "INVALID_PACKAGING_METADATA",
+          typeof facts.reason === "string" ? facts.reason : "Packaging applicability is invalid",
+        );
+      }
+      if (typeof facts.applicable !== "boolean") {
+        throw new WorkflowError("INVALID_PACKAGING_METADATA", "Packaging applicability is contradictory");
+      }
+      return { applicable: facts.applicable, reason: facts.reason };
+    });
+    if (!applicability.applicable) {
       this.#wheel = { applicable: false, status: "not_applicable", reason: applicability.reason };
       return;
-    }
-    if (applicability.applicable !== true) {
-      throw new WorkflowError("INVALID_PACKAGING_METADATA", "Packaging applicability is contradictory");
     }
     await this.#verifyWheel(journal);
   }
@@ -1007,26 +1024,32 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
           ];
       await journal.run(command("check", "wheel-build", build), { cwd: scratch });
       const wheels = (await readdir(dist)).filter((name) => name.endsWith(".whl"));
-      const [wheelName, extraWheel] = wheels;
-      if (wheelName === undefined || extraWheel !== undefined) {
-        throw new WorkflowError("WHEEL_COUNT", `Expected exactly one wheel, got ${wheels.length}`);
-      }
+      const wheelName = journal.validateLast(() => {
+        const [name, extra] = wheels;
+        if (name === undefined || extra !== undefined) {
+          throw new WorkflowError("WHEEL_COUNT", `Expected exactly one wheel, got ${wheels.length}`);
+        }
+        return name;
+      });
       const wheel = join(dist, wheelName);
       const inspection = await journal.run(
         command("check", "wheel-inspect", [...this.#options.python, "-I", "-c", WHEEL_INSPECTOR, wheel]),
         { cwd: scratch },
       );
-      const artifact = parseMarker(inspection.stdout, WHEEL_MARKER, "INVALID_WHEEL");
-      if (
-        artifact.schema !== 1 ||
-        typeof artifact.artifact !== "string" ||
-        !validHash(artifact.sha256) ||
-        !Array.isArray(artifact.imports) ||
-        artifact.imports.length === 0 ||
-        !artifact.imports.every((name) => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name))
-      ) {
-        throw new WorkflowError("INVALID_WHEEL", "Wheel inspection returned invalid evidence");
-      }
+      const artifact = journal.validateLast(() => {
+        const facts = parseMarker(inspection.stdout, WHEEL_MARKER, "INVALID_WHEEL");
+        if (
+          facts.schema !== 1 ||
+          typeof facts.artifact !== "string" ||
+          !validHash(facts.sha256) ||
+          !Array.isArray(facts.imports) ||
+          facts.imports.length === 0 ||
+          !facts.imports.every((name) => typeof name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name))
+        ) {
+          throw new WorkflowError("INVALID_WHEEL", "Wheel inspection returned invalid evidence");
+        }
+        return facts;
+      });
       const install = uv
         ? [this.#options.python[0], "pip", "install", "--offline", "--target", site, "--no-deps", wheel]
         : [this.#options.python[0], "-m", "pip", "install", "--no-deps", "--target", site, wheel];
@@ -1096,20 +1119,29 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
       command("check", "wheel-test-toolchain", [...this.#options.python, "-I", "-c", PYTEST_TOOLCHAIN]),
       { cwd: scratch, env: this.#isolatedEnvironment() },
     );
-    const evidence = parseMarker(probe.stdout, TOOLCHAIN_MARKER, "PYTHON_TOOL_PATHS_UNRESOLVED");
-    if (
-      evidence.schema !== 1 ||
-      typeof evidence.purelib !== "string" ||
-      !Array.isArray(evidence.files) ||
-      evidence.files.length === 0 ||
-      !evidence.files.every((item) => typeof item === "string")
-    ) {
-      throw new WorkflowError("PYTHON_TOOL_PATHS_UNRESOLVED", "Cannot locate isolated pytest toolchain");
-    }
+    const evidence = journal.validateLast(() => {
+      const facts = parseMarker(probe.stdout, TOOLCHAIN_MARKER, "PYTHON_TOOL_PATHS_UNRESOLVED");
+      if (
+        facts.schema !== 1 ||
+        typeof facts.purelib !== "string" ||
+        !Array.isArray(facts.files) ||
+        facts.files.length === 0 ||
+        !facts.files.every((item) => typeof item === "string")
+      ) {
+        throw new WorkflowError("PYTHON_TOOL_PATHS_UNRESOLVED", "Cannot locate isolated pytest toolchain");
+      }
+      const files = facts.files as string[];
+      for (const item of files) {
+        if (item.startsWith("/") || item.split(/[\\/]/u).includes("..")) {
+          throw new WorkflowError("PYTHON_TOOL_PATH_ESCAPE", `Unsafe pytest tool path: ${item}`);
+        }
+      }
+      return { purelib: facts.purelib, files };
+    });
     const purelib = await realpath(evidence.purelib);
     const toolsite = join(scratch, "test-tools");
     await mkdir(toolsite);
-    for (const item of evidence.files as string[]) {
+    for (const item of evidence.files) {
       if (item.startsWith("/") || item.split(/[\\/]/u).includes("..")) {
         throw new WorkflowError("PYTHON_TOOL_PATH_ESCAPE", `Unsafe pytest tool path: ${item}`);
       }

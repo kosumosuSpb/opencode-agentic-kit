@@ -46,7 +46,11 @@ test("register all roles by upsert, replace default permissions, preserve native
     const agent = agents.get(id);
     assert.equal(agent?.mode, "primary");
     assert.equal(agent?.hidden, false);
-    assert.equal(typeof agent?.system, "string");
+    assert.match(
+      String(agent?.system),
+      /Use the user's language for natural-language messages, reports, conclusions, and reasoning/u,
+    );
+    assert.match(String(agent?.system), /Preserve machine-readable fields, enum values, tool names, and error codes/u);
     assert.deepEqual(agent?.permissions, rolePermissions(id));
   }
   const architectSystem = String(agents.get("architect")?.system);

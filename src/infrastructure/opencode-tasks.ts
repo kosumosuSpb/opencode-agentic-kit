@@ -8,6 +8,7 @@ import { ApprovalFiles } from "./approval-files.ts";
 import { ImplementationState } from "./implementation-state.ts";
 import { designNextHint, designRevision, type OpenCodeDesign } from "./opencode-design.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
+import { formatWorkflowDate } from "./workflow-output.ts";
 import type { WorkflowSessions } from "./workflow-sessions.ts";
 
 function draftBinding(task: ActiveTaskContext, approval: ApprovalRevision | undefined) {
@@ -53,17 +54,15 @@ export async function currentDesignHint(project: ProjectIdentity, store: SqliteS
   }
 }
 
-function taskLine(store: SqliteStore, task: TaskRecord, isActive: boolean, hint?: string): string {
-  const label = `- ${task.id}${isActive ? " (active)" : ""}`;
+function taskLine(store: SqliteStore, task: TaskRecord, label: string, next = ""): string {
   if (task.completedAt !== null)
-    return `${label} — COMPLETED · created ${task.createdAt} · completed ${task.completedAt}`;
+    return `${label} — COMPLETED · created ${formatWorkflowDate(task.createdAt)} · completed ${formatWorkflowDate(task.completedAt)}`;
   const approval = store.approvals.pendingApproval(task.id)
     ? "approval pending"
     : store.approvals.currentApproval(task.id)
       ? "approval recorded"
       : "unapproved";
-  const next = isActive ? (hint ? `\n  ${hint.replaceAll("\n", "\n  ")}` : "") : ` · use /task use ${task.id}`;
-  return `${label} — OPEN · ${approval} · created ${task.createdAt}${next}`;
+  return `${label} — OPEN · ${approval} · created ${formatWorkflowDate(task.createdAt)}${next}`;
 }
 
 async function listTasks(project: ProjectIdentity, store: SqliteStore, all: boolean): Promise<string> {
@@ -71,7 +70,12 @@ async function listTasks(project: ProjectIdentity, store: SqliteStore, all: bool
   const hint = active?.completedAt === null ? await currentDesignHint(project, store) : undefined;
   const rows = tasks
     .filter((task) => all || task.completedAt === null)
-    .map((task) => taskLine(store, task, task.id === active?.id, hint));
+    .map((task) => {
+      const isActive = task.id === active?.id;
+      const label = `- ${task.id}${isActive ? " (active)" : ""}`;
+      const next = isActive ? (hint ? `\n  ${hint.replaceAll("\n", "\n  ")}` : "") : ` · use /task use ${task.id}`;
+      return taskLine(store, task, label, next);
+    });
   if (rows.length) return ["TASKS", ...rows].join("\n");
   return [all ? "NO TASKS" : "NO OPEN TASKS", "Next: /task new <id> or /design to start a task"].join("\n");
 }
@@ -92,7 +96,7 @@ async function useTask(
   if (completedAt !== null) {
     return [
       result,
-      `State: COMPLETED · ${completedAt}`,
+      `State: COMPLETED · ${formatWorkflowDate(completedAt)}`,
       "Completed task is available for inspection.",
       "Next: /task status or /task new <id>",
     ].join("\n");
@@ -121,10 +125,9 @@ function taskId(argument: string | undefined): string {
 }
 
 async function taskStatus(project: ProjectIdentity, store: SqliteStore): Promise<string> {
-  const status = new TaskService(project, store.tasks).status();
+  const task = store.tasks.active();
   return [
-    status.activeTask === null ? "NO ACTIVE TASK" : `ACTIVE TASK: ${status.activeTask}`,
-    ...status.tasks.map((task) => taskLine(store, task, task.id === status.activeTask)),
+    task ? taskLine(store, task, `ACTIVE TASK: ${task.id}`) : "NO ACTIVE TASK",
     await currentDesignHint(project, store),
   ].join("\n");
 }

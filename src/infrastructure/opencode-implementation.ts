@@ -3,19 +3,15 @@ import { resolve } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import { Error as ToolError } from "@opencode/plugin/promise/tool";
 import type { ApprovalBaseline } from "../core/approval.ts";
-import { describeError, WorkflowError } from "../core/errors.ts";
+import { WorkflowError } from "../core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "../core/project.ts";
 import type { TddScope, TddStage } from "../core/tdd.ts";
-import {
-  boundedExecution,
-  ImplementationState,
-  implementationText,
-  requireImplementationEnvironment,
-} from "./implementation-state.ts";
+import { boundedExecution, ImplementationState, requireImplementationEnvironment } from "./implementation-state.ts";
 import type { Progress } from "./opencode-feedback.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import { pytestConfigurations } from "./python-test-command.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
+import { diagnosticError } from "./workflow-output.ts";
 import type { WorkflowSessions } from "./workflow-sessions.ts";
 import {
   IMPLEMENTATION_CHECKS,
@@ -254,7 +250,7 @@ export class OpenCodeImplementation {
       assertGrant(state.approval.validateCurrent());
       const outcome = await this.#runTool(state, action, input, combined).then(
         (result) => ({ status: "completed", result }),
-        (error: unknown) => ({ status: "failed", error: implementationText(describeError(error)) }),
+        (error: unknown) => ({ status: "failed", error: diagnosticError(error) }),
       );
       assertGrant(state.approval.validateCurrent());
       await this.checked(sessionID);

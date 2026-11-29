@@ -1,19 +1,14 @@
 import { Plugin } from "@opencode/plugin";
 import { type AcceptanceReceipt, AcceptanceService } from "./core/acceptance.ts";
 import { type ApprovalOutcome, ApprovalService } from "./core/approval.ts";
-import { describeError, WorkflowError } from "./core/errors.ts";
+import { WorkflowError } from "./core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "./core/project.ts";
-import type { QualityCommand, QualityService } from "./core/quality.ts";
-import { type ReviewContext, ReviewService } from "./core/review.ts";
+import type { QualityCommand } from "./core/quality.ts";
+import type { ReviewContext } from "./core/review.ts";
 import { TaskService } from "./core/tasks.ts";
 import { parseTddCommand } from "./core/tdd-command.ts";
 import { ApprovalFiles } from "./infrastructure/approval-files.ts";
-import {
-  environmentRevision,
-  environmentStateToken,
-  reserveEnvironment,
-  workflowFingerprint,
-} from "./infrastructure/environment-state.ts";
+import { environmentRevision, environmentStateToken, reserveEnvironment } from "./infrastructure/environment-state.ts";
 import { ImplementationState } from "./infrastructure/implementation-state.ts";
 import { designRevision, OpenCodeDesign } from "./infrastructure/opencode-design.ts";
 import { OpenCodeDesignValidation } from "./infrastructure/opencode-design-validation.ts";
@@ -35,8 +30,21 @@ import {
   renderPreparationCommands,
 } from "./infrastructure/python-environment.ts";
 import { SqliteStore } from "./infrastructure/sqlite-store.ts";
-import { renderCommandError, renderQuality, renderReview } from "./infrastructure/workflow-output.ts";
-import { currentCheckService, pythonProfile, qualityService, tddService } from "./infrastructure/workflow-services.ts";
+import {
+  diagnosticError,
+  formatWorkflowDate,
+  renderCommandError,
+  renderQuality,
+  renderReview,
+  renderTestCounts,
+} from "./infrastructure/workflow-output.ts";
+import {
+  currentCheckService,
+  pythonProfile,
+  qualityService,
+  reviewService,
+  tddService,
+} from "./infrastructure/workflow-services.ts";
 import { WorkflowSessions } from "./infrastructure/workflow-sessions.ts";
 
 async function currentProject(ctx: Plugin.Context, sessionID: string): Promise<ProjectIdentity> {
@@ -52,52 +60,27 @@ function renderApproval(outcome: ApprovalOutcome): string {
   return [
     `APPROVAL ${outcome.kind.toUpperCase()}`,
     `Task: ${outcome.revision.taskId}`,
-    `Approved at: ${outcome.revision.approvedAt}`,
+    `Approved at: ${formatWorkflowDate(outcome.revision.approvedAt)}`,
   ].join("\n");
 }
 
-function qualityStep({ kind, tool }: Pick<QualityCommand, "kind" | "tool">): string {
-  return `running ${tool}${kind === "tool" ? " availability probe" : ""}`;
-}
-
-function reviewService(
-  project: ProjectIdentity,
-  store: SqliteStore,
-  quality: QualityService,
-  expectedQualityRunId?: string,
-): ReviewService {
-  const tasks = new TaskService(project, store.tasks);
-  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
-  const tdd = tddService(project, store);
-  const checks = currentCheckService(project, store);
-  return new ReviewService({
-    project,
-    repository: store.reviews,
-    activeContext: () => approval.validateCurrent(),
-    currentApproval: (taskId) => store.approvals.currentApproval(taskId),
-    readyQuality: async (level) => {
-      const receipt = await (level === "verify" ? quality.readyVerify() : quality.readyFull());
-      if (expectedQualityRunId !== undefined && receipt.id !== expectedQualityRunId) {
-        throw new WorkflowError("STALE_REVIEW", "A newer Quality run superseded this command");
-      }
-      return receipt;
-    },
-    latestQuality: (level) => store.quality.latest(project.id, level),
-    latestPreviousQuality: (level, taskId) => store.quality.latest(project.id, level, taskId),
-    validatePreviousQuality: (run) => quality.validatePrevious(run),
-    tddEvidence: () => tdd.evidence(),
-    currentChecks: (fingerprint) => checks.ready(fingerprint),
-    refreshChecks: (signal) => checks.ensure(signal),
-    stateToken: () => environmentStateToken(store.database),
-    fingerprint: () => workflowFingerprint(project.root, store.database),
-  });
+function qualityProgress(progress: Progress, prefix = "") {
+  let probesAnnounced = false;
+  return async ({ kind, tool }: Pick<QualityCommand, "kind" | "tool">) => {
+    if (kind === "check") {
+      await progress(`${prefix}running ${tool}`);
+    } else if (!probesAnnounced) {
+      probesAnnounced = true;
+      await progress(`${prefix}running tool availability checks`);
+    }
+  };
 }
 
 function renderAcceptance(receipt: AcceptanceReceipt, alreadyAccepted = false): string {
   return [
     alreadyAccepted ? "TASK ALREADY ACCEPTED" : "TASK ACCEPTED",
     `Task: ${receipt.taskId} — COMPLETED`,
-    `Accepted at: ${receipt.acceptedAt}`,
+    `Accepted at: ${formatWorkflowDate(receipt.acceptedAt)}`,
     "Next: /task status or /task new <id>",
   ].join("\n");
 }
@@ -108,9 +91,9 @@ async function idleWorkflowHint(
   agent: string | undefined,
   boundTask: string,
 ): Promise<string> {
-  if (store.tasks.active()?.id !== boundTask)
-    return "WORKFLOW TASK CHANGED: use /task use <id> for the currently selected task";
-  return agent === "developer"
+  const active = store.tasks.active();
+  if (active?.id !== boundTask) return "WORKFLOW TASK CHANGED: use /task use <id> for the currently selected task";
+  return agent === "developer" && active.completedAt === null
     ? (await new ImplementationState(project, store).evidence()).next
     : await currentDesignHint(project, store);
 }
@@ -217,11 +200,13 @@ export default Plugin.define({
         evidence = source;
         return progress(level === "full" ? "starting independent final Reviewer" : "starting independent Reviewer");
       });
-      const quality = qualityService(project, store, readBoundApproval, (run) => progress(renderQuality(run)));
+      const quality = qualityService(project, store, readBoundApproval, (run, failure) =>
+        progress(renderQuality(run, "gate", failure)),
+      );
       const gate = level.toUpperCase();
       await progress(`preparing Quality Gate ${gate}`);
       signal.throwIfAborted();
-      const onStep = (step: Pick<QualityCommand, "kind" | "tool">) => progress(`${gate} ${qualityStep(step)}`);
+      const onStep = qualityProgress(progress, `${gate} `);
       const receipt =
         level === "verify" ? await quality.runVerify(signal, onStep) : await quality.runFull(signal, onStep);
       await progress(`Quality Gate ${gate} passed. Validating Review evidence`);
@@ -233,7 +218,7 @@ export default Plugin.define({
         20 * 60_000,
         signal,
       );
-      return { receipt, result, evidence };
+      return { receipt, result, evidence, model: runtime.verifiedModel };
     }
 
     async function runReview(
@@ -299,26 +284,48 @@ export default Plugin.define({
       ctx.session.hook("compaction", omitWorkflowProgress),
       ctx.session.hook("generate", omitWorkflowProgress),
     ]);
-    const designIdle = await ctx.session.hook("experimental.idle", async ({ sessionID, background }) => {
-      if (background.length !== 0) return;
-      const boundTask = design.taskForSession(sessionID);
-      if (boundTask === undefined) return;
+    let hintsDisposed = false;
+    const workflowIdle = await ctx.session.hook("experimental.idle", ({ sessionID, background }) => {
+      if (background.length === 0) void showIdleHint(sessionID);
+    });
+
+    async function showIdleHint(sessionID: string) {
+      const binding = sessions.lookup(sessionID);
+      if (!binding) return;
       try {
+        // The idle hook runs inside the drain. Adding inbox input there continues the model loop
+        // even with resume: false. Wait outside the hook for the OpenCode execution to settle.
+        await ctx.session.wait({ sessionID });
         const session = await ctx.session.get({ sessionID });
-        if (!["architect", "developer"].includes(session.agent ?? "") || (await review.isReviewer(sessionID))) return;
-        const project = await currentProject(ctx, sessionID);
+        if (
+          session.outcome !== "succeeded" ||
+          (session.time.busy ?? 0) > (session.time.idle ?? 0) ||
+          session.agent !== binding.role
+        )
+          return;
+        const project = await discoverProject(session.location.directory);
+        if (project.id !== binding.projectId) return;
         const store = await SqliteStore.open(project.id);
         try {
-          const hint = await idleWorkflowHint(project, store, session.agent, boundTask);
-          if (hint && design.shouldShowHint(sessionID, hint)) await showResult(ctx, sessionID, hint);
+          const hint = await idleWorkflowHint(project, store, session.agent, binding.taskId);
+          const latest = await ctx.session.get({ sessionID });
+          if (
+            !hintsDisposed &&
+            sessions.lookup(sessionID) === binding &&
+            latest.time.busy === session.time.busy &&
+            latest.time.idle === session.time.idle &&
+            hint &&
+            design.shouldShowHint(sessionID, hint)
+          )
+            await showResult(ctx, sessionID, hint);
         } finally {
           store.close();
         }
       } catch {
-        // A hint is advisory; failure to inspect it must not fail the Architect's model turn.
+        // A hint is advisory; failure to inspect it must not fail the model turn.
         // /task status can still report the current persisted state.
       }
-    });
+    }
     const registration = await ctx.command.transform((editor) => {
       const add = ({ name, description, execute }: Parameters<typeof editor.add>[0]) => {
         editor.add({
@@ -331,7 +338,7 @@ export default Plugin.define({
               await execute(invocation);
             } catch (error) {
               await showProgress(ctx, sessionID, renderCommandError(`/${name}`, error));
-              throw new Error(describeError(error), { cause: error });
+              throw new Error(diagnosticError(error));
             }
           },
         });
@@ -398,8 +405,12 @@ export default Plugin.define({
             if (!recover) environmentRevision(store.database);
             await progress("checking the environment and preparation plan");
             const plan = await service.plan(signal);
-            const displayPlan = renderPreparationCommands(plan.commands);
-            await showResult(ctx, sessionID, `${renderEnvironment(plan.inspection)}\n\n${displayPlan}`);
+            const missing = plan.inspection.missing;
+            await progress(
+              missing.length
+                ? `missing or unverified: ${missing.join(", ")}. Review the commands in the permission prompt.`
+                : "Review the preparation plan in the permission prompt.",
+            );
             await review.confirmPermission(
               {
                 sessionID,
@@ -456,7 +467,6 @@ export default Plugin.define({
           await withOperation(sessionID, "APPROVAL", async (project, store, signal, progress) => {
             const tasks = new TaskService(project, store);
             const approval = new ApprovalService(tasks, store, new ApprovalFiles(project.root));
-            await progress("reading the approval drafts");
             signal.throwIfAborted();
             const prepared = await approval.prepare({ replace: argument === "--replace" });
             await progress(`awaiting confirmation for task ${prepared.taskId}`);
@@ -487,7 +497,7 @@ export default Plugin.define({
             await showResult(
               ctx,
               sessionID,
-              `${renderApproval(outcome)}\nAPPROVED: use /implement; if environment preparation is required, confirm /env prepare first.`,
+              `${renderApproval(outcome)}\nNext: /implement. If setup is required, use /env prepare first.`,
             );
           });
         },
@@ -502,6 +512,7 @@ export default Plugin.define({
             const evidence = await tddService(project, store).record({ ...request, signal }, () =>
               progress(`running cycle ${request.cycleId} ${stage}`),
             );
+            const tests = renderTestCounts(evidence.result?.testEvidence);
             await showResult(
               ctx,
               sessionID,
@@ -509,7 +520,7 @@ export default Plugin.define({
                 `TDD EVIDENCE RECORDED: ${evidence.cycleId} ${evidence.stage.toUpperCase()} ${evidence.scope.toUpperCase()}`,
                 `Task: ${evidence.taskId}`,
                 evidence.stage === "red" ? "The expected test failure was observed." : "The required test run passed.",
-                `Test exit code: ${evidence.result?.exitCode}`,
+                ...(tests ? [`Tests: ${tests}`] : []),
                 "Next: /task status for the current TDD or Review step.",
               ].join("\n"),
             );
@@ -524,8 +535,10 @@ export default Plugin.define({
           if (level !== "fast" && level !== "verify" && level !== "full")
             throw new Error("GATE_USAGE: /gate fast | /gate verify | /gate full");
           return await withOperation(sessionID, level.toUpperCase(), async (project, store, signal, progress) => {
-            const service = qualityService(project, store, undefined, (run) => progress(renderQuality(run)));
-            const onStep = (step: Pick<QualityCommand, "kind" | "tool">) => progress(qualityStep(step));
+            const service = qualityService(project, store, undefined, (run, failure) =>
+              progress(renderQuality(run, "gate", failure)),
+            );
+            const onStep = qualityProgress(progress);
             const result =
               level === "fast"
                 ? await service.runFast(signal, onStep)
@@ -542,8 +555,12 @@ export default Plugin.define({
         execute: async ({ sessionID, prompt }) => {
           if (String(prompt?.text ?? "").trim() !== "") throw new Error("REVIEW_USAGE: /review");
           return await withOperation(sessionID, "REVIEW", async (project, store, signal, progress) => {
-            const { receipt, result, evidence } = await runReview(project, store, signal, "verify", progress);
-            await showResult(ctx, sessionID, `${renderQuality(receipt)}\n\n${renderReview(result, evidence)}`);
+            const { receipt, result, evidence, model } = await runReview(project, store, signal, "verify", progress);
+            await showResult(
+              ctx,
+              sessionID,
+              `${renderQuality(receipt, "review")}\n\n${renderReview(result, evidence, model)}`,
+            );
           });
         },
       });
@@ -553,8 +570,12 @@ export default Plugin.define({
         execute: async ({ sessionID, prompt }) => {
           if (String(prompt?.text ?? "").trim() !== "") throw new Error("FINALIZE_USAGE: /finalize");
           return await withOperation(sessionID, "FINALIZE", async (project, store, signal, progress) => {
-            const { receipt, result, evidence } = await runReview(project, store, signal, "full", progress);
-            await showResult(ctx, sessionID, `${renderQuality(receipt)}\n\n${renderReview(result, evidence)}`);
+            const { receipt, result, evidence, model } = await runReview(project, store, signal, "full", progress);
+            await showResult(
+              ctx,
+              sessionID,
+              `${renderQuality(receipt, "review")}\n\n${renderReview(result, evidence, model)}`,
+            );
           });
         },
       });
@@ -578,7 +599,6 @@ export default Plugin.define({
               },
               repository: store.acceptance,
             });
-            await progress("checking the current final Review");
             const prepared = await acceptance.prepare(argument || undefined);
             if (prepared.kind === "accepted") {
               await showResult(ctx, sessionID, renderAcceptance(prepared.receipt, true));
@@ -628,7 +648,7 @@ export default Plugin.define({
                 : level === "verify"
                   ? await service.readyVerify()
                   : await service.readyFull();
-            await showResult(ctx, sessionID, renderQuality(result, true));
+            await showResult(ctx, sessionID, renderQuality(result, "ready"));
           } finally {
             store.close();
           }
@@ -636,9 +656,10 @@ export default Plugin.define({
       });
     });
     return async () => {
+      hintsDisposed = true;
       await registration.dispose();
       await Promise.all(outputHooks.map((hook) => hook.dispose()));
-      await designIdle.dispose();
+      await workflowIdle.dispose();
       await permissionRegistration.dispose();
       await disposeValidation();
       await disposeReview();

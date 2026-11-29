@@ -208,6 +208,12 @@ export interface QualityRepository {
   latest(projectId: string, level: QualityLevel, taskId?: string): QualityRun | undefined;
 }
 
+export interface QualityFailureReport {
+  error: unknown;
+  rejectedCommandIndex: number | undefined;
+  lastOutput: string | undefined;
+}
+
 export interface QualityServiceOptions {
   project: ProjectIdentity;
   repository: QualityRepository;
@@ -216,7 +222,7 @@ export interface QualityServiceOptions {
   activeContext: () => QualityContext;
   fingerprint: () => Promise<string>;
   runId?: () => string;
-  onFailed?: (run: QualityRun) => Promise<void>;
+  onFailed?: (run: QualityRun, failure: QualityFailureReport) => Promise<void>;
   now?: () => string;
   ownerId?: string;
   ownerPid?: number;
@@ -529,6 +535,8 @@ export class CommandJournal {
   readonly #signal: AbortSignal | undefined;
   readonly #entries: QualityCommandRecord[] = [];
   readonly #onStep: QualityProgress | undefined;
+  #rejectedCommandIndex: number | undefined;
+  #lastExecution: ProcessExecution | undefined;
   #ownerId: string | undefined;
   #testRun: TestRunBinding | undefined;
   #requiredTests: readonly string[] = [];
@@ -557,6 +565,22 @@ export class CommandJournal {
     return this.#entries.map((entry) => ({ ...entry, command: [...entry.command] }));
   }
 
+  failureReport(error: unknown): QualityFailureReport {
+    const result = this.#lastExecution;
+    const lastOutput = result && ([result.stdout, result.stderr].filter(Boolean).join("\n") || result.outputExcerpt);
+    return { error, rejectedCommandIndex: this.#rejectedCommandIndex, lastOutput };
+  }
+
+  /** Attribute a semantic validation failure to the command that produced its input. */
+  validateLast<T>(validate: () => T): T {
+    try {
+      return validate();
+    } catch (error) {
+      this.#rejectedCommandIndex = this.#entries.length - 1;
+      throw error;
+    }
+  }
+
   assertActive(): void {
     this.#signal?.throwIfAborted();
   }
@@ -566,6 +590,7 @@ export class CommandJournal {
     await this.#onStep?.({ kind: command.kind, tool: command.tool });
     this.assertActive();
     const result = await this.#executor.execute(command.command, this.#executionOptions(command, options));
+    this.#lastExecution = result;
     const evidence = options.evidencePattern && matchedOutput(result, options.evidencePattern);
     this.#entries.push({
       kind: command.kind,
@@ -593,10 +618,12 @@ export class CommandJournal {
       });
     }
     this.assertActive();
-    if (options.evidencePattern && evidence === undefined) {
-      throw new WorkflowError("INVALID_QUALITY_TOOL_OUTPUT", `${command.tool} returned no bounded output evidence`);
-    }
-    this.#assertTests(command, result);
+    this.validateLast(() => {
+      if (options.evidencePattern && evidence === undefined) {
+        throw new WorkflowError("INVALID_QUALITY_TOOL_OUTPUT", `${command.tool} returned no bounded output evidence`);
+      }
+      this.#assertTests(command, result);
+    });
     return result;
   }
   #executionOptions(command: QualityCommand, options: QualityCommandOptions): ProcessExecutionOptions {
@@ -683,7 +710,7 @@ export class QualityService {
       journal.bindTests(qualityTestBinding(run), plan.tests, run.ownerId);
       for (const command of plan.commands) {
         await journal.run(command);
-        this.#options.profile.assertFastEvidence(plan, journal.snapshot());
+        journal.validateLast(() => this.#options.profile.assertFastEvidence(plan, journal.snapshot()));
       }
       const afterContext = this.#options.activeContext();
       sameContext(context, afterContext, "fast");
@@ -880,7 +907,7 @@ export class QualityService {
       throw error;
     }
     try {
-      await this.#options.onFailed?.(failed);
+      await this.#options.onFailed?.(failed, journal.failureReport(error));
     } catch {
       // Failure reporting cannot replace the operation error or alter the receipt.
     }

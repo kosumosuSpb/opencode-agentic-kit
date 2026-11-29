@@ -16,13 +16,16 @@ import { ApprovalFiles } from "./approval-files.ts";
 import { type IndependentRuntime, IndependentSessions } from "./independent-sessions.ts";
 import type { OpenCodeDesign } from "./opencode-design.ts";
 import {
+  type ModelIdentity,
   sameSessionModel,
   verifyIndependentTranscript,
   waitForIndependentSession,
 } from "./opencode-independent-session.ts";
+import { WORKFLOW_LANGUAGE } from "./opencode-roles.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import type { ValidationAttempt } from "./sqlite-design-validation.ts";
 import { SqliteStore } from "./sqlite-store.ts";
+import { formatWorkflowModel } from "./workflow-output.ts";
 
 const RESULT_SUBMIT = "agentic_design_result";
 const VALIDATOR = "agentic-design-validator";
@@ -39,6 +42,8 @@ const SYSTEM = [
   "The deterministic Design Contract has already passed. Check the substance of the Kit's requirements for test evidence and FAST, VERIFY and FULL planning only where the formal contract cannot establish correctness.",
   "Do not perform deep requirements analysis or review architecture, alternatives, source code, execution evidence or quality receipts.",
   "Initial user requirements and subsequent clarifications are advisory context and may be incomplete. Later explicit user clarifications take precedence over earlier requests. Do not infer missing requirements. Spec and Plan are authoritative for approval and implementation.",
+  WORKFLOW_LANGUAGE,
+  "Use the available user requirements and clarifications to infer the language. If they do not establish it, use the draft Spec and Plan.",
   "Report obvious potential discrepancies with user requirements as concise advisory observations in the summary. Do not reject an otherwise valid and internally consistent design solely because of an advisory discrepancy. Leave the final requirements decision to the human.",
   "Reject only concrete blocking violations of the Design Validation contract, each citing an AC, section or Kit rule and a correction. Use exception only if unable to check.",
   "Submit once using agentic_design_result, then finish. Plain text does not submit a verdict.",
@@ -358,10 +363,10 @@ export class OpenCodeDesignValidation {
       },
       {
         ...runtime,
-        create: async (id, context) => {
+        create: async (id) => {
           await this.#notify(sessionId, "DESIGN: starting independent Design Validator");
           signal.throwIfAborted();
-          await runtime.create(id, context);
+          await runtime.create(id);
         },
       },
       {
@@ -382,7 +387,13 @@ export class OpenCodeDesignValidation {
       120_000,
       signal,
     );
-    await this.#notify(sessionId, `DESIGN VALIDATION: ${result.verdict.toUpperCase()}`);
+    await this.#notify(
+      sessionId,
+      [
+        `DESIGN VALIDATION: ${result.verdict.toUpperCase()}`,
+        ...(runtime.verifiedModel ? [`Design Validator model: ${formatWorkflowModel(runtime.verifiedModel)}`] : []),
+      ].join("\n"),
+    );
     return result;
   }
 
@@ -393,10 +404,14 @@ export class OpenCodeDesignValidation {
     return requireWorkflowModel("developer", developer);
   }
 
-  #runtime(project: ProjectIdentity, taskId: string, model: Model): IndependentRuntime<Snapshot, DesignResult> {
+  #runtime(project: ProjectIdentity, taskId: string, model: Model) {
     const ctx = this.#ctx;
     const promptId = `msg_${randomUUID().replaceAll("-", "")}`;
+    let verifiedModel: ModelIdentity | undefined;
     return {
+      get verifiedModel() {
+        return verifiedModel;
+      },
       create: async (id) => {
         this.#active.set(id, { model, promptId });
         const session = await ctx.session.create({
@@ -428,7 +443,7 @@ export class OpenCodeDesignValidation {
         checkValidator(session, id, project, model);
         if (session.outcome !== "succeeded" || (session.time.busy ?? 0) > (session.time.idle ?? 0))
           fail("Design Validator did not finish successfully");
-        await verifyIndependentTranscript(
+        verifiedModel = await verifyIndependentTranscript(
           ctx,
           id,
           { promptId, agent: VALIDATOR, model, tool: RESULT_SUBMIT, label: "Design Validator" },
@@ -441,6 +456,6 @@ export class OpenCodeDesignValidation {
         this.#active.delete(id);
         await ctx.session.interrupt({ sessionID: id });
       },
-    };
+    } satisfies IndependentRuntime<Snapshot, DesignResult> & { readonly verifiedModel: ModelIdentity | undefined };
   }
 }

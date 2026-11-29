@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -210,7 +211,7 @@ class ReviewModelServer:
                     if fixture.hold_review and not calls:
                         fixture.hold_started.set()
                         fixture.hold_release.wait(15)
-                    if fixture.mode in {"pass", "reject"}:
+                    if fixture.mode in {"pass", "reject", "exception"}:
                         if "agentic_review_files" not in calls:
                             name, arguments = "agentic_review_files", {"offset": 0}
                         elif "agentic_review_read" not in calls:
@@ -231,6 +232,16 @@ class ReviewModelServer:
                                     }],
                                     "criteria": [{
                                         "id": "AC1", "status": "violated", "evidence": ["The empty-input case is absent."],
+                                    }],
+                                }
+                            if fixture.mode == "exception":
+                                arguments = {
+                                    "verdict": "exception",
+                                    "summary": 'Reviewer diagnostic: {"token":"fixture review token"}',
+                                    "criteria": [],
+                                    "findings": [{
+                                        "severity": "major",
+                                        "description": "Could not verify the result.",
                                     }],
                                 }
                 call_id = f"call_{name}"
@@ -2315,9 +2326,16 @@ class FoundationRuntimeTests(unittest.TestCase):
         model.validation_verdict = "reject"
         submit("Reject unchanged submissions")
         self.assertEqual(results(), ["reject"])
+        messages = session("session.context")["data"]
+        self.assertTrue(any(
+            "DESIGN VALIDATION: REJECT\nDesign Validator model: review-fixture/validator-fixture · Effort: validator"
+            in item.get("description", "") for item in messages
+        ), messages)
         for body in model.validation_requests:
             self.assertEqual(body["model"], "validator-fixture")
             self.assertEqual(body["temperature"], 0.456)
+            self.assertIn("Use the user's language for natural-language messages", json.dumps(body["messages"]))
+            self.assertIn("draft Spec and Plan", json.dumps(body["messages"]))
             self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"agentic_design_result"})
         query = urlencode({"location[directory]": str(self.project)})
         agent_list = production.request("GET", f"/api/agent?{query}")
@@ -2860,6 +2878,10 @@ class FoundationRuntimeTests(unittest.TestCase):
                         self.fail("prepare did not request permission")
                     time.sleep(0.05)
                 self.assertIsNotNone(permission)
+                report = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+                self.assertEqual(sum("ENVIRONMENT INSPECTION" in row.get("payload", {}).get("description", "") for row in report["data"]), 1)
+                self.assertIn("PROPOSED COMMANDS (argv)", json.dumps(permission))
+                self.assertIn(str(uv), json.dumps(permission))
                 self.assertFalse((self.project / ".venv" / "prepared").exists())
                 if change:
                     (self.project / "uv.lock").write_text("version = 2\n", encoding="utf-8")
@@ -3089,6 +3111,70 @@ class FoundationRuntimeTests(unittest.TestCase):
                     self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z", f"owned subprocess {pid} survived interrupt")
                 command("task", "status")
 
+    def test_command_error_redaction_in_api_history_model_context_and_server_logs(self) -> None:
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_config=model.config(),
+            extra_environment={"AGENTIC_TEST_MODEL_KEY": "fixture-local-model-key"},
+        )
+        self.addCleanup(production.close)
+
+        def session_call(method, payload=None):
+            args = () if payload is None else ("--data", json.dumps(payload))
+            return production.request(method, "--param", f"sessionID={session_id}", *args)
+        created = production.request(
+            "session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}),
+        )
+        session_id = created["data"]["id"]
+        expected = "TDD_USAGE: Unknown or invalid /tdd option: Authorization: [REDACTED]"
+        registration = json.loads((production.state_home / "opencode/service.json").read_text())
+        auth = base64.b64encode(f'opencode:{registration["password"]}'.encode()).decode()
+        schemes = ("Bearer", "Basic")
+        for scheme in schemes:
+            marker = f"WF08_FIXTURE_{scheme.upper()}_CREDENTIAL"
+            diagnostic = f"Authorization: {scheme} {marker}"
+            request = Request(
+                f"http://127.0.0.1:{production.port}/api/session/{session_id}/command",
+                data=json.dumps({"name": "tdd", "text": f'"{diagnostic}" value -- unused'}).encode(),
+                headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+            )
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request, timeout=10)
+            with error.exception as reply:
+                self.assertEqual(reply.code, 500)
+                response = json.load(reply)
+            logs = production._server_output()
+            inbox = session_call("session.inbox.list")["data"]
+            notice = next(
+                row["payload"] for row in reversed(inbox) if "/tdd: FAILED" in row["payload"].get("description", "")
+            )
+            with self.subTest(scheme=scheme, surface="HTTP error and history"):
+                self.assertEqual(response.get("_tag"), "CommandExecutionError")
+                self.assertEqual(response.get("command"), "tdd")
+                self.assertNotIn("cause", response)
+                self.assertEqual(response.get("message"), expected)
+                self.assertEqual(notice["description"], f"/tdd: FAILED\n{expected}")
+                self.assertEqual(notice["text"], "")
+            with self.subTest(scheme=scheme, surface="server logs"):
+                self.assertIn("command execution failed", logs)
+                self.assertIn(expected, logs)
+                self.assertFalse(marker in logs, "The original error reached the OpenCode server log")
+
+        session_call("session.command", {"name": "task", "text": "status"})
+        session_call("session.prompt", {"text": "Inspect session results.", "resume": True})
+        session_call("experimental.session.wait")
+        self.assertTrue(model.requests)
+        self.assertIn("NO ACTIVE TASK", json.dumps(model.requests))
+        self.assertNotIn("/tdd: FAILED", json.dumps(model.requests))
+        history = json.dumps(session_call("session.context"))
+        self.assertIn(expected, history)
+        for scheme in schemes:
+            marker = f"WF08_FIXTURE_{scheme.upper()}_CREDENTIAL"
+            self.assertNotIn(marker, json.dumps(model.requests))
+            self.assertNotIn(marker, history)
+
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
         version = subprocess.run(
             [str(OPENCODE), "--version"], capture_output=True, text=True, check=True
@@ -3166,7 +3252,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertIn("NO ACTIVE TASK", serialized)
             self.assertIn("ACTIVE TASK: alpha", serialized)
             self.assertNotIn('"activeTask"', serialized)
-            self.assertIn("alpha (active) — OPEN", serialized)
+            self.assertRegex(serialized, r"ACTIVE TASK: alpha — OPEN.*?created \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
 
             drafts = self.project / ".agentic" / "tasks" / "alpha" / "drafts"
             drafts.mkdir(parents=True, exist_ok=True)
@@ -3486,6 +3572,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             )
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("QUALITY GATE VERIFY: PASS", serialized)
+            self.assertIn("dryer — PASS", serialized)
             self.assertIn("VERIFY READY: CURRENT", serialized)
             review_request = self.request(
                 stateRoot=str(command_state),
@@ -3508,6 +3595,71 @@ class FoundationRuntimeTests(unittest.TestCase):
                 self.server.rpc("reviewLifecycle", {**review_request, "action": "ready"}),
                 review_record,
             )
+            def status():
+                production.request(
+                    "session.command", "--param", f"sessionID={session_id}",
+                    "--data", json.dumps({"name": "task", "text": "status"}),
+                )
+                return production.request(
+                    "session.inbox.list", "--param", f"sessionID={session_id}"
+                )["data"][-1]["payload"]["description"]
+
+            with self.subTest(audit="AUD-03", state="VERIFY PASS"):
+                self.assertIn("use /finalize", status())
+            sample = self.project / "quality_sample.py"
+            original_sample = sample.read_bytes()
+            try:
+                sample.write_bytes(original_sample + b"\n# Changed after Review\n")
+                stale_status = status()
+                self.assertIn("/implement", stale_status)
+                self.assertNotIn("use /finalize", stale_status)
+            finally:
+                sample.write_bytes(original_sample)
+            with self.subTest(audit="AUD-01", state="Dryer rejected an exit-zero result"):
+                passing_dryer = dryer.read_bytes()
+                try:
+                    dryer.write_bytes(passing_dryer.replace(b"No duplicate candidates found.", b"DUPLICATE score=0.95"))
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        production.request(
+                            "session.command", "--param", f"sessionID={session_id}",
+                            "--data", json.dumps({"name": "gate", "text": "verify"}), timeout=30,
+                        )
+                    self.assertIn("DRYER_DUPLICATES", failure.exception.stderr)
+                    inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")["data"]
+                    report = next(
+                        row["payload"] for row in reversed(inbox)
+                        if "QUALITY GATE VERIFY: FAILED" in row.get("payload", {}).get("description", "")
+                    )
+                    self.assertIn("dryer — FAILED", report["description"])
+                    self.assertIn("DUPLICATE score=0.95", report["description"])
+                    self.assertNotIn("dryer — PASS", report["description"])
+                    self.assertIn("crapper — PASS", report["description"])
+                    self.assertEqual(report["text"], "")
+                finally:
+                    dryer.write_bytes(passing_dryer)
+            ruff = self.project / "ruff.py"
+            passing_ruff = ruff.read_text(encoding="utf-8")
+            try:
+                for name, argument, level in (("gate", "fast", "FAST"), ("review", "", "VERIFY"), ("finalize", "", "FULL")):
+                    diagnostic = f"Fixture lint diagnostic for {name}"
+                    ruff.write_text(
+                        passing_ruff + f"else:\n    print({diagnostic!r} + ' token=fixture-only')\n    sys.exit(1)\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        production.request(
+                            "session.command", "--param", f"sessionID={session_id}",
+                            "--data", json.dumps({"name": name, "text": argument}), timeout=30,
+                        )
+                    self.assertIn("QUALITY_CHECK_FAILED", failure.exception.stderr)
+                    inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")["data"]
+                    reports = [row["payload"] for row in inbox if f"QUALITY GATE {level}: FAILED" in row.get("payload", {}).get("description", "")]
+                    self.assertTrue(reports, inbox[-3:])
+                    self.assertIn(diagnostic + " token=[REDACTED]", reports[-1]["description"])
+                    self.assertNotIn("fixture-only", json.dumps(reports[-1]))
+            finally:
+                ruff.write_text(passing_ruff, encoding="utf-8")
+
             def command_with_held_reviewer(name, started):
                 def command(target):
                     return production.request(
@@ -3559,9 +3711,24 @@ class FoundationRuntimeTests(unittest.TestCase):
             rejected = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
             output = rejected["data"][-1]["payload"]["description"]
             self.assertIn("REVIEW VERIFY: REJECT", output)
+            self.assertIn("Reviewer model: review-fixture/gpt-6.2-sol · Effort: default", output)
             self.assertIn("MAJOR · AC1 · quality_sample.py:1", output)
             self.assertIn("Cover empty input before retrying.", output)
             self.assertIn("Previous FAST: CURRENT", output)
+            self.assertIn("Continue /implement to resolve", status())
+            model.mode = "exception"
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "review", "text": ""}), timeout=60,
+            )
+            inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")["data"]
+            exception = next(
+                row["payload"] for row in reversed(inbox)
+                if "REVIEW VERIFY: EXCEPTION" in row.get("payload", {}).get("description", "")
+            )
+            self.assertIn('"token":"[REDACTED]"', exception["description"])
+            self.assertNotIn("fixture review token", json.dumps(exception))
+            self.assertIn("retry /review", status())
             model.mode = "pass"
             command_with_held_reviewer("review", "REVIEW: starting independent Reviewer")
             first_review = " ".join(str(item.get("content", "")) for item in model.review_requests[0]["messages"])
@@ -3666,6 +3833,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             coverage = json.loads(verify[2])
             coverage_artifact = self.project.joinpath(*coverage["artifact"].split("/"))
             coverage_artifact.write_text("tampered\n", encoding="utf-8")
+            self.assertNotIn("use /finalize", status())
             with self.assertRaises(subprocess.CalledProcessError):
                 production.request(
                     "session.command", "--param", f"sessionID={session_id}",
@@ -3681,6 +3849,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                 **review_request, "action": "ready", "captureErrors": True,
             })
             self.assertEqual(stale_review["error"]["code"], "STALE_REVIEW")
+            self.assertIn("use /review", status())
             model.mode = "missing"
             with self.assertRaises(subprocess.CalledProcessError):
                 production.request(
@@ -3856,8 +4025,16 @@ class FoundationRuntimeTests(unittest.TestCase):
             model.mode = "pass"
             workflow("gate", "fast")
             workflow("gate", "verify")
+            model.mode = "exception"
+            workflow("finalize")
+            self.assertIn("retry /finalize", status())
+            model.mode = "pass"
             start = len(model.review_requests)
             command_with_held_reviewer("finalize", "FINALIZE: starting independent final Reviewer")
+            inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")["data"]
+            final_output = inbox[-1]["payload"]["description"]
+            self.assertIn("REVIEW FULL: PASS", final_output)
+            self.assertIn("Reviewer model: review-fixture/gpt-6.2-sol · Effort: default", final_output)
             final_prompt = " ".join(str(item.get("content", "")) for item in model.review_requests[start]["messages"])
             self.assertIn('"previousQuality":[{"level":"fast","status":"current"', final_prompt)
             self.assertIn('{"level":"verify","status":"current"', final_prompt)
@@ -3867,6 +4044,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     "SELECT id, quality_run_id, status FROM review_runs WHERE level = 'full' ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
                 self.assertEqual(final_review[2], "passed")
+            self.assertIn("use /accept", status())
             # Even a session permission that normally allows this action must ask a human.
             production.request(
                 "session.update", "--param", f"sessionID={session_id}",
@@ -3888,6 +4066,7 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.server = OpenCodeServer(self.project)
             accept_with_human_reply("", before_reply=lambda: workflow("gate", "full"), expect_failure=True, name="accept")
             self.assertEqual(completion(), (None, 0))
+            self.assertNotIn("use /accept", status())
             with self.assertRaises(subprocess.CalledProcessError):
                 workflow("accept")
             workflow("finalize")
@@ -3906,6 +4085,9 @@ class FoundationRuntimeTests(unittest.TestCase):
                 ).fetchone(), ("alpha", final_review[0], final_review[1], accepted_at, session_id))
             workflow("accept", timeout=10)
             self.assertEqual(completion(), (accepted_at, 1))
+            completed_status = status()
+            self.assertIn("COMPLETED", completed_status)
+            self.assertIn("/task new <id>", completed_status)
             with self.assertRaises(subprocess.CalledProcessError):
                 workflow("finalize")
         finally:

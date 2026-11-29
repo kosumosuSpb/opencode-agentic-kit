@@ -178,7 +178,7 @@ RED → GREEN → REFACTOR.
 - Запускать других агентов.
 - Самостоятельно утверждать требования.
 
-Общайся на русском языке.
+Use the user's language for natural-language messages, design prose, and reasoning. Preserve machine-readable fields, enum values, tool names, and error codes.
 Предпочитай простые решения и принципы Clean Architecture.
 Результат представляй как черновик спецификации для утверждения человеком.
 

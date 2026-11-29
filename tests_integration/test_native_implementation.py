@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 from test_foundation_runtime import (
@@ -206,6 +207,18 @@ class NativeImplementationTests(unittest.TestCase):
                 self.assertIn('completed', output)
         self.assertEqual(len(self.rows()), 6)
         self.assertIn("passed", self.probe("agentic_fast", {}))
+        self.assertEqual(len(self.model.probe_requests), 2, "FAST tool and one final Developer response")
+        self.assertIn("Use the user's language for natural-language messages",
+                      json.dumps(self.model.probe_requests[0]["messages"]))
+        for _ in range(10):
+            inbox = self.request("session.inbox.list")["data"]
+            if any("IMPLEMENTATION EVIDENCE READY" in item["payload"].get("description", "") for item in inbox):
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("Implementation readiness must be visible after the Developer finishes")
+        self.request("experimental.session.wait")
+        self.assertEqual(len(self.model.probe_requests), 2, "The published hint must not wake the Developer")
         self.assertIn("use /review", self.probe("agentic_implementation_evidence", {}))
         self.probe("write", {"path": "app.py", "content": "VALUE = 1  # reviewed fix\n"})
         output = self.probe("agentic_current_checks", {})

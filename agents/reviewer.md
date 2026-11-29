@@ -132,4 +132,6 @@ permissions:
 
 ## Historical and current evidence (native v0.9)
 
+Use the user's language for natural-language messages, conclusions, and reasoning. In an independent session, infer it from the available task context and approved Spec and Plan. Preserve machine-readable fields, enum values, tool names, and error codes.
+
 Require all six confirmed stage/scope operations in every approved Plan cycle. Aborted, failed, foreign or pending operations do not prove completeness. Historical TDD establishes development for one Approval Revision; successful approved command reports at the current workflow fingerprint establish current behavior. Source fixes do not require repeating historical RED. Inspect both supplied views and the current VERIFY/FULL receipt; a generic Quality PASS alone cannot prove a specific approved command or required test. Refresh occurs before the independent session; Reviewer must not execute tests or change evidence.

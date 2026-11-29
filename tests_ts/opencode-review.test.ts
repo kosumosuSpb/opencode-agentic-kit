@@ -61,6 +61,10 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
           assert.match(input.text, /structured review evidence/u);
           assert.match(input.text, /"previousQuality":\[\{"level":"fast","status":"missing"\}\]/u);
           assert.match(input.text, /cannot establish that either historical event occurred/u);
+          assert.match(
+            input.text,
+            /infer the user's language from the available task context and approved Spec and Plan/u,
+          );
           promptId = input.id;
           await hooks.get("prompt")?.({ sessionID: input.sessionID, messageID: input.id });
           const context = {
@@ -170,7 +174,10 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
         return record;
       },
     };
-    await adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000);
+    const verifyRuntime = await adapter.runtime({ id: "project", root });
+    assert.equal(verifyRuntime.verifiedModel, undefined);
+    await adapter.sessions.run(service, "verify", verifyRuntime, 1000);
+    assert.deepEqual(verifyRuntime.verifiedModel, transcriptModel);
     assert.ok(completed);
     await assert.rejects(adapter.assertCommandAllowed(String(session.id)));
     providerError = true;
@@ -222,17 +229,18 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
     sessionModel = { ...model, variant: "high" };
     transcriptModel = { ...sessionModel };
     completed = false;
-    await adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000);
+    const fullRuntime = await adapter.runtime({ id: "project", root });
+    await adapter.sessions.run(service, "full", fullRuntime, 1000);
+    assert.deepEqual(fullRuntime.verifiedModel, transcriptModel);
     assert.ok(completed);
     transcriptModel = defaultModel;
     completed = false;
     aborted = false;
-    await assert.rejects(
-      adapter.sessions.run(service, "verify", await adapter.runtime({ id: "project", root }), 1000),
-      /REVIEW_RUNTIME|Reviewer/,
-    );
+    const mismatchRuntime = await adapter.runtime({ id: "project", root });
+    await assert.rejects(adapter.sessions.run(service, "verify", mismatchRuntime, 1000), /REVIEW_RUNTIME|Reviewer/);
     assert.ok(aborted);
     assert.ok(!completed);
+    assert.equal(mismatchRuntime.verifiedModel, undefined);
     await dispose();
   } finally {
     await rm(root, { recursive: true, force: true });

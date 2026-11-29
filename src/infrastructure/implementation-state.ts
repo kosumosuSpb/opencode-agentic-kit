@@ -1,5 +1,5 @@
 import { type ApprovalBaseline, ApprovalService } from "../core/approval.ts";
-import { describeError, WorkflowError } from "../core/errors.ts";
+import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import type { ReviewRecord } from "../core/review.ts";
 import { TaskService } from "../core/tasks.ts";
@@ -9,7 +9,8 @@ import { environmentRevision, workflowFingerprint } from "./environment-state.ts
 import { ProcessExecutor } from "./process-executor.ts";
 import { type EnvironmentInspection, PythonEnvironment } from "./python-environment.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
-import { currentCheckService, pythonProfile, qualityService, tddService } from "./workflow-services.ts";
+import { boundedDiagnostic, diagnosticError } from "./workflow-output.ts";
+import { currentCheckService, pythonProfile, qualityService, reviewService, tddService } from "./workflow-services.ts";
 
 export function implementationProgress(plan: Pick<TddPlanContract, "cycles" | "criteria">, history: TddEvidenceView) {
   return plan.cycles.map((cycle) => {
@@ -39,7 +40,7 @@ function diagnostic(check: () => unknown): string {
     check();
     return "current";
   } catch (error) {
-    return implementationText(describeError(error));
+    return diagnosticError(error);
   }
 }
 async function asyncDiagnostic(check: () => Promise<unknown>): Promise<string> {
@@ -47,7 +48,7 @@ async function asyncDiagnostic(check: () => Promise<unknown>): Promise<string> {
     await check();
     return "current";
   } catch (error) {
-    return implementationText(describeError(error));
+    return diagnosticError(error);
   }
 }
 
@@ -127,8 +128,10 @@ export class ImplementationState {
       baseline.revisionId,
       fingerprint,
     );
-    const review = reviewContext.current;
-    const next = implementationHint({ tdd, fast, currentChecks, ...(review === undefined ? {} : { review }) });
+    const review = await currentImplementationReview(reviewContext.candidates, (level) =>
+      reviewService(this.#project, this.#store, this.quality).ready(level),
+    );
+    const next = implementationHint({ tdd, fast, currentChecks, review });
     return {
       project: this.#project,
       target,
@@ -139,7 +142,7 @@ export class ImplementationState {
       fast,
       currentChecks,
       next,
-      reviews: reviewContext.reviews,
+      reviews: reviewContext.reviews.map((item) => ({ ...item, current: item.id === review?.id })),
       recentFast:
         latestFast?.taskId === baseline.taskId && latestFast.approvalRevisionId === baseline.revisionId
           ? {
@@ -157,7 +160,7 @@ export class ImplementationState {
         .map((check) => ({
           id: check.binding.runId,
           status: check.status,
-          failure: check.failure && implementationText(check.failure),
+          failure: check.failure && boundedDiagnostic(check.failure),
           result: check.result && boundedExecution(check.result),
         })),
       recentAttempts: history.audit.slice(-5).map((item) => ({
@@ -166,7 +169,7 @@ export class ImplementationState {
         stage: item.stage,
         scope: item.scope,
         status: item.status,
-        failure: item.failure && implementationText(item.failure),
+        failure: item.failure && boundedDiagnostic(item.failure),
         result: item.result && boundedExecution(item.result),
       })),
     };
@@ -184,32 +187,29 @@ export function boundedExecution(result: {
     exitCode: result.exitCode,
     termination: result.termination,
     outputSha256: result.outputSha256,
-    outputExcerpt: implementationText(result.outputExcerpt),
-    testEvidenceFailure: result.testEvidenceFailure && implementationText(result.testEvidenceFailure),
+    outputExcerpt: boundedDiagnostic(result.outputExcerpt),
+    testEvidenceFailure: result.testEvidenceFailure && boundedDiagnostic(result.testEvidenceFailure),
   };
 }
 
-export function implementationText(text: string): string {
-  let output = text
-    .replace(/((?:api[_-]?key|token|password|secret)\s*[=:]\s*)\S+/giu, "$1[REDACTED]")
-    .replace(/(Bearer\s+)\S+/giu, "$1[REDACTED]");
-  for (const [name, value] of Object.entries(process.env)) {
-    if (value && /key|token|password|secret|credential|authorization/iu.test(name))
-      output = output.replaceAll(value, "[REDACTED]");
-  }
-  return output.slice(-4000);
-}
+type ReviewStep = Pick<ReviewRecord, "level" | "status">;
 
 export function implementationHint(state: {
   tdd: string;
   fast: string;
   currentChecks: string;
-  review?: string;
+  review?: ReviewStep | undefined;
 }): string {
-  if (state.review === "pending") return "Wait for the current Reviewer conclusion";
-  if (["rejected", "exception", "aborted"].includes(state.review ?? ""))
-    return "Continue /implement to resolve the current Review findings or exception";
+  const { review } = state;
+  if (review?.status === "pending") return "Wait for the current Reviewer conclusion";
+  if (review?.status === "passed") {
+    return review.level === "full" ? "FINAL REVIEW PASSED: use /accept" : "VERIFY REVIEW PASSED: use /finalize";
+  }
+  if (review?.status === "rejected") return "Continue /implement to resolve the current Review findings";
   if (state.tdd !== "current") return "Continue /implement with the missing approved TDD runs";
+  if (review?.status === "exception" || review?.status === "aborted") {
+    return `Check the Review failure details, then retry ${review.level === "full" ? "/finalize" : "/review"}`;
+  }
   if (state.fast !== "current") return "Continue /implement and run FAST";
   if (state.currentChecks !== "current") return "Continue /implement and refresh approved current checks";
   return "IMPLEMENTATION EVIDENCE READY: use /review";
@@ -217,8 +217,27 @@ export function implementationHint(state: {
 
 type ImplementationReview = Pick<
   ReviewRecord,
-  "id" | "approvalRevisionId" | "fingerprint" | "status" | "startedAt" | "result"
+  "id" | "level" | "approvalRevisionId" | "fingerprint" | "status" | "startedAt" | "result"
 >;
+
+async function currentImplementationReview(
+  candidates: readonly ImplementationReview[],
+  ready: (level: ReviewRecord["level"]) => Promise<ReviewRecord>,
+): Promise<ImplementationReview | undefined> {
+  const pending = candidates.find(({ status }) => status === "pending");
+  if (pending) return pending;
+  for (const review of candidates) {
+    if (review.status !== "passed") return review;
+    try {
+      if ((await ready(review.level)).id === review.id) return review;
+    } catch (error) {
+      if (!(error instanceof WorkflowError)) throw error;
+      // The Review remains visible in history while the workflow rebuilds its evidence.
+    }
+  }
+  return undefined;
+}
+
 export function implementationReviews(
   records: readonly (ImplementationReview | undefined)[],
   revisionId: string,
@@ -230,15 +249,16 @@ export function implementationReviews(
     )
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   return {
-    current: reviews.find((item) => item.fingerprint === fingerprint)?.status,
+    candidates: reviews.filter((item) => item.fingerprint === fingerprint),
     reviews: reviews.map((item) => ({
       id: item.id,
       status: item.status,
-      current: item.fingerprint === fingerprint,
-      summary: item.result && implementationText(item.result.summary),
-      findings: item.result?.findings
-        .slice(0, 10)
-        .map((finding) => ({ ...finding, description: implementationText(finding.description) })),
+      summary: item.result && boundedDiagnostic(item.result.summary),
+      findings: item.result?.findings.slice(0, 10).map((finding) => ({
+        ...finding,
+        ...(finding.path === undefined ? {} : { path: boundedDiagnostic(finding.path) }),
+        description: boundedDiagnostic(finding.description),
+      })),
     })),
   };
 }

@@ -1,6 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionRequest } from "@opencode/plugin/promise/session";
 import { WorkflowError } from "../core/errors.ts";
+import { sanitizeDiagnostic } from "./workflow-output.ts";
+
+type SyntheticContext = { session: Pick<Plugin.Context["session"], "synthetic"> };
 
 export type Progress = (message: string) => Promise<void>;
 
@@ -12,21 +15,22 @@ export function workflowBusy(label: string): WorkflowError {
 }
 
 export async function showResult(
-  ctx: Pick<Plugin.Context, "session">,
+  ctx: SyntheticContext,
   sessionID: string,
   description: string,
   progress = false,
 ): Promise<void> {
+  const safeDescription = sanitizeDiagnostic(description);
   await ctx.session.synthetic({
     sessionID,
-    text: progress ? "" : `[Agentic Kit task result]\n${description}`,
-    description,
+    text: progress ? "" : `[Agentic Kit task result]\n${safeDescription}`,
+    description: safeDescription,
     metadata: { agenticKitTaskResult: true, workflowFormat: "v0.9", ...(progress ? { agenticKitProgress: true } : {}) },
     resume: false,
   });
 }
 
-export async function showProgress(ctx: Pick<Plugin.Context, "session">, sessionID: string, message: string) {
+export async function showProgress(ctx: SyntheticContext, sessionID: string, message: string) {
   try {
     await showResult(ctx, sessionID, message, true);
   } catch {

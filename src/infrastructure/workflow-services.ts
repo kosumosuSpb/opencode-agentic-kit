@@ -1,11 +1,13 @@
 import { type ApprovalBaseline, ApprovalService } from "../core/approval.ts";
 import { CurrentCheckService } from "../core/current-checks.ts";
+import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
 import { QualityService, type QualityServiceOptions } from "../core/quality.ts";
+import { ReviewService } from "../core/review.ts";
 import { TaskService } from "../core/tasks.ts";
 import { TDDService } from "../core/tdd.ts";
 import { ApprovalFiles } from "./approval-files.ts";
-import { workflowFingerprint } from "./environment-state.ts";
+import { environmentStateToken, workflowFingerprint } from "./environment-state.ts";
 import { ProcessExecutor } from "./process-executor.ts";
 import { PythonQualityProfile } from "./python-quality-profile.ts";
 import { PythonTestCommandProfile } from "./python-test-command.ts";
@@ -114,6 +116,39 @@ export function currentCheckService(
       };
     },
     tddEvidence: () => tdd.evidence(),
+    fingerprint: () => workflowFingerprint(project.root, store.database),
+  });
+}
+
+export function reviewService(
+  project: ProjectIdentity,
+  store: SqliteStore,
+  quality = qualityService(project, store),
+  expectedQualityRunId?: string,
+): ReviewService {
+  const tasks = new TaskService(project, store.tasks);
+  const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
+  const tdd = tddService(project, store);
+  const checks = currentCheckService(project, store);
+  return new ReviewService({
+    project,
+    repository: store.reviews,
+    activeContext: () => approval.validateCurrent(),
+    currentApproval: (taskId) => store.approvals.currentApproval(taskId),
+    readyQuality: async (level) => {
+      const receipt = await (level === "verify" ? quality.readyVerify() : quality.readyFull());
+      if (expectedQualityRunId !== undefined && receipt.id !== expectedQualityRunId) {
+        throw new WorkflowError("STALE_REVIEW", "A newer Quality run superseded this command");
+      }
+      return receipt;
+    },
+    latestQuality: (level) => store.quality.latest(project.id, level),
+    latestPreviousQuality: (level, taskId) => store.quality.latest(project.id, level, taskId),
+    validatePreviousQuality: (run) => quality.validatePrevious(run),
+    tddEvidence: () => tdd.evidence(),
+    currentChecks: (fingerprint) => checks.ready(fingerprint),
+    refreshChecks: (signal) => checks.ensure(signal),
+    stateToken: () => environmentStateToken(store.database),
     fingerprint: () => workflowFingerprint(project.root, store.database),
   });
 }

@@ -5,6 +5,9 @@ import { filterNativeSearch, isSearchTool, scopeNativeSearch } from "./opencode-
 import { isRole, permitsTool, ROLES, RolePermissionPolicy, rolePermissions } from "./role-permission-policy.ts";
 import { IMPLEMENTATION_TOOLS } from "./workflow-sessions.ts";
 
+export const WORKFLOW_LANGUAGE =
+  "Use the user's language for natural-language messages, reports, conclusions, and reasoning. This includes prose in structured results. Preserve machine-readable fields, enum values, tool names, and error codes.";
+
 const ROLE_TEXT = {
   architect: {
     description: "Software Architect — requirements and implementation design",
@@ -67,7 +70,7 @@ const ROLE_TEXT = {
       "When both drafts are ready and material questions are resolved, explicitly call agentic_design_submit with no arguments.",
       "After REJECT, correct the concrete blocking findings and submit the changed drafts once more, subject to the Kit's attempt limit. After a second REJECT, an exception or a cancellation, present the remaining findings or error and wait for the user.",
       "After PASS, present any advisory observations to the user, including those returned with a reused result. Summarize the design and significant trade-offs. Ask the user to review the drafts and suggest /approve (or /approve --replace for revised documents).",
-      "The user decides whether the design satisfies their requirements. Do not treat advisory observations as mandatory corrections. Never approve the design yourself or start implementation. Communicate in the user's language.",
+      "The user decides whether the design satisfies their requirements. Do not treat advisory observations as mandatory corrections. Never approve the design yourself or start implementation.",
     ].join("\n"),
   },
   developer: {
@@ -86,7 +89,7 @@ const ROLE_TEXT = {
       "At a material requirements, environment, permission or technical blocker, stop and report concrete diagnostics. Do not alter approved documents or invent requirements. Do not claim unperformed checks or model prose as evidence.",
       "Report changed files, completed and incomplete TDD cycles, actual checks and remaining risks. Suggest /review only when verified mandatory TDD, current checks and FAST are ready. Do not run /review, /finalize, /accept or Approval yourself.",
       "Never commit, push, publish, deploy, write to a network service or directly modify workflow state, SQLite, evidence or receipts. Respect permissions; they are not OS sandbox isolation for processes or executable project tests.",
-      "Communicate in the user's language.",
+      "Use the conversation and supplied user context to determine the language. If they do not establish it, use the approved Spec and Plan.",
     ].join("\n"),
   },
   reviewer: {
@@ -129,7 +132,7 @@ export class OpenCodeRoles {
               agent.mode = "primary";
               agent.hidden = false;
               agent.description = ROLE_TEXT[role].description;
-              agent.system = ROLE_TEXT[role].system;
+              agent.system = `${ROLE_TEXT[role].system}\n\n${WORKFLOW_LANGUAGE}`;
               agent.permissions = rolePermissions(role);
             });
           }

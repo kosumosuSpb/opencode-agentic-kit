@@ -7,8 +7,10 @@ import {
   type QualityRepository,
   type QualityRun,
   QualityService,
+  type QualityServiceOptions,
 } from "../src/core/quality.ts";
 import type { ProcessExecution, ProcessExecutionOptions, ProcessExecutorContract } from "../src/core/tdd.ts";
+import { renderQuality } from "../src/infrastructure/workflow-output.ts";
 import { observedResult } from "../tests/fixtures/foundation-runtime/test-evidence-fixture.ts";
 
 const CONTEXT: QualityContext = {
@@ -83,7 +85,7 @@ const profile: QualityProfile = {
   assertFastEvidence() {},
 };
 
-function fixture(selectedProfile: QualityProfile = profile) {
+function fixture(selectedProfile: QualityProfile = profile, onFailed?: QualityServiceOptions["onFailed"]) {
   const repository = new MemoryQualityRepository();
   const executor = new FakeExecutor();
   let context = structuredClone(CONTEXT);
@@ -92,6 +94,7 @@ function fixture(selectedProfile: QualityProfile = profile) {
   const service = new QualityService({
     project: { id: "0123456789abcdef0123", root: "/work/project" },
     repository,
+    ...(onFailed ? { onFailed } : {}),
     profile: selectedProfile,
     executor,
     activeContext: () => structuredClone(context),
@@ -201,18 +204,57 @@ test("every failed tool or check is journaled and cannot publish a successful re
   }
 });
 
+test("exit-zero FAST probe rejection reports safe live diagnostics and preserves audit evidence", async () => {
+  const code = "INVALID_QUALITY_TOOL_OUTPUT";
+  let report = "";
+  const f = fixture(
+    {
+      ...profile,
+      assertFastEvidence() {
+        throw new WorkflowError(code, "Probe output was rejected");
+      },
+    },
+    async (run, failure) => {
+      report = renderQuality(run, "gate", failure);
+    },
+  );
+  const execute = f.executor.execute.bind(f.executor);
+  f.executor.execute = async (command, options) => {
+    const result = await execute(command, options);
+    const stdout = `token=${"z".repeat(4100)}\nFixture invalid tool version`;
+    return { ...result, stdout, outputExcerpt: stdout.slice(-4000) };
+  };
+  await assert.rejects(f.service.runFast(), { code });
+  assert.match(report, /QUALITY GATE FAST: FAILED/u);
+  assert.match(report, /python \(availability\) — FAILED \(exit 0\)/u);
+  assert.match(report, /token=\[REDACTED\]\n {2}Fixture invalid tool version/u);
+  assert.ok(!report.includes("z".repeat(10)));
+  assert.match(report, new RegExp(code, "u"));
+  const audit = f.repository.runs.at(-1);
+  assert.equal(audit?.status, "failed");
+  const record = audit?.commands[0];
+  assert.equal(record?.exitCode, 0);
+  assert.equal(record?.outputExcerpt.length, 4000);
+  assert.ok(record?.outputExcerpt.startsWith("z"));
+});
+
 test("timeout and cancellation remain failed audit runs", async () => {
   for (const [termination, code] of [
     ["timeout", "QUALITY_COMMAND_TIMEOUT"],
     ["cancelled", "QUALITY_COMMAND_CANCELLED"],
   ] as const) {
-    const f = fixture();
+    let report = "";
+    const f = fixture(profile, async (run, failure) => {
+      report = renderQuality(run, "gate", failure);
+    });
     f.executor.termination = termination;
     await assert.rejects(
       f.service.runFast(),
       (error: unknown) => error instanceof WorkflowError && error.code === code,
     );
     assert.equal(f.repository.runs.at(-1)?.status, "failed");
+    assert.ok(report.includes(`python (availability) — ${termination}`));
+    assert.ok(report.includes(code));
   }
 });
 

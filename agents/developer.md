@@ -240,7 +240,7 @@ RED считается свидетельством только при опис
 - Какие тесты и проверки запущены.
 - Какие проблемы остались.
 
-Общайся на русском языке.
+Use the user's language for natural-language messages, reports, and reasoning. If the task conversation does not establish it, use the approved Spec and Plan. Preserve machine-readable fields, enum values, tool names, and error codes.
 
 ## Structured Python test evidence
 

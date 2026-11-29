@@ -228,47 +228,78 @@ boundary between deterministic Core guarantees and Developer methodology.
 
 ## Native command feedback and Review evidence (v0.9)
 
-OpenCode 2.4.1 runs native slash handlers to completion. A command response
-does not stream intermediate text. The legacy companion listened for
-`session.inbox.enqueued` and showed result toasts. Its Review model also ran
-in the active session after the gate. Native v0.9 keeps the Reviewer and
-Design Validator independent and publishes deterministic progress from the
-actual execution steps.
+OpenCode 2.4.2 sends Kit progress and reports to the original session history
+using `session.synthetic` with `resume: false`. The synthetic notice
+description carries progress text. The model-facing text is empty, and Kit
+filters progress from model context, compaction, and generation hooks.
+Command errors still propagate to OpenCode. The native client may display
+its own notification alongside the diagnostic report.
 
-The bundled TUI entry (`./tui`) displays command output in a scrollable region
-above the original session's composer. It reads Kit notices from OpenCode's
-session inbox and message history. A notice is visible while its operation is
-still running and remains available after promotion to session history. Scroll
-within the region to revisit earlier output. The Kit uses the native session's
-storage and does not use progress toasts.
+The Kit publishes automatic workflow hints after the native execution settles.
+The [OpenCode 2.4.2 runner](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/session/runner/llm.ts)
+checks the inbox after `experimental.idle` and continues the active model loop
+if the hook admitted input. The [synthetic API](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/session/synthetic.ts)
+uses `resume: false` to skip waking an execution. Review reports and progress
+share the muted notice style in the [native TUI](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/tui/src/routes/session/index.tsx).
+The synthetic API has no presentation severity or style field.
 
-OpenCode 2.4.1 exposes no plugin API for appending a display-only history row.
-The Kit uses synthetic notices with `resume: false`; the notices do not wake an
-idle session directly. For intermediate output, the notice description carries
-the display text and the model-facing text is empty. Kit filters these notices
-from SDK model request hooks. OpenCode may still promote the empty entries and
-schedule a provider step when the session is already running. Final reports
-retain the existing synthetic result behavior. Conversation history, agent
-selection, and the transcript of the independent Reviewer and Design Validator
-remain owned by OpenCode.
+Gate reports omit successful tool availability probes and show structured test
+counts and verified metrics where available. Failed subprocesses show bounded,
+redacted excerpts. Review groups TDD runs by cycle and retains every criterion
+assessment and finding. The Reviewer and Design Validator run independently of
+the original session. New Design Validation, VERIFY Review, and FULL Review
+results report the provider, model, and effort variant confirmed by the
+independent transcript. A reused Design Validation PASS starts no new session.
+Workflow roles use the user's language for prose, including prose in structured
+results. Independent roles use the task context and Spec and Plan available to
+them. CLI labels and machine-readable fields retain their existing spelling.
+`/task status` shows the active task and its next action.
+Use `/task list` or `/task list --all` for the task inventory. Displayed
+timestamps use UTC at second precision.
 
-The OpenCode 2.4.1 command invocation exposes no cancellation signal. Kit
-observes the host's session-interrupted event. In an idle session with FAST
-blocked on a local FIFO, `session.interrupt` returned
-`{"interrupted":false}` and the command stayed active until the subprocess was
-released. An interrupt during an active host execution still cancels the Kit
-subprocess. In-process duplicate Review commands are rejected during gate
-preparation, and SQLite reservations still guard Reviewer ownership.
+### Cancellation
 
-Approval, replacement, acceptance, and environment preparation require an
-OpenCode permission reply. Approval binds the reply to the active task, both
-prepared drafts, and the previous revision. Environment preparation shows the
-plan before asking. Kit does not persist an always-allow rule for these actions.
-The SDK command payload is the same for TUI and API callers. OpenCode's
-`--auto` and TUI `autoaccept` mode can answer permission requests without human
-input. Keep the client in prompt mode when running workflow actions that require
-human confirmation. A trusted client with session permission access can also
-reply via OpenCode's API.
+The 2.4.2 Promise adapter makes `ToolContext.signal` cooperative. Reading it
+opts a tool into receiving an abort signal when the user stops that tool.
+The adapter forwards the result if the tool settles within the host's stop
+window. The native slash handler receives only `sessionID`, `prompt`, and
+`delivery`. Its adapter does not forward an abort signal, and the command
+dispatcher runs outside the session execution tracked by `session.interrupt`.
+A local 2.4.2 run with FAST paused in a subprocess returned
+`{"interrupted":false}` from `session.interrupt`. FAST remained active until
+the subprocess was released. Kit's execution interruption subscription
+still handles cancellation during an active model turn. [Command invocation](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/promise/command.ts#L7-L17), [Promise adapter](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/plugin/src/promise/adapter.ts), [slash dispatch](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/session/command.ts), [session execution](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/session/execution.ts).
+
+A future host change can give each native command a signal tied to a
+session-scoped command lifetime that `session.interrupt` can target while
+idle. Alternatively, OpenCode can expose an interrupt-request event that also
+fires while idle. After the host change, pass that cancellation through the
+existing subprocess and Reviewer paths. Verify idle and active interruption,
+process-tree cleanup, receipt settlement, and retry in the native integration
+suite before removing the existing subscription.
+
+### Confirmation
+
+The TUI and API dispatch the same `session.command` request. The plugin sees
+no trusted caller origin. Registration does not add a model tool, but software
+with access to the command API can invoke it, including an agent operating
+through a permitted external client. Reviewer and Design Validator sessions
+have explicit command guards. These do not establish human origin for other
+sessions. [TUI dispatch](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/tui/src/component/prompt/index.tsx), [server command handler](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/server/src/handlers/session.ts).
+
+Kit requests a permission reply for approval, replacement, acceptance, and
+environment preparation. Approval binds the reply to the active task,
+prepared drafts, and prior revision. Environment preparation shows the exact
+command arguments in the permission prompt and publishes a full inspection
+after the attempt completes successfully. Kit uses `save: []` and requires a
+prompt for source-less requests even with a normal allow rule. An authorized
+API client can reply, and the TUI's `autoaccept` mode (including `--auto`)
+can reply with `once`. Use prompt mode for human confirmation. [Permission evaluation](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/core/src/permission.ts), [reply handler](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/server/src/handlers/permission.ts), [TUI automatic replies](https://github.com/anomalyco/opencode/blob/v2.4.2/packages/tui/src/routes/session/index.tsx).
+
+Retain the explicit permission step for `/approve`, `/approve --replace`, and
+`/accept` until OpenCode provides trusted interactive origin or a dedicated
+confirmation channel bound to the prepared action and unavailable to
+automated callers.
 
 The approved machine plan requires FAST, VERIFY and FULL in order. The
 existing Review entry points require passing current VERIFY or FULL,

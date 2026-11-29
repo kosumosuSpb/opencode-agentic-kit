@@ -76,9 +76,9 @@ test("workflow hint never treats a current rejected or pending Review as complet
   assert.match(implementationHint({ ...state, tdd: "incomplete" }), /missing approved TDD/);
   assert.match(implementationHint({ ...state, fast: "stale" }), /run FAST/);
   assert.match(implementationHint({ ...state, currentChecks: "stale" }), /refresh approved current checks/);
-  assert.match(implementationHint({ ...state, review: "rejected" }), /resolve.*Review/);
-  assert.match(implementationHint({ ...state, review: "exception" }), /resolve.*Review/);
-  assert.match(implementationHint({ ...state, review: "pending" }), /Wait.*Reviewer/);
+  assert.match(implementationHint({ ...state, review: { status: "rejected", level: "verify" } }), /resolve.*Review/);
+  assert.match(implementationHint({ ...state, review: { status: "exception", level: "verify" } }), /retry \/review/);
+  assert.match(implementationHint({ ...state, review: { status: "pending", level: "verify" } }), /Wait.*Reviewer/);
 });
 
 test("process excerpts redact inherited secret values even without a label", async () => {
@@ -104,6 +104,7 @@ test("continuation keeps current-revision Review findings and identifies a curre
   const { implementationReviews, implementationHint } = await import("../src/infrastructure/implementation-state.ts");
   const record = {
     id: "rejected",
+    level: "verify" as const,
     approvalRevisionId: "revision",
     fingerprint: "current",
     status: "rejected" as const,
@@ -125,16 +126,47 @@ test("continuation keeps current-revision Review findings and identifies a curre
     "revision",
     "current",
   );
-  assert.equal(context.current, "rejected");
+  assert.equal(context.candidates[0]?.status, "rejected");
   assert.deepEqual(
     context.reviews.map((item) => item.id),
     ["rejected", "stale"],
   );
-  assert.equal(context.reviews[1]?.current, false);
+  assert.deepEqual(
+    context.candidates.map(({ id }) => id),
+    ["rejected"],
+  );
   assert.equal(context.reviews[0]?.findings?.[0]?.description, "AC1 boundary is missing");
   assert.match(
-    implementationHint({ tdd: "current", fast: "current", currentChecks: "current", review: context.current }),
+    implementationHint({ tdd: "current", fast: "current", currentChecks: "current", review: context.candidates[0] }),
     /resolve.*Review/,
   );
-  assert.equal(implementationReviews([], "revision", "current").current, undefined);
+  assert.deepEqual(implementationReviews([], "revision", "current").candidates, []);
+});
+
+test("Review recommendations use the current revision and fingerprint at either level", async () => {
+  const { implementationReviews, implementationHint } = await import("../src/infrastructure/implementation-state.ts");
+  const implementation = { tdd: "current", currentChecks: "current", fast: "current" };
+  for (const level of ["verify", "full"] as const) {
+    const record = {
+      id: level,
+      approvalRevisionId: "current-revision",
+      fingerprint: "current-tree",
+      level,
+      status: "passed" as const,
+      startedAt: "2026-11-28T00:00:00Z",
+      result: null,
+    };
+    for (const [revision, fingerprint] of [
+      ["current-revision", "changed-tree"],
+      ["replaced-revision", "current-tree"],
+    ] as const) {
+      const { candidates } = implementationReviews([record], revision, fingerprint);
+      assert.deepEqual(candidates, []);
+      assert.match(implementationHint({ ...implementation, review: candidates[0] }), /use \/review/);
+    }
+    assert.match(
+      implementationHint({ ...implementation, review: record }),
+      level === "verify" ? /use \/finalize/ : /use \/accept/,
+    );
+  }
 });

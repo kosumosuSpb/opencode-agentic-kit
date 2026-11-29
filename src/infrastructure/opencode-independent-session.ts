@@ -8,7 +8,7 @@ type Message = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number]
 type Assistant = Extract<Message, { type: "assistant" }>;
 type SubmissionIdentity = Pick<Submission<unknown>, "messageId" | "callId">;
 
-type ModelIdentity = { providerID: string; id: string; variant?: string | undefined };
+export type ModelIdentity = { providerID: string; id: string; variant?: string | undefined };
 
 export function sameSessionModel(actual: ModelIdentity | undefined, expected: ModelIdentity | undefined): boolean {
   if (!actual || !expected) return false;
@@ -63,7 +63,7 @@ export async function verifyIndependentTranscript(
   expected: { promptId: string | undefined; agent: string; model: Session["model"]; tool: string; label: string },
   submission: SubmissionIdentity,
   fail: (message: string) => never,
-): Promise<void> {
+): Promise<ModelIdentity> {
   const { promptId, agent, model, tool, label } = expected;
   const messages = await ctx.session.context({ sessionID: id });
   const users = messages.filter((message) => message.type === "user");
@@ -72,7 +72,7 @@ export async function verifyIndependentTranscript(
   if (
     users.length !== 1 ||
     !users.some(({ id }) => id === promptId) ||
-    !last ||
+    !last?.model ||
     last.finish !== "stop" ||
     last.error ||
     !last.time.completed ||
@@ -83,6 +83,7 @@ export async function verifyIndependentTranscript(
   if (!transcriptConfirmsSubmission(assistant, tool, submission)) {
     fail(`${label} transcript does not confirm the trusted submission`);
   }
+  return last.model;
 }
 
 function transcriptConfirmsSubmission(assistant: Assistant[], tool: string, submission: SubmissionIdentity): boolean {
