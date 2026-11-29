@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Plugin } from "@opencode/plugin";
-import { currentCheckResult } from "../core/current-checks.ts";
 import { WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
+import type { QualityRun } from "../core/quality.ts";
 import type { ReviewContext } from "../core/review.ts";
+import type { ProcessExecution, TddOperation } from "../core/tdd.ts";
+import type { TestEvidence } from "../core/test-evidence.ts";
 import {
   type ModelIdentity,
   sameSessionModel,
@@ -23,6 +25,7 @@ import {
   ReviewSessions,
 } from "./review-session.ts";
 import { ReviewSource } from "./review-source.ts";
+import { boundedProcessExcerpt, knownCredentialRedactor, sanitizeDiagnostic } from "./workflow-output.ts";
 
 type Session = Awaited<ReturnType<Plugin.Context["session"]["get"]>>;
 type Agent = Awaited<ReturnType<Plugin.Context["agent"]["get"]>>["data"];
@@ -73,16 +76,81 @@ function fail(message: string): never {
   throw new WorkflowError("REVIEW_RUNTIME", message);
 }
 
+function reviewException<T extends { type: string; message: string }>(exception: T): T {
+  return { ...exception, type: sanitizeDiagnostic(exception.type), message: sanitizeDiagnostic(exception.message) };
+}
+
+function reviewTestEvidence(evidence: TestEvidence): TestEvidence {
+  const { report } = evidence;
+  // Pytest can embed parameter values in node IDs. Preserve the rest of each ID verbatim.
+  const redactTestId = knownCredentialRedactor();
+  return {
+    ...evidence,
+    report: {
+      ...report,
+      collected: report.collected.map((test) => ({ ...test, id: redactTestId(test.id) })),
+      errors: report.errors.map((error) => reviewException(error)),
+      tests: report.tests.map((test) => ({
+        ...test,
+        id: redactTestId(test.id),
+        events: test.events.map((event) => ({
+          ...event,
+          exception: event.exception && reviewException(event.exception),
+          // unittest includes rendered parameter values in subtest IDs.
+          subtestId: event.subtestId === null ? null : sanitizeDiagnostic(event.subtestId),
+        })),
+      })),
+    },
+  };
+}
+
+type ReviewExecution = Omit<ProcessExecution, "stdout" | "stderr"> &
+  Partial<Pick<ProcessExecution, "stdout" | "stderr">>;
+
+function reviewExecution<T extends ReviewExecution>(result: T) {
+  const { stdout: _stdout, stderr: _stderr, testEvidence, testEvidenceFailure, ...proof } = result;
+  return {
+    ...proof,
+    outputExcerpt: boundedProcessExcerpt(result),
+    ...(testEvidence === undefined ? {} : { testEvidence: reviewTestEvidence(testEvidence) }),
+    ...(testEvidenceFailure === undefined ? {} : { testEvidenceFailure: sanitizeDiagnostic(testEvidenceFailure) }),
+  };
+}
+
+function reviewOperation(operation: TddOperation): TddOperation {
+  const { result, failure } = operation;
+  return {
+    ...operation,
+    ...(result === undefined ? {} : { result: { ...reviewExecution(result), stdout: "", stderr: "" } }),
+    ...(failure === undefined ? {} : { failure: sanitizeDiagnostic(failure) }),
+  };
+}
+
+function reviewQuality(receipt: QualityRun): QualityRun {
+  const { commands, failure, mutation, wheel } = receipt;
+  return {
+    ...receipt,
+    commands: commands.map(reviewExecution),
+    ...(failure === undefined ? {} : { failure: sanitizeDiagnostic(failure) }),
+    mutation: mutation?.status === "failed" ? { ...mutation, reason: sanitizeDiagnostic(mutation.reason) } : mutation,
+    wheel: { ...wheel, reason: sanitizeDiagnostic(wheel.reason) },
+  };
+}
+
+function reviewEvidence(context: ReviewContext): ReviewContext {
+  // The prompt displays diagnostics alongside provenance from the original proofs.
+  return {
+    ...context,
+    quality: reviewQuality(context.quality),
+    tdd: {
+      completed: context.tdd.completed.map(reviewOperation),
+      audit: context.tdd.audit.map(reviewOperation),
+    },
+    currentChecks: context.currentChecks.map((check) => ({ ...check, result: reviewExecution(check.result) })),
+  };
+}
+
 function reviewPrompt(context: ReviewContext): string {
-  const tdd = { ...context.tdd };
-  // Full process logs are not necessary to prove which commands ran; retain structured evidence and excerpts.
-  for (const key of ["completed", "audit"] as const) {
-    tdd[key] = tdd[key].map((operation) => {
-      if (!operation.result) return operation;
-      return { ...operation, result: { ...operation.result, stdout: "", stderr: "" } };
-    });
-  }
-  const currentChecks = context.currentChecks.map((check) => ({ ...check, result: currentCheckResult(check.result) }));
   return [
     "Perform an independent read-only review of the current project against the approved Spec and Plan.",
     "Use agentic_review_files and agentic_review_read to inspect implementation and tests. Do not modify anything.",
@@ -94,7 +162,7 @@ function reviewPrompt(context: ReviewContext): string {
     "Assess every approved acceptance criterion with concrete evidence; reject unresolved criteria or blocking findings.",
     "Major and process findings block PASS; minor findings may be nonblocking. Use exception if unable to complete.",
     "Submit exactly one structured result using agentic_review_submit, then finish. Plain text is not a verdict.",
-    JSON.stringify({ ...context, tdd, currentChecks }),
+    JSON.stringify(reviewEvidence(context)),
   ].join("\n\n");
 }
 

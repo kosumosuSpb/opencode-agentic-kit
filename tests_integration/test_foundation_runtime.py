@@ -3175,6 +3175,108 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertNotIn(marker, json.dumps(model.requests))
             self.assertNotIn(marker, history)
 
+    def test_reviewer_process_evidence_is_redacted_in_provider_and_history(self) -> None:
+        canary = "fixture-local-FRA01-secret"
+        crapper, dryer, _ = prepared_quality_tools(self.base)
+        model = ReviewModelServer()
+        self.addCleanup(model.close)
+        production = OpenCodeServer(
+            self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9",
+            extra_config=model.config(),
+            extra_environment={
+                "AGENTIC_TEST_MODEL_KEY": "fixture-local-model-key",
+                "AGENTIC_FRA01_TOKEN": canary,
+                "PATH": "/usr/bin:/bin",
+                "AGENTIC_CRAPPER_EXECUTABLE": str(crapper),
+                "AGENTIC_DRYER_EXECUTABLE": str(dryer),
+            },
+        )
+        self.addCleanup(production.close)
+        session_id = production.request(
+            "session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}),
+        )["data"]["id"]
+
+        def command(name, text=""):
+            return production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": name, "text": text}), timeout=60,
+            )
+
+        command("task", "new projection")
+        self.write_drafts("projection", "# Projection spec", "# Native plan projection")
+        state = production.state_home / "opencode-agentic-kit" / "v0.9"
+        self.server.rpc("seedDesignPass", self.request(stateRoot=str(state)))
+        production.confirm_approval(session_id)
+        prepared = os.environ.get("AGENTIC_EVIDENCE_PYTHON", str(ROOT / ".venv-dev/bin/python"))
+        subprocess.run([prepared, "-m", "venv", "--without-pip", str(self.project / ".venv")], check=True)
+        python = self.project / ".venv/bin/python"
+        site = subprocess.check_output([str(python), "-c", "import site; print(site.getsitepackages()[0])"], text=True).strip()
+        prepared_site = subprocess.check_output([prepared, "-c", "import site; print(site.getsitepackages()[0])"], text=True).strip()
+        Path(site, "development-tools.pth").write_text(prepared_site + "\n")
+        (self.project / "pytest.ini").write_text("[pytest]\naddopts = -s\n")
+        for module in ("ruff", "mypy"):
+            (self.project / f"{module}.py").write_text(
+                f"import os, sys\n"
+                f"if '--version' in sys.argv: print('{module} 1.0.0')\n"
+                "else: print('journal:', os.environ['AGENTIC_FRA01_TOKEN'])\n",
+            )
+        source = self.project / "quality_sample.py"
+        source.write_text("VALUE = 0\n")
+        tests = self.project / "tests"
+        tests.mkdir()
+        (tests / "test_feature.py").write_text(
+            "import os, quality_sample\n"
+            "import pytest\n"
+            "def test_behavior():\n"
+            "    diagnostic = os.environ['AGENTIC_FRA01_TOKEN']\n"
+            "    print('check:', diagnostic)\n"
+            "    assert quality_sample.VALUE == 1, 'Missing behavior ' + diagnostic\n"
+            "\n@pytest.mark.parametrize('value', [os.environ['AGENTIC_FRA01_TOKEN'], 'token=fixture-label'])\n"
+            "def test_config(value):\n"
+            "    assert value\n",
+            encoding="utf-8",
+        )
+        for stage in ("red", "green", "refactor"):
+            if stage == "green":
+                source.write_text("VALUE = 1\n")
+            for scope in ("feature", "regression"):
+                command("tdd", f"--cycle native-command --stage {stage} --scope {scope} -- python -m pytest tests/test_feature.py")
+        source.write_text("VALUE = 1  # refresh current proof\n")
+        command("gate", "fast")
+        path = database_path(state, self.project)
+        with sqlite_connection(path) as database:
+            before = database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall()
+            raw_report = json.loads(database.execute(
+                "SELECT test_evidence_json FROM tdd_operations ORDER BY sequence LIMIT 1"
+            ).fetchone()[0])["report"]
+        id_prefix = "tests/test_feature.py::test_config"
+        raw_id = f"{id_prefix}[{canary}]"
+        for entries in (raw_report["collected"], raw_report["tests"]):
+            self.assertTrue(any(item["id"] == raw_id for item in entries), "pytest must generate the raw credential ID")
+        command("review")
+        with sqlite_connection(path) as database:
+            self.assertEqual(database.execute("SELECT * FROM tdd_operations ORDER BY sequence").fetchall(), before)
+            review_id, status = database.execute("SELECT session_id, status FROM review_runs").fetchone()
+            receipt = database.execute("SELECT commands_json FROM quality_runs WHERE level = 'verify'").fetchone()[0]
+            check = database.execute("SELECT document FROM current_checks").fetchone()[0]
+        self.assertEqual(status, "passed")
+        self.assertTrue(canary in receipt and canary in check, "durable diagnostics must retain the fixture credential")
+        history = production.request("session.context", "--param", f"sessionID={review_id}")
+        self.assertTrue(model.review_requests)
+        for surface, data in (("provider", model.review_requests), ("history", history)):
+            with self.subTest(surface=surface):
+                serialized = json.dumps(data)
+                self.assertFalse(canary in serialized, f"fixture credential reached Reviewer {surface}")
+                self.assertIn("journal: [REDACTED]", serialized)
+                self.assertIn("check: [REDACTED]", serialized)
+                self.assertIn("Missing behavior [REDACTED]", serialized)
+                self.assertIn(f"{id_prefix}[[REDACTED]]", serialized)
+                self.assertIn(f"{id_prefix}[token=fixture-label]", serialized)
+                self.assertIn("tests/test_feature.py::test_behavior", serialized)
+        with self.assertRaises(subprocess.CalledProcessError) as blocked:
+            command("accept")
+        self.assertTrue("REVIEW_NOT_PASSED" in blocked.exception.stderr, "Acceptance must require a passed FULL Review")
+
     def test_task_isolation_errors_context_and_real_command_sequence(self) -> None:
         version = subprocess.run(
             [str(OPENCODE), "--version"], capture_output=True, text=True, check=True

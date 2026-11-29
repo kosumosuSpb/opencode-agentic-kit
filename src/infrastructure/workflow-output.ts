@@ -3,7 +3,7 @@ import { describeError, WorkflowError } from "../core/errors.ts";
 import type { QualityFailureReport, QualityRun } from "../core/quality.ts";
 import type { ReviewContext, ReviewRecord } from "../core/review.ts";
 import type { ReviewFinding } from "../core/review-result.ts";
-import type { TddEvidenceView } from "../core/tdd.ts";
+import type { ProcessExecution, TddEvidenceView } from "../core/tdd.ts";
 import type { TestEvidence } from "../core/test-evidence.ts";
 import type { ModelIdentity } from "./opencode-independent-session.ts";
 
@@ -24,30 +24,32 @@ function plainDiagnostic(text: string): string {
   );
 }
 
-function redactEnvironment(text: string): string {
+export function knownCredentialRedactor(): (text: string) => string {
   const values = Object.entries(process.env)
     .filter(([name, value]) => value && secretEnvironmentName.test(name))
     .map(([, value]) => plainDiagnostic(value ?? ""))
     .filter(Boolean);
-  if (values.length === 0) return text;
+  if (values.length === 0) return (text) => text;
   // Include existing markers so a shorter secret inside one cannot expand it.
   values.push(redacted);
   values.sort((a, b) => b.length - a.length);
   // A lookahead finds overlaps even when the next secret starts inside a previous match.
   const pattern = new RegExp(`(?=(${values.map((value) => RegExp.escape(value)).join("|")}))`, "gu");
-  let result = "";
-  let end = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index;
-    const length = match[1]?.length ?? 0;
-    if (start >= end) result += text.slice(end, start) + redacted;
-    end = Math.max(end, start + length);
-  }
-  return result + text.slice(end);
+  return (text) => {
+    let result = "";
+    let end = 0;
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index;
+      const length = match[1]?.length ?? 0;
+      if (start >= end) result += text.slice(end, start) + redacted;
+      end = Math.max(end, start + length);
+    }
+    return result + text.slice(end);
+  };
 }
 
 export function sanitizeDiagnostic(text: string): string {
-  return redactEnvironment(plainDiagnostic(text))
+  return knownCredentialRedactor()(plainDiagnostic(text))
     .replace(secretField, (_match, label: string, _labelQuote: string, value: string) => {
       const quote = value[0];
       return quote === '"' || quote === "'" ? `${label}${quote}${redacted}${quote}` : label + redacted;
@@ -58,6 +60,14 @@ export function sanitizeDiagnostic(text: string): string {
 
 export function boundedDiagnostic(text: string): string {
   return sanitizeDiagnostic(text).slice(-diagnosticLimit);
+}
+
+export function boundedProcessExcerpt({
+  outputExcerpt,
+  stdout = "",
+  stderr = "",
+}: Pick<ProcessExecution, "outputExcerpt"> & Partial<Pick<ProcessExecution, "stdout" | "stderr">>): string {
+  return boundedDiagnostic(stdout + stderr || outputExcerpt);
 }
 
 export function diagnosticError(error: unknown): string {

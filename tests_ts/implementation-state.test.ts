@@ -93,7 +93,16 @@ test("process excerpts redact inherited secret values even without a label", asy
       outputSha256: "hash",
       outputExcerpt: "plain output: fixture-only-secret-value",
     });
-    assert.ok(!result.outputExcerpt.includes("fixture-only-secret-value"));
+    assert.equal(result.outputExcerpt, "plain output: [REDACTED]");
+    const stdout = `private head: fixture-only-secret-value${"x".repeat(3990)}`;
+    const fullOutput = {
+      exitCode: 1,
+      termination: "exit",
+      outputSha256: "hash",
+      stdout,
+      outputExcerpt: stdout.slice(-4000),
+    };
+    assert.equal(boundedExecution(fullOutput).outputExcerpt, `[REDACTED]${"x".repeat(3990)}`);
   } finally {
     if (previous === undefined) delete process.env[key];
     else process.env[key] = previous;

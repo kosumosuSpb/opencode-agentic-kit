@@ -9,7 +9,7 @@ import { environmentRevision, workflowFingerprint } from "./environment-state.ts
 import { ProcessExecutor } from "./process-executor.ts";
 import { type EnvironmentInspection, PythonEnvironment } from "./python-environment.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
-import { boundedDiagnostic, diagnosticError } from "./workflow-output.ts";
+import { boundedDiagnostic, boundedProcessExcerpt, diagnosticError } from "./workflow-output.ts";
 import { currentCheckService, pythonProfile, qualityService, reviewService, tddService } from "./workflow-services.ts";
 
 export function implementationProgress(plan: Pick<TddPlanContract, "cycles" | "criteria">, history: TddEvidenceView) {
@@ -181,13 +181,15 @@ export function boundedExecution(result: {
   termination: string;
   outputSha256: string;
   outputExcerpt: string;
+  stdout?: string;
+  stderr?: string;
   testEvidenceFailure?: string;
 }) {
   return {
     exitCode: result.exitCode,
     termination: result.termination,
     outputSha256: result.outputSha256,
-    outputExcerpt: boundedDiagnostic(result.outputExcerpt),
+    outputExcerpt: boundedProcessExcerpt(result),
     testEvidenceFailure: result.testEvidenceFailure && boundedDiagnostic(result.testEvidenceFailure),
   };
 }
