@@ -1,4 +1,4 @@
-# OpenCode Agentic Kit v0.9.0
+# OpenCode Agentic Kit v0.9.0 (Beta)
 
 OpenCode Agentic Kit — нативный плагин для OpenCode 2.4.2, который помогает вести разработку Python-проекта от требований до приёмки. Работайте из корня рабочего дерева Git.
 
@@ -31,7 +31,7 @@ OpenCode Agentic Kit — нативный плагин для OpenCode 2.4.2, к
 
 ## Установка и обновление
 
-После публикации тега `v0.9.0` установите плагин в глобальную конфигурацию OpenCode.
+Для установки версии `v0.9.0` добавьте плагин в глобальную конфигурацию OpenCode.
 
 ```sh
 opencode plugin add 'github:kosumosuSpb/opencode-agentic-kit#v0.9.0'

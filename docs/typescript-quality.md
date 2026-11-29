@@ -85,7 +85,7 @@ cycles, forbidden imports, confirmed unused production symbols, or type
 errors. Duplication and the initial mutation scope already meet their targets.
 For metrics with known debt, the gate checks the reviewed baseline instead.
 
-The starting coverage floor is 2,650/2,920 lines (90.75%), 2,104/2,626 branches
+The original calibration coverage floor is 2,650/2,920 lines (90.75%), 2,104/2,626 branches
 (80.12%), and 479/492 functions (97.35%). Two calibration runs differed by
 one line and one branch in the competing approval integration scenario.
 The baseline records the lower observed counts and compares exact ratios
@@ -94,6 +94,34 @@ without a tolerance. Other starting measurements are 2.27% duplication,
 (maximum 79.90), 35 production modules and 187 dependency edges, one type-only
 cycle, three violations of the core-to-infrastructure rule, 17 Knip
 candidates, and 59/65 killed mutants (90.77%).
+
+### v0.9.0 release measurements
+
+The final strict FULL gate passed against the reviewed release baseline.
+
+| Metric | Result |
+| --- | ---: |
+| Production modules | 64 |
+| Dependency edges | 418 |
+| Line coverage | 94.02% |
+| Branch coverage | 85.96% |
+| Function coverage | 99.20% |
+| Duplicated lines | 0.72% |
+| Duplication clones | 9 |
+| Cognitive complexity violations | 14 |
+| Maximum cognitive complexity | 63 |
+| CRAP violations | 60 |
+| Maximum CRAP | 60.51 |
+| Dependency findings | 4 |
+| Knip findings | 14 |
+| Mutation score (limited scope) | 90.77% |
+| Strict FULL execution time | 294.50 s |
+
+The release baseline records existing quality debt without relaxing
+the long-term targets. A strict FULL pass does not imply that all
+long-term quality targets have been reached.
+
+See [technical debt](technical-debt.md) for post-release priorities.
 
 Every invocation creates a separate directory under
 `target/typescript-quality/run-*`. It holds command output, discovered
