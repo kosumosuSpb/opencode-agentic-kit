@@ -1,7 +1,7 @@
 # Native roles (v0.9)
 
 Agentic Kit registers `architect`, `developer` and `reviewer` as primary agents
-through the OpenCode 2.4.1 agent editor. No installer or copied agent Markdown
+through the OpenCode 2.4.2 agent editor. No installer or copied agent Markdown
 files are needed. The native agent configuration remains the source of model
 selection; Kit does not hardcode a provider or model.
 
@@ -62,59 +62,32 @@ with its own checklist and submission-only permissions. Its history starts
 with the current draft snapshots and available requirements context. Kit
 enforces its system instructions, permissions and structured submission.
 
-By default, Validator inherits the Developer model and variant. For example,
-merge this fragment into the configuration above and keep your existing Kit
-plugin entry without the `agentic-design-validator` option. Both roles then
-use GPT-6.2 Sol with the `low` variant.
+By default, Validator inherits the Developer model and variant. To choose
+another model, set `agentic-design-validator` under `plugins[].options` on the
+existing Kit entry. The native `provider/model#variant` syntax can also set its
+effort variant. Preserve the package reference and other plugin options.
 
 ```json
 {
-  "agents": {
-    "developer": { "model": "opencode/gpt-6.2-sol#low" }
-  }
-}
-```
-
-Set `agentic-design-validator` in the Kit entry's `plugins[].options` to
-select a model that supports the restricted validation session independently
-of the model used for development. Replace your existing Kit plugin entry
-with the object form below, using the same package or local path and keeping
-any other plugin entries and options. The native `provider/model#variant`
-syntax keeps the Validator variant independent too.
-
-```json
-{
-  "agents": {
-    "developer": { "model": "opencode/deepseek-v4.1-flash-free" }
-  },
   "plugins": [
     {
-      "package": "/absolute/path/to/opencode-agentic-kit",
+      "package": "github:kosumosuSpb/opencode-agentic-kit#v0.9.0",
       "options": {
-        "agentic-design-validator": "opencode/gpt-6.2-sol#low"
+        "agentic-design-validator": "provider/validator-model#variant"
       }
     }
   ]
 }
 ```
 
-Check the model IDs and variants available to your connected providers in
-`/models` and restart OpenCode after editing the configuration. The second
-example explicitly opts into a paid Validator model. There is no automatic
-fallback. A malformed model option or a failure with the selected model is
-reported during validation. Reserve the `agents.agentic-design-validator`
-entry for Kit's internal registration. OpenCode 2.4.1 applies native agent
-overrides after plugin registration, so the model-only plugin option keeps
-Validator's instructions, permissions and visibility under Kit's control.
+Use `/models` to check available IDs and variants and restart after changing
+configuration. Validator has no automatic model fallback if the selected
+model fails. Reserve `agents.agentic-design-validator` for Kit's internal
+registration. Some providers reject requests from agents with restricted
+permissions. Choose another configured model if that occurs.
+[Upstream restricted-agent issue](https://github.com/anomalyco/opencode/issues/59387#issuecomment-7226058156)
 
-OpenCode Zen has rejected requests using DeepSeek V4.1 Flash Free from
-agents with restricted permissions. This has also been reproduced with the
-built-in `build` agent under deny-all permissions. If you encounter the issue,
-explicitly configure a different Validator model or provider. See the
-[upstream report](https://github.com/anomalyco/opencode/issues/59387#issuecomment-7226058156)
-and the [related OpenCode issue](https://github.com/anomalyco/opencode/issues/49723).
-
-### Architect draft tools on OpenCode 2.4.1
+## Architect draft tools on OpenCode 2.4.2
 
 The selected model determines whether OpenCode offers native `patch` or
 `write` and `edit`. Architect can add and update both bound drafts in a single
@@ -123,7 +96,7 @@ the two drafts in the current Design binding. Existing drafts must be regular,
 single-link files. File deletion, moves, home and machine paths, and targets
 outside the two drafts are denied.
 
-OpenCode 2.4.1 reads the update or deletion source to prepare the diff before
+OpenCode 2.4.2 reads the update or deletion source to prepare the diff before
 it checks `edit` permissions. Kit uses the same native patch parser to check
 all targets in `execute.before`. A denied hunk rejects the entire call before
 native patch starts. The native `edit` permission check still covers every
@@ -142,7 +115,7 @@ REJECT when a draft has changed. Existing identical Approvals are idempotent.
 
 Architect and Developer can use native `read` on individual regular project
 files and native `glob` and `grep` within the worktree. Directory reads are
-disabled. On SDK 2.4.1, Kit checks the search scope in `execute.before` and
+disabled. On SDK 2.4.2, Kit checks the search scope in `execute.before` and
 rebuilds the model-facing result in `execute.after` from structured matches
 with verified worktree paths. It discards native rendered text and metadata
 and replaces raw search errors with a bounded message. A search can return

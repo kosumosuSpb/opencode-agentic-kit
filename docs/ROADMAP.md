@@ -1,87 +1,19 @@
-# Roadmap OpenCode Agentic Kit
+# Agentic Kit roadmap
 
-Направления предварительные и отражают решения после разработки v0.8.2. Порядок и
-состав задач могут меняться по результатам использования Kit в реальных проектах.
+## v0.9.0
 
-## v0.8.2 — исправления существующего workflow
+The release ships the native TypeScript workflow for OpenCode 2.4.2. It includes
+environment inspection and human-confirmed preparation, explicit role models,
+independent design validation, task navigation, structured TDD, Python Quality
+Gates, independent review and acceptance. OpenCode manages distribution.
+[Installation](distribution.md) · [Workflow](workflow.md)
 
-Исправлены ротация TDD evidence при `/approve replace`, продолжение работы после
-устаревания receipts, формат идентификаторов AC, а также ограниченные permissions
-Developer для `git diff` и Runner `check`. Дополнительно усилены границы ролей
-и безопасность разрешённых Git-команд; примеры в fenced code blocks исключены
-из проверки AC ID.
+## Follow-up work
 
-## v0.9.0 — подготовка среды и удобство workflow
+- Improve independent workflow result presentation when the host supplies an
+  appropriate native display API.
+- Assess evidence coverage for ignored imports separately. WF-03C.2 is outside
+  the current scope; the staging experiments and worklogs remain historical.
+- Use experience across independent projects to stabilize the v1.0 interface.
 
-### Environment Setup — inspect и prepare
-
-Разделить диагностику и подготовку окружения: `inspect` только сообщает о состоянии
-Python, virtual environment, тестового toolchain и зависимостей; `prepare` предлагает
-понятные действия по согласованию с пользователем. Не устанавливать зависимости
-незаметно и не изменять окружение лишь ради диагностики.
-
-### Нативные роли и пользовательский workflow
-
-Завершить перенос Architect, Developer, Reviewer и команд `/design`, `/implement`
-на нативный Plugin API. Регистрировать роли через `AgentEditor.update` (upsert,
-см. [development.md](development.md#native-opencode-241-регистрация-агентов)).
-Перед первым запуском каждой роли требовать явно назначенную модель через
-нативный `agents.<role>.model`; при отсутствии настройки показать инструкцию
-из [native-roles.md](native-roles.md#required-model-setup-before-the-first-workflow-task)
-и не запускать роль. Не блокировать несвязанные команды управления задачами и
-окружением.
-Проверить сквозной workflow на чистой установке до дальнейших UX-изменений.
-
-### Организация `.agentic/`
-
-Упорядочить хранение файлов задач и служебных материалов workflow, чтобы пользователю
-было легче находить spec, plan, drafts и историю. Обеспечить совместимость с уже
-созданными задачами и не нарушать внешнее состояние Runner.
-
-### Расширенная проверка Acceptance Criteria
-
-После уже реализованной проверки синтаксиса AC ID развить валидацию содержания:
-проверяемость критериев, согласованность spec и plan, необходимые AC checks и
-понятные сообщения о проблемах до реализации. Не превращать это в обязательную
-процедуру для каждого функционального AC без оснований.
-
-### Task UX и история
-
-Улучшить отображение активной задачи, статусов, истории и результатов операций,
-включая более прозрачные переходы между этапами workflow.
-Показывать краткие контекстные подсказки при открытии проекта и после завершения
-пользовательских операций, исходя из актуального состояния задачи:
-
-| Состояние | Следующие действия |
-|---|---|
-| Нет активной задачи | `/task`, `/design` |
-| Проектирование не завершено | `/design` |
-| Черновики готовы | `/approve` или продолжить `/design` |
-| Approval актуален | `/implement` |
-| Реализация готова | `/review` |
-| Review отклонён | `/implement` (исправления) |
-| Актуальный Review PASS | `/finalize` |
-| Актуальная финальная проверка и Review PASS | `/accept` |
-| Задача принята | `/task`, `/design` для следующей задачи |
-
-Подсказка не выполняет команду автоматически, не заменяет подтверждение человека
-и не объявляет этап завершённым по одному лишь текстовому ответу агента.
-При устаревании или ошибке доказательств предлагать восстановление допустимого
-этапа, а не продвижение вперёд. Служебные команды объяснять по необходимости.
-
-## Возможные направления без обязательств по версии
-
-- Снижение стоимости Reviewer за счёт оптимизации контекста без потери независимой проверки.
-- Ускорение простых задач. Отдельный lightweight workflow **не запланирован как
-  обязательная функция**: дополнительный выбор режима может сделать процесс сложнее.
-
-## v1.0.0 — первый стабильный релиз
-
-Стабилизировать публичный интерфейс и совместимость после эксплуатации Kit в
-нескольких независимых реальных проектах.
-
-Roadmap не задаёт сроки и не является обещанием реализовать все направления.
-
-## WF-03D scope decision
-
-WF-03C.2 is excluded from the current roadmap. [AUD-04B is deferred technical debt](technical-debt.md#aud-04b--ignored-imports-outside-the-fingerprint) and does not block v0.9.0. Staging experiments remain historical materials.
+See [technical debt](technical-debt.md) for tracked limitations and decisions.

@@ -6,6 +6,7 @@ import test from "node:test";
 import { ProcessExecutor } from "../../src/infrastructure/process-executor.ts";
 import { mergeCoverageSnapshots } from "../coverage-data.mjs";
 import { writeCoverageReports } from "../kit-coverage.mjs";
+import { validatePackage } from "../package-validation.mjs";
 import { compareCoverage, compareFindings, dependencyFindings } from "../results.mjs";
 import { createRunDirectory, readJsonReport, runTool } from "../tool.mjs";
 
@@ -158,4 +159,34 @@ test("combined coverage is the union of independent unit and integration reports
   assert.equal(unitReport[second].lines.covered, 0);
   assert.equal(integrationReport[first].lines.covered, 0);
   assert.equal(summary.total.lines.covered, 2);
+});
+test("package validation rejects files outside the runtime and release metadata", async () => {
+  await assert.rejects(
+    validatePackage({
+      artifact: "/unused",
+      manifest: { name: "kit", version: "0.9.0" },
+      sources: ["src/index.ts"],
+      run: async (command) => {
+        assert.equal(command, "package-pack");
+        return {
+          stdout: JSON.stringify([
+            {
+              name: "kit",
+              version: "0.9.0",
+              filename: "kit-0.9.0.tgz",
+              files: [
+                "src/index.ts",
+                "adapters/python/agentic_test.py",
+                "package.json",
+                "README.md",
+                "LICENSE",
+                "tests/fixture.py",
+              ].map((path) => ({ path })),
+            },
+          ]),
+        };
+      },
+    }),
+    /Packed distribution.*tests\/fixture\.py/,
+  );
 });

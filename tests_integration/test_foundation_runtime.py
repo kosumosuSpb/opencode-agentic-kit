@@ -2729,7 +2729,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             command(third, "task", "list --all")
             self.assertIn("task-1 (active) — COMPLETED", messages(third))
             command(third, "task", "status")
-            self.assertIn("completed 2026-11-25T00:00:00.000Z", messages(third))
+            status = request(third, "session.inbox.list")
+            self.assertIn("completed 2026-11-25 00:00:00 UTC", status["data"][-1]["payload"]["text"])
             command(third, "task", "use task-1")
             self.assertIn("available for inspection", messages(third))
             self.assertIn("error", permission(second))
@@ -2967,13 +2968,19 @@ class FoundationRuntimeTests(unittest.TestCase):
                     self.fail("prepare did not request permission")
                 time.sleep(0.05)
             self.assertIsNotNone(permission)
-            inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
-            output = json.dumps(inbox)
-            for name in ("crapper", "dryer", "mutator"):
-                self.assertIn(f"git+https://github.com/unclebob/{name}.git@", output)
-            self.assertIn(".agentic/tools/.venv", output)
-            self.assertFalse((self.project / ".agentic" / "tools").exists())
-            production.request("session.permission.reply", "--param", f"sessionID={session_id}", "--param", f"requestID={permission['id']}", "--data", json.dumps({"decision": "reject"}))
+            try:
+                commands = permission["metadata"]["commands"]
+                self.assertTrue(all(isinstance(argv, list) and argv for argv in commands), commands)
+                arguments = [argument for argv in commands for argument in argv]
+                for name in ("crapper", "dryer", "mutator"):
+                    self.assertRegex(
+                        "\n".join(arguments),
+                        rf"(?m)^{name} @ git\+https://github\.com/unclebob/{name}\.git@[0-9a-f]{{40}}$",
+                    )
+                self.assertIn(str(self.project / ".agentic" / "tools" / ".venv"), arguments)
+                self.assertFalse((self.project / ".agentic" / "tools").exists())
+            finally:
+                production.request("session.permission.reply", "--param", f"sessionID={session_id}", "--param", f"requestID={permission['id']}", "--data", json.dumps({"decision": "reject"}))
             with self.assertRaises(subprocess.CalledProcessError):
                 future.result()
         self.assertFalse((self.project / ".venv").exists())

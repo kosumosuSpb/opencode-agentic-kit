@@ -1,7 +1,7 @@
 # TypeScript quality gates for Kit development
 
 Use Linux with Node.js 24.11 or later in the Node 24 line, npm, Python 3, Git,
-and OpenCode 2.4.1. VERIFY and FULL run the real OpenCode integration suite.
+and OpenCode 2.4.2. VERIFY and FULL run the real OpenCode integration suite.
 Set `OPENCODE_BIN` to the absolute executable path if OpenCode is unavailable
 on PATH or at `~/.opencode/bin/opencode`. FULL also uses `tar` and requires
 registry access for both dependency audits.
@@ -34,10 +34,12 @@ for production code, unit tests, and the OpenCode runtime fixtures.
 The initial mutation scope is `src/core/tasks.ts` with `tests_ts/tasks.test.ts`.
 The command runner runs the entire selected test file for each mutant. Per-test
 mutation coverage and coverage of the rest of the repository are outside this
-initial FULL scope. The package smoke test packs locally, verifies the production
-file inventory, and loads the extracted plugin using Bun with runtime dependencies
-from the installed checkout. Clean-install validation and npm package content
-cleanup are release preparation tasks.
+initial FULL scope. The package smoke test packs locally, verifies the exact
+production and release file inventory, and loads the extracted plugin using
+Bun with runtime dependencies from the installed checkout. It also executes
+the packaged Python adapter.
+The separate [clean installation smoke](distribution.md#release-verification)
+exercises OpenCode package resolution and plugin lifecycle.
 
 ## Dependency audit policy
 

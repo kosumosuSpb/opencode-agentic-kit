@@ -25,12 +25,13 @@ export async function validatePackage({ root, artifact, manifest, sources, openC
     throw new Error("Invalid npm package report");
   }
   const paths = record.files.map((file) => file.path);
-  assertScope(
-    "Packed production source",
-    paths.filter((file) => file.startsWith("src/")),
-    sources,
-  );
-  if (!paths.includes("adapters/python/agentic_test.py")) throw new Error("Packed Python test adapter is missing");
+  assertScope("Packed distribution", paths, [
+    ...sources,
+    "adapters/python/agentic_test.py",
+    "LICENSE",
+    "README.md",
+    "package.json",
+  ]);
   const install = join(artifact, "package-validation");
   mkdirSync(install);
   // A package scope here prevents the checkout's self-reference from winning resolution.
