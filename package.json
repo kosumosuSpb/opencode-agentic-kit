@@ -9,11 +9,11 @@
     "./tui": "./src/tui.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.1",
-    "@opencode/util": "2.4.1"
+    "@opencode/plugin": "2.4.2",
+    "@opencode/util": "2.4.2"
   },
   "engines": {
-    "opencode": "2.4.1"
+    "opencode": "2.4.2"
   },
   "scripts": {
     "test": "node quality/development-tests.mjs test",
