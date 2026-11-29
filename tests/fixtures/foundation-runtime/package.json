@@ -1,0 +1,9 @@
+{
+  "name": "agentic-kit-foundation-runtime-tests",
+  "version": "0.0.0-private",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opencode/plugin": "2.4.2"
+  }
+}

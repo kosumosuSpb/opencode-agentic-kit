@@ -1,0 +1,8 @@
+{
+  "name": "opencode-agentic-kit-dependency-analysis",
+  "private": true,
+  "dependencies": {
+    "dependency-cruiser": "18.9.0",
+    "typescript": "6.0.3"
+  }
+}

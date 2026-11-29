@@ -1,40 +1,38 @@
-# Agentic Engineering: project rules
+# Agentic Engineering project rules
 
-- Approved specification in `specs/` and plan in `plans/` are immutable until renewed human approval.
-- Developer loads the **original** `ub-mode` skill and uses Red → Green → Refactor.
-- Never weaken tests, quality rules or acceptance criteria just to get green.
-- Run deterministic checks automatically, report actual results and limitations.
+- Approved specifications in `specs/` and plans in `plans/` are immutable until
+  renewed human approval.
+- Developer loads the original `ub-mode` skill and uses Red → Green → Refactor.
+- Never weaken tests, quality rules or acceptance criteria to get green.
+- Run deterministic checks automatically and report actual results and limits.
 - No automatic git push, remote writes or deployment.
 - Never expose API keys, `.env`, SSH materials or secrets.
-- Architect only writes DRAFT documents to the active task directory at
-  `.agentic/tasks/<id>/drafts/`. The old `.agentic/drafts/` layout is supported
-  only for legacy tasks.
-- Reviewer is read-only and must see current verify receipt.
-- This workflow does NOT constitute OS sandbox isolation; use a separate Linux user/CI runner for hostile code.
+- Architect only writes DRAFT documents for the active task under
+  `.agentic/tasks/<id>/drafts/`.
+- Reviewer is read-only and must see current VERIFY evidence.
+- Use a separate Linux user or CI runner for hostile code. Workflow permissions
+  do not provide OS sandbox isolation.
+
+## Native OpenCode 2.4.2
+
+- Register roles with `ctx.agent.transform(editor => editor.update(id, fn))`.
+  The native AgentEditor update is an upsert. See [development](docs/development.md).
+- Require explicit native `agents.<role>.model` before launching a workflow
+  role. Missing configuration must produce an actionable hint without a model
+  fallback or workflow state advance. Keep unrelated task/environment commands
+  available. Do not write user configuration. See [native roles](docs/native-roles.md).
+- Workflow hints reflect the current task and valid user actions.
 
 ## Project checks
 
-- Use the exact Runner command supplied by Agentic Kit. For direct repository
-  runs, use `python3 runner/agentic_gate.py --project "$PWD" gate fast`,
-  `python3 runner/agentic_gate.py --project "$PWD" gate verify`, or
-  `python3 runner/agentic_gate.py --project "$PWD" gate full`. Use targeted
-  tests while developing, FAST after a coherent unit, VERIFY before review, and
-  FULL only for release/finalization.
-- Run the Python regression suite with
-  `python3 -m unittest discover -s tests -v`.
-- Run the TypeScript/JavaScript plugin suite separately with
-  `nvm exec 24 node tests/test_plugin.cjs`; the Python Runner does not replace
-  this language-specific check.
-- Runner-managed Python quality checks are Ruff check/format, Mypy, Pytest,
-  pytest-cov, Crapper (CRAP ≤ 10), Dryer (duplicate score < 0.8), and, for FULL,
-  Mutator. Report a missing tool as `NOT RUN`; do not install or add dependencies
-  merely to make a gate available.
-
-## Installer invariants
-
-- Preserve the transactional install/upgrade/rollback model and idempotent crash
-  recovery. Changes in those paths require explicit interrupted-operation and
-  recovery tests.
-- Exercise installer filesystem operations only with isolated temporary
-  `HOME`/XDG directories. Never use or modify the real global installation in
-  installer tests.
+- Use `npm run gate:fast` after a coherent change, `npm run gate:verify` before
+  independent review, and `npm run gate:full` for release/finalization. See
+  [TypeScript quality gates](docs/typescript-quality.md).
+- Run Node tests with `npm test`, native OpenCode integrations with
+  `npm run test:integration`, and the Kit gate tests with
+  `node --test quality/tests/*.test.mjs`. Use Node 24 and a prepared Python
+  test environment. Set `OPENCODE_BIN` to the absolute 2.4.2 executable if needed.
+- Run `npm run typecheck`, `npm run lint` and `git diff --check`. Report
+  unavailable tools as NOT RUN. Gate execution must not install dependencies.
+- Run distribution tests with isolated temporary HOME and XDG directories.
+  Keep package validation independent of the public release tag.

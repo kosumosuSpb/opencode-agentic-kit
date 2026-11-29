@@ -1,0 +1,4 @@
+{
+  "entry": ["src/index.ts", "tests_ts/*.test.ts", "tests/fixtures/foundation-runtime/index.ts"],
+  "project": ["src/**/*.ts", "tests_ts/**/*.ts", "tests/fixtures/foundation-runtime/**/*.ts"]
+}

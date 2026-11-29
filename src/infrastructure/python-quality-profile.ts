@@ -1,0 +1,347 @@
+import { lstat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { hasErrorCode, WorkflowError } from "../core/errors.ts";
+import type {
+  QualityCommand,
+  QualityCommandRecord,
+  QualityFullPlan,
+  QualityPlan,
+  QualityProfile,
+  QualityRun,
+  QualityVerifyBinding,
+  QualityVerifyPlan,
+} from "../core/quality.ts";
+import { projectFilePaths } from "./git.ts";
+import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
+import { uvRunPrefix } from "./python-test-evidence.ts";
+import { projectPython, safeExecutable } from "./python-toolchain.ts";
+import {
+  PYTHON_PROBE_MARKER,
+  PythonVerifyRunner,
+  trustedExecutable,
+  VERSION_PATTERNS,
+} from "./python-verify-runner.ts";
+import { regularProjectFile } from "./sensitive-path.ts";
+
+const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
+const DEFAULT_PYTHON_PATHS = ["/usr/bin/python3", "/usr/local/bin/python3"];
+export const COMPANION_NAMES = ["crapper", "dryer", "mutator"] as const;
+export type CompanionName = (typeof COMPANION_NAMES)[number];
+
+const PYTHON_FAST_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = [
+  { kind: "tool", tool: "python" },
+  { kind: "tool", tool: "ruff" },
+  { kind: "tool", tool: "mypy" },
+  { kind: "tool", tool: "pytest" },
+  { kind: "check", tool: "ruff-check" },
+  { kind: "check", tool: "ruff-format" },
+  { kind: "check", tool: "mypy" },
+  { kind: "check", tool: "pytest" },
+];
+function assertPythonProbe(output: string, expectedPrefix: string | null, errorCode: string): void {
+  const marker = output.split(/\r?\n/u).find((line) => line.startsWith(PYTHON_PROBE_MARKER));
+  let evidence: unknown;
+  try {
+    evidence = marker === undefined ? undefined : JSON.parse(marker.slice(PYTHON_PROBE_MARKER.length));
+  } catch {
+    evidence = undefined;
+  }
+  const record = evidence as Record<string, unknown> | undefined;
+  if (
+    record?.schema !== 1 ||
+    typeof record.implementation !== "string" ||
+    !/^[A-Za-z][A-Za-z0-9 _.-]*$/u.test(record.implementation) ||
+    !/^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$/u.test(String(record.version)) ||
+    typeof record.prefix !== "string" ||
+    !record.prefix.startsWith("/") ||
+    typeof record.executable !== "string" ||
+    !record.executable.startsWith("/") ||
+    (expectedPrefix !== null && record.prefix !== expectedPrefix)
+  ) {
+    throw new WorkflowError(errorCode, "Python probe did not prove a valid interpreter and expected environment");
+  }
+}
+
+export interface PythonQualityProfileOptions {
+  trustedUvExecutable?: string;
+  trustedPythonExecutable?: string;
+  trustedCrapperExecutable?: string;
+  trustedDryerExecutable?: string;
+  trustedMutatorExecutable?: string;
+}
+
+interface PythonFiles {
+  sources: string[];
+  tests: string[];
+  lint: string[];
+  inventory: string[];
+}
+
+function isTest(path: string): boolean {
+  const parts = path.split("/");
+  const name = parts.at(-1) ?? "";
+  return (
+    parts.slice(0, -1).some((part) => part === "tests" || part === "test") ||
+    name === "conftest.py" ||
+    name.startsWith("test_") ||
+    name.endsWith("_test.py")
+  );
+}
+
+async function discover(root: string): Promise<PythonFiles> {
+  const inventory = (await projectFilePaths(root)).filter(pythonProjectPath);
+  const lint: string[] = [];
+  for (const path of inventory) {
+    if (path.endsWith(".py") && (await regularProjectFile(root, join(root, path)))) lint.push(path);
+  }
+  lint.sort();
+  const tests = lint.filter((path) => {
+    const name = basename(path);
+    return isTest(path) && (name.startsWith("test_") || name.endsWith("_test.py"));
+  });
+  const sources = lint.filter((path) => path !== "setup.py" && !isTest(path));
+  if (tests.length === 0)
+    throw new WorkflowError("NO_PYTHON_TESTS", "NO_PYTHON_TESTS: no Python test files were found");
+  if (sources.length === 0)
+    throw new WorkflowError("NO_PYTHON_SOURCES", "NO_PYTHON_SOURCES: no production Python files were found");
+  await assertPythonProjectInputs(root, inventory, lint);
+  return { sources, tests, lint, inventory };
+}
+
+export class PythonQualityProfile implements QualityProfile {
+  readonly #root: string;
+  readonly #uvCandidates: string[];
+  readonly #pythonCandidates: string[];
+  readonly #companionOverrides: Record<CompanionName, string | undefined>;
+
+  constructor(projectRoot: string, options: PythonQualityProfileOptions = {}) {
+    this.#root = resolve(projectRoot);
+    this.#uvCandidates =
+      options.trustedUvExecutable === undefined ? DEFAULT_UV_PATHS : [resolve(options.trustedUvExecutable)];
+    this.#pythonCandidates =
+      options.trustedPythonExecutable === undefined ? DEFAULT_PYTHON_PATHS : [resolve(options.trustedPythonExecutable)];
+    this.#companionOverrides = {
+      crapper: options.trustedCrapperExecutable,
+      dryer: options.trustedDryerExecutable,
+      mutator: options.trustedMutatorExecutable,
+    };
+  }
+
+  get companionEnvironment(): string {
+    return join(this.#root, ".agentic", "tools", ".venv");
+  }
+
+  get managedCompanionNames(): readonly CompanionName[] {
+    return COMPANION_NAMES.filter((name) => this.#companionOverrides[name] === undefined);
+  }
+
+  /** Inspect only: never follow a symlink in the managed environment's directory chain. */
+  async managedCompanionPython(): Promise<string | undefined> {
+    for (const path of [
+      join(this.#root, ".agentic"),
+      join(this.#root, ".agentic", "tools"),
+      this.companionEnvironment,
+      join(this.companionEnvironment, "bin"),
+    ]) {
+      try {
+        const metadata = await lstat(path);
+        if (!metadata.isDirectory() || metadata.isSymbolicLink())
+          throw new WorkflowError(
+            "INVALID_PYTHON_ENVIRONMENT",
+            `Companion environment requires a real directory: ${path}`,
+          );
+      } catch (error) {
+        if (hasErrorCode(error, "ENOENT") && path !== join(this.companionEnvironment, "bin")) return undefined;
+        throw error;
+      }
+    }
+    return await safeExecutable(join(this.companionEnvironment, "bin", "python"), "INVALID_PYTHON_ENVIRONMENT", true);
+  }
+
+  async companionExecutable(tool: CompanionName): Promise<string> {
+    const override = this.#companionOverrides[tool];
+    if (override !== undefined) return await trustedExecutable(resolve(override), tool);
+    const python = await this.managedCompanionPython();
+    const path = join(this.companionEnvironment, "bin", tool);
+    if (!python) throw new WorkflowError("MISSING_QUALITY_TOOL", `Missing ${tool}; run /env prepare`, { path });
+    const executable = await trustedExecutable(path, tool);
+    if (executable !== path)
+      throw new WorkflowError("UNSAFE_QUALITY_EXECUTABLE", `Managed ${tool} must not be a symlink: ${path}`);
+    return executable;
+  }
+
+  async prepareFast(): Promise<QualityPlan> {
+    const files = await discover(this.#root);
+    const python = await this.#pythonPrefix();
+    const expectedPrefix = this.#usesProjectEnvironment(python) ? join(this.#root, ".venv") : null;
+    const module = (name: string, ...args: string[]) => [...python, "-m", name, ...args];
+    const tool = (name: string, command: string[]): QualityCommand => ({ kind: "tool", tool: name, command });
+    const check = (name: string, command: string[]): QualityCommand => ({ kind: "check", tool: name, command });
+    return {
+      sources: files.sources,
+      tests: files.tests,
+      commands: [
+        tool("python", [...python, "-c", this.#pythonProbe(expectedPrefix)]),
+        tool("ruff", module("ruff", "--version")),
+        tool("mypy", module("mypy", "--version")),
+        tool("pytest", module("pytest", "--version")),
+        check("ruff-check", module("ruff", "check", "--", ...files.lint)),
+        check("ruff-format", module("ruff", "format", "--check", "--", ...files.lint)),
+        check("mypy", module("mypy", "--", ...files.sources)),
+        check("pytest", module("pytest", "-q", "--", ...files.tests)),
+      ],
+    };
+  }
+
+  assertFastPlan(plan: QualityPlan): void {
+    const actual = plan.commands.map(({ kind, tool }) => ({ kind, tool }));
+    if (JSON.stringify(actual) !== JSON.stringify(PYTHON_FAST_STEPS)) {
+      throw new WorkflowError("INVALID_QUALITY_PLAN", "Python FAST plan is missing or reorders mandatory steps");
+    }
+  }
+
+  assertFastEvidence(plan: QualityPlan, commands: readonly QualityCommandRecord[]): void {
+    if (commands.length === 0) return;
+    const expectedPrefix = this.#usesProjectEnvironment(plan.commands[0]?.command ?? [])
+      ? join(this.#root, ".venv")
+      : null;
+    assertPythonProbe(commands[0]?.outputExcerpt ?? "", expectedPrefix, "INVALID_QUALITY_TOOL_OUTPUT");
+    for (const [offset, pattern] of VERSION_PATTERNS.entries()) {
+      const index = offset + 1;
+      if (index >= commands.length) break;
+      if (!pattern.test(commands[index]?.outputExcerpt ?? "")) {
+        throw new WorkflowError(
+          "INVALID_QUALITY_TOOL_OUTPUT",
+          `${PYTHON_FAST_STEPS[index]?.tool ?? "quality tool"} returned an unrecognized version`,
+        );
+      }
+    }
+  }
+
+  async prepareVerify(binding: QualityVerifyBinding): Promise<QualityVerifyPlan> {
+    return await this.#prepareRunner(binding);
+  }
+
+  async prepareFull(binding: QualityVerifyBinding): Promise<QualityFullPlan> {
+    return await this.#prepareRunner(binding, await this.companionExecutable("mutator"));
+  }
+
+  async #prepareRunner(binding: QualityVerifyBinding, mutator?: string): Promise<PythonVerifyRunner> {
+    const files = await discover(this.#root);
+    const python = await this.#pythonPrefix();
+    const expectedPrefix = this.#usesProjectEnvironment(python) ? join(this.#root, ".venv") : null;
+    return new PythonVerifyRunner({
+      root: this.#root,
+      python,
+      crapper: await this.companionExecutable("crapper"),
+      dryer: await this.companionExecutable("dryer"),
+      ...(mutator === undefined ? {} : { mutator }),
+      sources: files.sources,
+      tests: files.tests,
+      lint: files.lint,
+      inventory: files.inventory,
+      binding,
+      pythonProbe: this.#pythonProbe(expectedPrefix),
+    });
+  }
+
+  async assertVerifyEvidence(plan: QualityVerifyPlan, run: QualityRun): Promise<void> {
+    if (!(plan instanceof PythonVerifyRunner)) {
+      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY evidence was not produced by the Python profile");
+    }
+    if (
+      JSON.stringify(plan.sources) !== JSON.stringify(run.sources) ||
+      JSON.stringify(plan.tests) !== JSON.stringify(run.tests)
+    ) {
+      throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY source or test targets changed");
+    }
+    assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_VERIFY_RECEIPT");
+    await plan.assertEvidence(run);
+  }
+
+  async assertFullEvidence(plan: QualityFullPlan, run: QualityRun): Promise<void> {
+    if (!(plan instanceof PythonVerifyRunner) || !plan.supportsFull) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL evidence was not produced by the Python profile");
+    }
+    if (
+      JSON.stringify(plan.sources) !== JSON.stringify(run.sources) ||
+      JSON.stringify(plan.tests) !== JSON.stringify(run.tests)
+    ) {
+      throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL source or test targets changed");
+    }
+    assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_FULL_RECEIPT");
+    await plan.assertEvidence(run);
+  }
+
+  #usesProjectEnvironment(command: readonly string[]): boolean {
+    return command[0] === join(this.#root, ".venv", "bin", "python") || command.includes("--no-sync");
+  }
+
+  #pythonProbe(expectedPrefix: string | null): string {
+    return [
+      "import json,os,platform,sys",
+      `expected=${expectedPrefix === null ? "None" : JSON.stringify(expectedPrefix)}`,
+      "actual=os.path.realpath(sys.prefix)",
+      'expected is None or actual == expected or sys.exit("unexpected sys.prefix: "+actual)',
+      `print(${JSON.stringify(PYTHON_PROBE_MARKER)}+json.dumps({"schema":1,"implementation":platform.python_implementation(),"version":platform.python_version(),"prefix":actual,"base_prefix":os.path.realpath(sys.base_prefix),"executable":os.path.realpath(sys.executable)},sort_keys=True))`,
+    ].join(";");
+  }
+
+  async #pythonPrefix(): Promise<[string, ...string[]]> {
+    try {
+      const lock = await lstat(join(this.#root, "uv.lock"));
+      if (lock.isFile() && !lock.isSymbolicLink()) {
+        const uv = await this.uvExecutable();
+        const projectPython = await this.projectPython();
+        if (projectPython === undefined) {
+          throw new WorkflowError(
+            "MISSING_PYTHON_ENVIRONMENT",
+            "uv FAST requires an existing prepared project .venv; environment setup is explicit",
+          );
+        }
+        return [...uvRunPrefix(uv, this.#root), "python"];
+      }
+    } catch (error: unknown) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+    const projectPython = await this.projectPython();
+    if (projectPython !== undefined) return [projectPython];
+    return [await this.systemPython()];
+  }
+
+  async systemPython(): Promise<string> {
+    let last: unknown;
+    for (const systemPython of this.#pythonCandidates) {
+      try {
+        return await safeExecutable(systemPython, "MISSING_PYTHON_ENVIRONMENT");
+      } catch (error) {
+        if (error instanceof WorkflowError && error.code === "UNSAFE_QUALITY_EXECUTABLE") throw error;
+        last = error;
+      }
+    }
+    throw new WorkflowError(
+      "MISSING_PYTHON_ENVIRONMENT",
+      "Neither project .venv nor a trusted system Python is available",
+      undefined,
+      last,
+    );
+  }
+
+  async projectPython(): Promise<string | undefined> {
+    return await projectPython(this.#root);
+  }
+
+  async uvExecutable(): Promise<string> {
+    let last: unknown;
+    for (const candidate of this.#uvCandidates) {
+      try {
+        return await safeExecutable(candidate, "MISSING_QUALITY_TOOL");
+      } catch (error) {
+        if (error instanceof WorkflowError && error.code === "UNSAFE_QUALITY_EXECUTABLE") throw error;
+        last = error;
+      }
+    }
+    throw new WorkflowError("MISSING_QUALITY_TOOL", "Trusted uv executable is unavailable", undefined, last);
+  }
+}
