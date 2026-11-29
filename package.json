@@ -5,7 +5,8 @@
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.1",
@@ -28,6 +29,7 @@
   "devDependencies": {
     "@barney-media/crap-typescript": "2.0.2",
     "@biomejs/biome": "2.6.8",
+    "@opentui/core": "0.9.4",
     "@stryker-mutator/core": "10.1.1",
     "@types/bun": "1.4.5",
     "@types/node": "24.12.2",
@@ -38,6 +40,7 @@
     "jscpd": "5.4.3",
     "knip": "6.48.0",
     "semver": "7.8.6",
+    "solid-js": "1.9.17",
     "typescript": "7.0.2"
   },
   "overrides": {

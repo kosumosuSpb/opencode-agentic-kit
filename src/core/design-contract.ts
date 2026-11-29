@@ -121,6 +121,10 @@ function document(source: Uint8Array, label: string) {
   return { content: approvedText(text, prose, label), criteria, planBlocks };
 }
 
+export function draftMatchesApproval(draft: Buffer, approved: string, label: string): boolean {
+  return document(draft, label).content === approved;
+}
+
 function assertCriteria(spec: string[], plan: Set<string>, planProse: string[]): void {
   const expected = new Set(spec);
   const missing = spec.filter((id) => !plan.has(id));

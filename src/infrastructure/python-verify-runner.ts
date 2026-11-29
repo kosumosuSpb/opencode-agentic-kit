@@ -38,6 +38,12 @@ const COVERAGE_MARKER = "AGENTIC_COVERAGE_EVIDENCE=";
 const WHEEL_MARKER = "AGENTIC_WHEEL_EVIDENCE=";
 const APPLICABILITY_MARKER = "AGENTIC_WHEEL_APPLICABILITY=";
 const TOOLCHAIN_MARKER = "AGENTIC_PYTEST_TOOLCHAIN=";
+export const PYTHON_PROBE_MARKER = "AGENTIC_PYTHON_PROBE=";
+export const VERSION_PATTERNS = [
+  /^ruff\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
+  /^mypy\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
+  /^pytest\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
+] as const;
 const COVERAGE_VALIDATOR = `
 import ast, hashlib, json, pathlib, re, sys
 project = pathlib.Path(sys.argv[1]).resolve()
@@ -363,8 +369,14 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
   }
 
   async assertEvidence(run: QualityRun): Promise<void> {
-    this.#assertCommandJournal(run);
     const code = run.level === "full" ? "INVALID_FULL_RECEIPT" : "INVALID_VERIFY_RECEIPT";
+    const probes = this.#toolProbes(run.level === "full");
+    for (const [index, { evidencePattern }] of probes.entries()) {
+      if (!evidencePattern.test(run.commands[index]?.outputExcerpt ?? "")) {
+        throw new WorkflowError(code, `${run.level.toUpperCase()} tool probe is invalid at step ${index}`);
+      }
+    }
+    this.#assertCommandJournal(run, probes);
     const runKey = createHash("sha256").update(run.id).digest("hex");
     const expectedArtifact = `target/coverage/python/runs/${runKey}/lcov.info`;
     if (run.coverage?.artifact !== expectedArtifact) {
@@ -420,7 +432,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     };
   }
 
-  #assertCommandJournal(run: QualityRun): void {
+  #assertCommandJournal(run: QualityRun, probes: readonly QualityCommand[]): void {
     const commands = run.commands;
     const full = run.level === "full";
     const coverageIndex = full ? 11 : 10;
@@ -437,16 +449,7 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     const lcov = join(scratch, "target", "coverage", "python", "lcov.info");
     const module = (name: string, ...args: string[]) => [...this.#options.python, "-m", name, ...args];
     const expected: QualityCommand[] = [
-      command("tool", "python", [...this.#options.python, "-c", this.#options.pythonProbe]),
-      command("tool", "ruff", module("ruff", "--version")),
-      command("tool", "mypy", module("mypy", "--version")),
-      command("tool", "pytest", module("pytest", "--version")),
-      command("tool", "coverage", module("coverage", "--version")),
-      command("tool", "crapper", [this.#options.crapper, "--help"]),
-      command("tool", "dryer", [this.#options.dryer, "--help"]),
-      ...(full && this.#options.mutator !== undefined
-        ? [command("tool", "mutator", [this.#options.mutator, "--help"])]
-        : []),
+      ...probes,
       command("check", "ruff-check", module("ruff", "check", "--", ...this.#options.lint)),
       command("check", "ruff-format", module("ruff", "format", "--check", "--", ...this.#options.lint)),
       command("check", "mypy", module("mypy", "--", ...this.sources)),
@@ -654,24 +657,34 @@ export class PythonVerifyRunner implements QualityVerifyPlan {
     return [...this.#options.python, "-m", name, ...args];
   }
 
-  async #probeTools(journal: CommandJournal, full: boolean): Promise<void> {
-    const probes: Array<[string, string[], RegExp]> = [
-      ["python", [...this.#options.python, "-c", this.#options.pythonProbe], /^AGENTIC_PYTHON_PROBE=/mu],
-      ["ruff", this.#module("ruff", "--version"), /^ruff\s+\d+/imu],
-      ["mypy", this.#module("mypy", "--version"), /^mypy\s+\d+/imu],
-      ["pytest", this.#module("pytest", "--version"), /^pytest\s+\d+/imu],
-      ["coverage", this.#module("coverage", "--version"), /^Coverage\.py, version\s+\d+/imu],
-      ["crapper", [this.#options.crapper, "--help"], /Usage:\s+crapper/iu],
-      ["dryer", [this.#options.dryer, "--help"], /Usage:\s+dryer/iu],
-      ...(full && this.#options.mutator !== undefined
-        ? ([["mutator", [this.#options.mutator, "--help"], /Usage:\s+mutator/iu]] as Array<[string, string[], RegExp]>)
-        : []),
+  #toolProbes(full: boolean): Array<QualityCommand & { evidencePattern: RegExp }> {
+    const [ruff, mypy, pytest] = VERSION_PATTERNS;
+    const probe = (tool: string, value: string[], evidencePattern: RegExp) => ({
+      ...command("tool", tool, value),
+      evidencePattern,
+    });
+    const probes = [
+      probe(
+        "python",
+        [...this.#options.python, "-c", this.#options.pythonProbe],
+        new RegExp(`^${PYTHON_PROBE_MARKER}[^\\r\\n]*`, "mu"),
+      ),
+      probe("ruff", this.#module("ruff", "--version"), ruff),
+      probe("mypy", this.#module("mypy", "--version"), mypy),
+      probe("pytest", this.#module("pytest", "--version"), pytest),
+      probe("coverage", this.#module("coverage", "--version"), /^Coverage\.py, version\s+\d+/imu),
+      probe("crapper", [this.#options.crapper, "--help"], /Usage:\s+crapper/iu),
+      probe("dryer", [this.#options.dryer, "--help"], /Usage:\s+dryer/iu),
     ];
-    for (const [tool, value, pattern] of probes) {
-      const result = await journal.run(command("tool", tool, value));
-      if (!pattern.test(`${result.stdout}\n${result.stderr}`)) {
-        throw new WorkflowError("INVALID_QUALITY_TOOL_OUTPUT", `${tool} returned unrecognized or empty output`);
-      }
+    if (full && this.#options.mutator !== undefined) {
+      probes.push(probe("mutator", [this.#options.mutator, "--help"], /Usage:\s+mutator/iu));
+    }
+    return probes;
+  }
+
+  async #probeTools(journal: CommandJournal, full: boolean): Promise<void> {
+    for (const { evidencePattern, ...step } of this.#toolProbes(full)) {
+      await journal.run(step, { evidencePattern });
     }
   }
 

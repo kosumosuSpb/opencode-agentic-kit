@@ -12,6 +12,7 @@ import {
   implementationText,
   requireImplementationEnvironment,
 } from "./implementation-state.ts";
+import type { Progress } from "./opencode-feedback.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import { pytestConfigurations } from "./python-test-command.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
@@ -71,6 +72,7 @@ export class OpenCodeImplementation {
     { sessionID, prompt, delivery }: CommandInput,
     project: ProjectIdentity,
     signal?: AbortSignal,
+    progress?: Progress,
   ): Promise<void> {
     if (this.#starting.has(sessionID))
       throw new WorkflowError("IMPLEMENTATION_BUSY", "Implementation is already starting");
@@ -80,7 +82,13 @@ export class OpenCodeImplementation {
     try {
       store = await this.#openStore(project.id);
       const state = new ImplementationState(project, store);
-      const { baseline, model, skill, context, directory } = await this.#preflight(sessionID, project, state, signal);
+      const { baseline, model, skill, context, directory } = await this.#preflight(
+        sessionID,
+        project,
+        state,
+        signal,
+        progress,
+      );
       await this.#ctx.session.switchAgent({ sessionID, agent: "developer" });
       await this.#ctx.session.switchModel({ sessionID, model });
       const binding = {
@@ -97,6 +105,7 @@ export class OpenCodeImplementation {
         throw new WorkflowError("IMPLEMENTATION_CHANGED", "Task changed during preflight; retry /implement");
       try {
         await this.checked(sessionID, false);
+        await progress?.(`starting Developer for task ${baseline.taskId}`);
         signal?.throwIfAborted();
         await this.#ctx.session.prompt({
           sessionID,
@@ -124,13 +133,21 @@ export class OpenCodeImplementation {
     }
   }
 
-  async #preflight(sessionID: string, project: ProjectIdentity, state: ImplementationState, signal?: AbortSignal) {
+  async #preflight(
+    sessionID: string,
+    project: ProjectIdentity,
+    state: ImplementationState,
+    signal?: AbortSignal,
+    progress?: Progress,
+  ) {
+    await progress?.("preflight: checking Approval and Developer configuration");
     const baseline = state.approval.validateCurrent();
     const model = await this.#model(project);
     const session = await this.#ctx.session.get({ sessionID });
     if ((session.time.busy ?? 0) > (session.time.idle ?? 0))
       throw new WorkflowError("IMPLEMENTATION_BUSY", "Wait for or interrupt the current turn before /implement");
     const skill = await this.#skill(project);
+    await progress?.("checking Python environment and implementation evidence");
     const context = await state.inspect(signal);
     requireImplementationEnvironment(context.environment);
     signal?.throwIfAborted();

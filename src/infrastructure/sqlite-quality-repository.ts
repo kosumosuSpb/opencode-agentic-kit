@@ -296,11 +296,11 @@ export class SqliteQualityRepository implements QualityRepository {
     }
   }
 
-  latest(projectId: string, level: QualityLevel): QualityRun | undefined {
+  latest(projectId: string, level: QualityLevel, taskId?: string): QualityRun | undefined {
     const row = this.database
-      .query<SqlQualityRun, [string, string]>(`${this.#select()}
-        WHERE project_id = ? AND level = ? ORDER BY sequence DESC LIMIT 1`)
-      .get(projectId, level);
+      .query<SqlQualityRun, [string, string, string | null, string | null]>(`${this.#select()}
+        WHERE project_id = ? AND level = ? AND (? IS NULL OR task_id = ?) ORDER BY sequence DESC LIMIT 1`)
+      .get(projectId, level, taskId ?? null, taskId ?? null);
     return row === null ? undefined : this.#map(row);
   }
 

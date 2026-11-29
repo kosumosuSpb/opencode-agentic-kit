@@ -6,6 +6,7 @@ import { describeError, WorkflowError } from "../core/errors.ts";
 import { discoverProject, type ProjectIdentity } from "../core/project.ts";
 import { type ActiveTaskContext, TaskService } from "../core/tasks.ts";
 import { ApprovalFiles } from "./approval-files.ts";
+import type { Progress } from "./opencode-feedback.ts";
 import { requireWorkflowModel } from "./opencode-workflow-model.ts";
 import type { SqliteDesignValidation } from "./sqlite-design-validation.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
@@ -61,16 +62,17 @@ function validationHint(
 
 /** A hint, not a new approval or a readiness receipt. */
 export function designNextHint(
-  prepare: () => DesignBinding,
+  prepare: () => DesignBinding | undefined,
   lookup: (taskId: string) => ReturnType<SqliteDesignValidation["latest"]>,
   current?: Hashes,
 ): string | undefined {
-  let draft: DesignBinding;
+  let draft: DesignBinding | undefined;
   try {
     draft = prepare();
   } catch (error) {
     return `DESIGN INCOMPLETE: ${describeError(error)}. Continue /design.`;
   }
+  if (!draft) return undefined;
   if (draft.specSha256 === current?.specSha256 && draft.planSha256 === current?.planSha256) return undefined;
   return validationHint(draft, lookup(draft.taskId), current !== undefined);
 }
@@ -110,6 +112,8 @@ export class OpenCodeDesign {
     { sessionID, prompt, delivery }: CommandInput,
     project: ProjectIdentity,
     prepare: () => Promise<DesignTarget>,
+    progress?: Progress,
+    signal?: AbortSignal,
   ): Promise<string> {
     const startMessageId = `msg_${randomUUID().replaceAll("-", "")}`;
     const { target } = await this.resume(
@@ -117,6 +121,8 @@ export class OpenCodeDesign {
       project,
       prepare,
       async ({ target, approvalRevisionId }) => {
+        await progress?.(`starting Architect for task ${target.taskId}`);
+        signal?.throwIfAborted();
         await this.#ctx.session.prompt({
           ...sessionPromptContent(prompt),
           sessionID,
@@ -137,6 +143,7 @@ export class OpenCodeDesign {
         });
       },
       { requirements: prompt.text, startMessageId },
+      signal,
     );
     return target.taskId;
   }
@@ -147,6 +154,7 @@ export class OpenCodeDesign {
     prepare: () => Promise<DesignTarget>,
     launch?: (selection: DesignTarget) => Promise<void>,
     input?: DesignInput,
+    signal?: AbortSignal,
   ): Promise<DesignTarget> {
     if (this.#starting.has(sessionID)) throw new WorkflowError("DESIGN_SESSION_BUSY", "Design is already starting");
     this.#starting.add(sessionID);
@@ -161,6 +169,7 @@ export class OpenCodeDesign {
         );
       }
       const selection = await prepare();
+      signal?.throwIfAborted();
       await this.#ctx.session.switchAgent({ sessionID, agent: "architect" });
       await this.#ctx.session.switchModel({ sessionID, model });
       const binding = {

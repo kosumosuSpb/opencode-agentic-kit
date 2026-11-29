@@ -77,6 +77,8 @@ export function reviewFixtureService(project: ProjectIdentity, store: SqliteStor
     currentApproval: (taskId) => store.approvals.currentApproval(taskId),
     readyQuality: (level) => (level === "verify" ? quality.readyVerify() : quality.readyFull()),
     latestQuality: (level) => store.quality.latest(project.id, level),
+    latestPreviousQuality: (level, taskId) => store.quality.latest(project.id, level, taskId),
+    validatePreviousQuality: (run) => quality.validatePrevious(run),
     tddEvidence: () => tdd.evidence(),
     currentChecks: (fingerprint) => checks.ready(fingerprint),
     refreshChecks: () => checks.ensure(),

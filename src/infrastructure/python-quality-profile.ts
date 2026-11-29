@@ -16,7 +16,12 @@ import { projectFilePaths } from "./git.ts";
 import { assertPythonProjectInputs, pythonProjectPath } from "./python-project-inputs.ts";
 import { uvRunPrefix } from "./python-test-evidence.ts";
 import { projectPython, safeExecutable } from "./python-toolchain.ts";
-import { PythonVerifyRunner, trustedExecutable } from "./python-verify-runner.ts";
+import {
+  PYTHON_PROBE_MARKER,
+  PythonVerifyRunner,
+  trustedExecutable,
+  VERSION_PATTERNS,
+} from "./python-verify-runner.ts";
 import { regularProjectFile } from "./sensitive-path.ts";
 
 const DEFAULT_UV_PATHS = ["/usr/bin/uv", "/usr/local/bin/uv", join(homedir(), ".local", "bin", "uv")];
@@ -34,13 +39,6 @@ const PYTHON_FAST_STEPS: ReadonlyArray<Pick<QualityCommand, "kind" | "tool">> = 
   { kind: "check", tool: "mypy" },
   { kind: "check", tool: "pytest" },
 ];
-const PYTHON_PROBE_MARKER = "AGENTIC_PYTHON_PROBE=";
-const VERSION_PATTERNS = [
-  /^ruff\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
-  /^mypy\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
-  /^pytest\s+\d+\.\d+(?:\.\d+)?(?:\s|$)/imu,
-] as const;
-
 function assertPythonProbe(output: string, expectedPrefix: string | null, errorCode: string): void {
   const marker = output.split(/\r?\n/u).find((line) => line.startsWith(PYTHON_PROBE_MARKER));
   let evidence: unknown;
@@ -259,12 +257,6 @@ export class PythonQualityProfile implements QualityProfile {
       throw new WorkflowError("INVALID_VERIFY_RECEIPT", "VERIFY source or test targets changed");
     }
     assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_VERIFY_RECEIPT");
-    const versions = [...VERSION_PATTERNS, /^Coverage\.py, version\s+\d+/imu, /Usage:\s+crapper/iu, /Usage:\s+dryer/iu];
-    for (const [index, pattern] of versions.entries()) {
-      if (!pattern.test(run.commands[index + 1]?.outputExcerpt ?? "")) {
-        throw new WorkflowError("INVALID_VERIFY_RECEIPT", `VERIFY tool probe is invalid at step ${index + 1}`);
-      }
-    }
     await plan.assertEvidence(run);
   }
 
@@ -279,18 +271,6 @@ export class PythonQualityProfile implements QualityProfile {
       throw new WorkflowError("INVALID_FULL_RECEIPT", "FULL source or test targets changed");
     }
     assertPythonProbe(run.commands[0]?.outputExcerpt ?? "", plan.expectedPythonPrefix, "INVALID_FULL_RECEIPT");
-    const versions = [
-      ...VERSION_PATTERNS,
-      /^Coverage\.py, version\s+\d+/imu,
-      /Usage:\s+crapper/iu,
-      /Usage:\s+dryer/iu,
-      /Usage:\s+mutator/iu,
-    ];
-    for (const [index, pattern] of versions.entries()) {
-      if (!pattern.test(run.commands[index + 1]?.outputExcerpt ?? "")) {
-        throw new WorkflowError("INVALID_FULL_RECEIPT", `FULL tool probe is invalid at step ${index + 1}`);
-      }
-    }
     await plan.assertEvidence(run);
   }
 

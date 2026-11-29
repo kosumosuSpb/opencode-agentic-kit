@@ -460,10 +460,12 @@ export function renderEnvironment(result: EnvironmentInspection, prepared = fals
     `uv: ${result.uv ?? "not selected or missing"}`,
     `version: ${result.probe?.version ?? "unknown"}`,
     `dependency manifests: ${Object.keys(result.manifests).join(", ") || "none"}`,
-    `packages: ${JSON.stringify(result.probe?.packages ?? {})}`,
+    "Python packages",
+    ...displayEntries(result.probe?.packages ?? {}),
     `declared dependency verification: ${result.probe?.declaredUnverified === false ? "checked static metadata" : "partial; requirements files, dynamic metadata or unavailable packaging"}`,
     `installed dependency check: ${result.dependencyCheck}`,
-    `companions (executable paths): ${JSON.stringify(result.companions)}`,
+    "Companion tools",
+    ...displayEntries(result.companions),
     ...Object.entries(result.companionDiagnostics ?? {}).map(([name, reason]) => `  ${name}: ${reason}`),
     ...(result.managedCompanionsReady === undefined
       ? []
@@ -472,6 +474,26 @@ export function renderEnvironment(result: EnvironmentInspection, prepared = fals
         ]),
     `missing or unverified: ${result.missing.join(", ") || "none detected"}`,
     "Inspection is not Quality readiness; companion behavior, complete project dependency resolution, and build/test checks are verified separately.",
+    result.missing.length
+      ? "Next: resolve the blockers above or review the plan with /env prepare."
+      : "Next: /task status to continue the workflow.",
     `ENVIRONMENT: ${result.missing.length === 0 ? "OK" : "NOT OK"}`,
+  ].join("\n");
+}
+
+function displayEntries(values: Record<string, string | null>): string[] {
+  const entries = Object.entries(values);
+  return entries.length
+    ? entries.map(([name, value]) => `- ${name}: ${value ?? "missing"}`)
+    : ["- No results available."];
+}
+
+export function renderPreparationCommands(commands: EnvironmentPlan["commands"]): string {
+  return [
+    "PROPOSED COMMANDS (argv)",
+    ...(commands.length
+      ? commands.map((argv, index) => `${index + 1}. ${argv.map((argument) => JSON.stringify(argument)).join(" ")}`)
+      : ["No installation commands are needed."]),
+    "Confirm to prepare the environment.",
   ].join("\n");
 }

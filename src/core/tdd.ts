@@ -222,7 +222,7 @@ export class TDDService {
     };
   }
 
-  async record(request: TddRequest): Promise<TddOperation> {
+  async record(request: TddRequest, onRun?: () => Promise<void>): Promise<TddOperation> {
     validateRequest(request);
     this.#assertNotCancelled(request);
     const context = this.#options.activeContext();
@@ -258,6 +258,8 @@ export class TDDService {
     let result: ProcessExecution | undefined;
     let fingerprintAfter: string | undefined;
     try {
+      await onRun?.();
+      this.#assertNotCancelled(request);
       result = await this.#options.executor.execute(command, {
         cwd: this.#options.project.root,
         timeoutMs: request.timeoutMs ?? 120_000,

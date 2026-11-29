@@ -113,6 +113,8 @@ function fixture() {
       return run;
     },
     latestQuality: () => structuredClone(state.receipt),
+    latestPreviousQuality: () => undefined,
+    validatePreviousQuality: async () => {},
     tddEvidence: () => structuredClone(state.evidence),
     currentChecks: () =>
       state.evidence.completed
@@ -459,4 +461,67 @@ test("task changes while refreshing checks stop Review before Quality readiness"
   state.onReady = () => assert.fail("Changed task must be rejected before reading Quality");
   await assert.rejects(service.begin("verify"), code("STALE_REVIEW"));
   assert.equal(repo.records.length, 0);
+});
+
+test("Review captures previous Gate evidence without substituting the current Gate", async () => {
+  for (const level of ["verify", "full"] as const) {
+    const { service, state, options } = fixture();
+    state.receipt.level = level;
+    options.latestPreviousQuality = (requested) => ({ ...state.receipt, level: requested, id: requested });
+    const checked: string[] = [];
+    options.validatePreviousQuality = async (run) => {
+      checked.push(run.id);
+    };
+    const { context } = await service.begin(level);
+    const expected = level === "verify" ? ["fast"] : ["fast", "verify"];
+    assert.deepEqual(checked, expected);
+    assert.deepEqual(
+      context.previousQuality.map((run) => [run.level, run.status, "runId" in run ? run.runId : undefined]),
+      expected.map((level) => [level, "current", level]),
+    );
+  }
+});
+
+test("Review distinguishes absent, historical, failed and stale earlier Gates", async () => {
+  for (const example of [
+    { run: undefined, status: "missing" },
+    { run: { fingerprint: "earlier" }, status: "historical" },
+    { run: { status: "failed" as const }, status: "failed" },
+    { run: { approvalRevisionId: "old" }, status: "stale" },
+    { run: { projectId: "other" }, status: "stale" },
+    { run: { taskId: "other" }, status: "stale" },
+  ]) {
+    const { service, state, options } = fixture();
+    state.receipt.level = "full";
+    options.latestPreviousQuality = (level) => {
+      if (level === "fast" || !example.run) return undefined;
+      return { ...state.receipt, id: "prior-verify", level, ...example.run };
+    };
+    options.validatePreviousQuality = async () =>
+      assert.fail("Only current passes can be validated against the live profile");
+    const { context } = await service.begin("full");
+    assert.deepEqual(
+      context.previousQuality.map((run) => run.status),
+      ["missing", example.status],
+    );
+  }
+});
+
+test("Review binds previous receipts across restart and catches a race inside publication", async () => {
+  const { service, state, options, repo } = fixture();
+  let fast = { ...state.receipt, id: "fast", level: "fast" as const };
+  options.latestPreviousQuality = (level) => (level === "fast" ? structuredClone(fast) : undefined);
+  options.validatePreviousQuality = async () => {};
+  const { record } = await service.begin("verify");
+  service.assignSession(record.id, "reviewer");
+  const restarted = new ReviewService(options);
+  repo.beforeWrite = () => {
+    fast = { ...fast, id: "newer-fast" };
+  };
+  await assert.rejects(restarted.complete(record.id, "reviewer", result), code("STALE_REVIEW"));
+  assert.equal(repo.get(record.id)?.status, "pending");
+  delete repo.beforeWrite;
+  fast = { ...fast, id: "fast" };
+  await restarted.complete(record.id, "reviewer", result);
+  assert.equal((await new ReviewService(options).ready("verify")).id, record.id);
 });

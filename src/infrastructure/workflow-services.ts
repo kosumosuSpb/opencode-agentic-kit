@@ -1,7 +1,7 @@
 import { type ApprovalBaseline, ApprovalService } from "../core/approval.ts";
 import { CurrentCheckService } from "../core/current-checks.ts";
 import type { ProjectIdentity } from "../core/project.ts";
-import { QualityService } from "../core/quality.ts";
+import { QualityService, type QualityServiceOptions } from "../core/quality.ts";
 import { TaskService } from "../core/tasks.ts";
 import { TDDService } from "../core/tdd.ts";
 import { ApprovalFiles } from "./approval-files.ts";
@@ -35,12 +35,14 @@ export function qualityService(
   project: ProjectIdentity,
   store: SqliteStore,
   readApproval?: ReadApproval,
+  onFailed?: QualityServiceOptions["onFailed"],
 ): QualityService {
   const tasks = new TaskService(project, store.tasks);
   const approval = new ApprovalService(tasks, store.approvals, new ApprovalFiles(project.root));
   return new QualityService({
     project,
     repository: store.quality,
+    ...(onFailed === undefined ? {} : { onFailed }),
     profile: pythonProfile(project),
     executor: pythonWorkflowExecutor(project.root, new ProcessExecutor()),
     activeContext: () => {

@@ -26,12 +26,27 @@ export interface ReviewBinding {
   tddSha256: string;
 }
 
+type EarlierLevel = "fast" | "verify";
+
+export type PreviousQuality =
+  | { level: EarlierLevel; status: "missing" }
+  | {
+      level: EarlierLevel;
+      status: "current" | "historical" | "stale" | "failed" | "aborted" | "pending";
+      runId: string;
+      runStatus: QualityRun["status"];
+      fingerprint: string;
+      approvalRevisionId: string;
+      completedAt: string | null;
+    };
+
 export interface ReviewContext {
   binding: ReviewBinding;
   spec: string;
   plan: string;
   criteria: string[];
   quality: QualityRun;
+  previousQuality: PreviousQuality[];
   tdd: TddEvidenceView;
   currentChecks: CurrentProof[];
 }
@@ -68,6 +83,8 @@ export interface ReviewServiceOptions {
   /** Uses QualityService.readyVerify()/readyFull(), never a raw receipt lookup. */
   readyQuality: (level: ReviewLevel) => Promise<QualityRun>;
   latestQuality: (level: ReviewLevel) => QualityRun | undefined;
+  latestPreviousQuality: (level: EarlierLevel, taskId: string) => QualityRun | undefined;
+  validatePreviousQuality: (run: QualityRun) => Promise<void>;
   /** Uses TDDService.evidence(), not model-supplied reports. */
   tddEvidence: () => TddEvidenceView;
   currentChecks: (fingerprint: string) => CurrentProof[];
@@ -106,6 +123,20 @@ function stale(): never {
 
 function assertBinding(expected: ReviewBinding, current: ReviewBinding): void {
   if (Object.entries(current).some(([key, value]) => expected[key as keyof ReviewBinding] !== value)) stale();
+}
+
+function previousQualityStatus(level: EarlierLevel, run: QualityRun, current: QualityRun) {
+  if (
+    run.level !== level ||
+    run.projectId !== current.projectId ||
+    run.taskId !== current.taskId ||
+    run.approvalRevisionId !== current.approvalRevisionId ||
+    run.specSha256 !== current.specSha256 ||
+    run.planSha256 !== current.planSha256
+  )
+    return "stale";
+  if (run.status !== "passed") return run.status;
+  return run.fingerprint === current.fingerprint ? "current" : "historical";
 }
 
 export class ReviewService {
@@ -253,6 +284,10 @@ export class ReviewService {
     const baseline = this.#options.activeContext();
     const token = this.#options.stateToken();
     const receipt = await this.#options.readyQuality(level);
+    const previous = this.#previous(receipt);
+    for (const { summary, run } of previous) {
+      if (summary.status === "current" && run) await this.#options.validatePreviousQuality(run);
+    }
     const fingerprint = await this.#options.fingerprint();
     if (
       fingerprint !== receipt.fingerprint ||
@@ -260,7 +295,7 @@ export class ReviewService {
       !isDeepStrictEqual(baseline, this.#options.activeContext())
     )
       stale();
-    const context = this.#context(level, receipt);
+    const context = this.#context(level, receipt, previous);
     this.#assertCurrent(context.binding);
     return context;
   }
@@ -284,7 +319,27 @@ export class ReviewService {
     });
   }
 
-  #context(level: ReviewLevel, receipt: QualityRun): ReviewContext {
+  #previous(receipt: QualityRun): { summary: PreviousQuality; run?: QualityRun }[] {
+    const levels: EarlierLevel[] = receipt.level === "full" ? ["fast", "verify"] : ["fast"];
+    return levels.map((level) => {
+      const run = this.#options.latestPreviousQuality(level, receipt.taskId);
+      if (!run) return { summary: { level, status: "missing" } };
+      return {
+        run,
+        summary: {
+          level,
+          status: previousQualityStatus(level, run, receipt),
+          runId: run.id,
+          runStatus: run.status,
+          fingerprint: run.fingerprint,
+          approvalRevisionId: run.approvalRevisionId,
+          completedAt: run.completedAt,
+        },
+      };
+    });
+  }
+
+  #context(level: ReviewLevel, receipt: QualityRun, previous = this.#previous(receipt)): ReviewContext {
     const { project, activeContext, currentApproval, tddEvidence } = this.#options;
     const baseline = activeContext();
     const revision = currentApproval(baseline.taskId);
@@ -339,13 +394,14 @@ export class ReviewService {
         fingerprint: receipt.fingerprint,
         level,
         qualityRunId: receipt.id,
-        qualitySha256: evidenceDigest(receipt),
+        qualitySha256: evidenceDigest({ receipt, previous }),
         tddSha256: evidenceDigest({ tdd, currentChecks, stateToken: this.#options.stateToken() }),
       },
       spec: revision.specContent,
       plan: revision.planContent,
       criteria: acceptanceCriterionIds(revision.specContent, "Spec"),
       quality: structuredClone(receipt),
+      previousQuality: previous.map(({ summary }) => summary),
       tdd: structuredClone(tdd),
       currentChecks: structuredClone(currentChecks),
     };

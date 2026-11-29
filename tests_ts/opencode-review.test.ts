@@ -59,6 +59,8 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
           assert.doesNotMatch(input.text, /FULL_REVIEW_STDOUT|FULL_REVIEW_STDERR/u);
           assert.match(input.text, /bounded review excerpt/u);
           assert.match(input.text, /structured review evidence/u);
+          assert.match(input.text, /"previousQuality":\[\{"level":"fast","status":"missing"\}\]/u);
+          assert.match(input.text, /cannot establish that either historical event occurred/u);
           promptId = input.id;
           await hooks.get("prompt")?.({ sessionID: input.sessionID, messageID: input.id });
           const context = {
@@ -139,6 +141,7 @@ test("OpenCode adapter filters tool exposure and requires successful matching tr
     const context = {
       binding: { taskId: "task" },
       criteria: [],
+      previousQuality: [{ level: "fast", status: "missing" }],
       tdd: { completed: [], audit: [] },
       currentChecks: [
         {

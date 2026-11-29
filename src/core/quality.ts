@@ -25,6 +25,7 @@ export interface QualityCommandOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   allowFailure?: boolean;
+  evidencePattern?: RegExp;
   testInventory?: { root: string; files: string[] };
 }
 
@@ -204,7 +205,7 @@ export interface QualityRun {
 export interface QualityRepository {
   reserve(run: QualityRun, ownerAlive?: (pid: number, ownerId?: string) => boolean): void;
   finish(run: QualityRun): void;
-  latest(projectId: string, level: QualityLevel): QualityRun | undefined;
+  latest(projectId: string, level: QualityLevel, taskId?: string): QualityRun | undefined;
 }
 
 export interface QualityServiceOptions {
@@ -215,6 +216,7 @@ export interface QualityServiceOptions {
   activeContext: () => QualityContext;
   fingerprint: () => Promise<string>;
   runId?: () => string;
+  onFailed?: (run: QualityRun) => Promise<void>;
   now?: () => string;
   ownerId?: string;
   ownerPid?: number;
@@ -510,21 +512,39 @@ function qualityTestBinding(run: QualityRun): TestRunBinding {
   };
 }
 
+function matchedOutput(result: ProcessExecution, pattern: RegExp): string | undefined {
+  for (const stream of [result.stdout, result.stderr]) {
+    const match = stream.match(pattern)?.[0];
+    if (match && Buffer.byteLength(match) <= 4_000) return match;
+  }
+  return undefined;
+}
+
+type QualityProgress = (step: Pick<QualityCommand, "kind" | "tool">) => Promise<void>;
+
 export class CommandJournal {
   readonly #executor: ProcessExecutorContract;
   readonly #cwd: string;
   readonly #timeoutMs: number;
   readonly #signal: AbortSignal | undefined;
   readonly #entries: QualityCommandRecord[] = [];
+  readonly #onStep: QualityProgress | undefined;
   #ownerId: string | undefined;
   #testRun: TestRunBinding | undefined;
   #requiredTests: readonly string[] = [];
 
-  constructor(executor: ProcessExecutorContract, cwd: string, timeoutMs: number, signal?: AbortSignal) {
+  constructor(
+    executor: ProcessExecutorContract,
+    cwd: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    onStep?: QualityProgress,
+  ) {
     this.#executor = executor;
     this.#cwd = cwd;
     this.#timeoutMs = timeoutMs;
     this.#signal = signal;
+    this.#onStep = onStep;
   }
 
   bindTests(binding: TestRunBinding, tests: readonly string[], ownerId?: string): void {
@@ -543,7 +563,10 @@ export class CommandJournal {
 
   async run(command: QualityCommand, options: QualityCommandOptions = {}): Promise<ProcessExecution> {
     this.assertActive();
+    await this.#onStep?.({ kind: command.kind, tool: command.tool });
+    this.assertActive();
     const result = await this.#executor.execute(command.command, this.#executionOptions(command, options));
+    const evidence = options.evidencePattern && matchedOutput(result, options.evidencePattern);
     this.#entries.push({
       kind: command.kind,
       tool: command.tool,
@@ -552,7 +575,7 @@ export class CommandJournal {
       signal: result.signal,
       termination: result.termination,
       outputSha256: result.outputSha256,
-      outputExcerpt: result.outputExcerpt,
+      outputExcerpt: evidence ?? result.outputExcerpt,
       durationMs: result.durationMs,
       ...(result.testEvidence === undefined ? {} : { testEvidence: result.testEvidence }),
     });
@@ -570,6 +593,9 @@ export class CommandJournal {
       });
     }
     this.assertActive();
+    if (options.evidencePattern && evidence === undefined) {
+      throw new WorkflowError("INVALID_QUALITY_TOOL_OUTPUT", `${command.tool} returned no bounded output evidence`);
+    }
     this.#assertTests(command, result);
     return result;
   }
@@ -595,9 +621,10 @@ export class CommandJournal {
 
 export class QualityService {
   readonly #options: Required<
-    Omit<QualityServiceOptions, "runId" | "now" | "ownerId" | "ownerPid" | "ownerAlive" | "timeoutMs">
+    Omit<QualityServiceOptions, "runId" | "now" | "ownerId" | "ownerPid" | "ownerAlive" | "timeoutMs" | "onFailed">
   > &
-    Pick<Required<QualityServiceOptions>, "runId" | "now" | "ownerId" | "ownerPid" | "ownerAlive" | "timeoutMs">;
+    Pick<Required<QualityServiceOptions>, "runId" | "now" | "ownerId" | "ownerPid" | "ownerAlive" | "timeoutMs"> &
+    Pick<QualityServiceOptions, "onFailed">;
 
   constructor(options: QualityServiceOptions) {
     this.#options = {
@@ -611,12 +638,13 @@ export class QualityService {
     };
   }
 
-  async runFast(signal?: AbortSignal): Promise<QualityRun> {
+  async runFast(signal?: AbortSignal, onStep?: QualityProgress): Promise<QualityRun> {
     const journal = new CommandJournal(
       this.#options.executor,
       this.#options.project.root,
       this.#options.timeoutMs,
       signal,
+      onStep,
     );
     journal.assertActive();
     const context = this.#options.activeContext();
@@ -672,13 +700,25 @@ export class QualityService {
       this.#options.repository.finish(run);
       return run;
     } catch (error) {
-      return this.#fail(run, journal, error);
+      return await this.#fail(run, journal, error);
     }
   }
 
+  async validatePrevious(run: QualityRun): Promise<void> {
+    if (run.projectId !== this.#options.project.id)
+      throw new WorkflowError("QUALITY_PROJECT_CHANGED", "Previous Quality evidence belongs to another project");
+    if (run.level === "fast") await this.#readyFast(run);
+    else if (run.level === "verify") await this.#readyExtended("verify", run);
+    else throw new WorkflowError("INVALID_QUALITY_LEVEL", "Previous Review evidence must be FAST or VERIFY");
+  }
+
   async readyFast(): Promise<QualityRun> {
+    return await this.#readyFast();
+  }
+
+  async #readyFast(receipt?: QualityRun): Promise<QualityRun> {
     const context = this.#options.activeContext();
-    const latest = this.#options.repository.latest(this.#options.project.id, "fast");
+    const latest = receipt ?? this.#options.repository.latest(this.#options.project.id, "fast");
     if (latest === undefined) throw new WorkflowError("NO_FAST_RECEIPT", "Run /gate fast first");
     if (latest.status !== "passed") throw new WorkflowError("FAILED_FAST_RECEIPT", "The latest FAST gate did not pass");
     assertQualityRunIntegrity(latest);
@@ -707,20 +747,21 @@ export class QualityService {
     return latest;
   }
 
-  async runVerify(signal?: AbortSignal): Promise<QualityRun> {
-    return await this.#runExtended("verify", signal);
+  async runVerify(signal?: AbortSignal, onStep?: QualityProgress): Promise<QualityRun> {
+    return await this.#runExtended("verify", signal, onStep);
   }
 
-  async runFull(signal?: AbortSignal): Promise<QualityRun> {
-    return await this.#runExtended("full", signal);
+  async runFull(signal?: AbortSignal, onStep?: QualityProgress): Promise<QualityRun> {
+    return await this.#runExtended("full", signal, onStep);
   }
 
-  async #runExtended(level: "verify" | "full", signal?: AbortSignal): Promise<QualityRun> {
+  async #runExtended(level: "verify" | "full", signal?: AbortSignal, onStep?: QualityProgress): Promise<QualityRun> {
     const journal = new CommandJournal(
       this.#options.executor,
       this.#options.project.root,
       this.#options.timeoutMs,
       signal,
+      onStep,
     );
     journal.assertActive();
     const { preparePlan, validateEvidence } = this.#extendedProfile(level);
@@ -791,7 +832,7 @@ export class QualityService {
       this.#options.repository.finish(run);
       return run;
     } catch (error) {
-      return this.#fail(run, journal, error, plan);
+      return await this.#fail(run, journal, error, plan);
     }
   }
 
@@ -817,7 +858,12 @@ export class QualityService {
     return { preparePlan, validateEvidence };
   }
 
-  #fail(run: QualityRun, journal: CommandJournal, error: unknown, plan?: QualityVerifyPlan | QualityFullPlan): never {
+  async #fail(
+    run: QualityRun,
+    journal: CommandJournal,
+    error: unknown,
+    plan?: QualityVerifyPlan | QualityFullPlan,
+  ): Promise<never> {
     if (isProcessCleanupUnconfirmed(error)) throw error;
     const failed: QualityRun = {
       ...run,
@@ -831,6 +877,12 @@ export class QualityService {
       this.#options.repository.finish(failed);
     } catch (finishError) {
       if (!(error instanceof WorkflowError && error.code === "QUALITY_RUN_SUPERSEDED")) throw finishError;
+      throw error;
+    }
+    try {
+      await this.#options.onFailed?.(failed);
+    } catch {
+      // Failure reporting cannot replace the operation error or alter the receipt.
     }
     throw error;
   }
@@ -843,7 +895,7 @@ export class QualityService {
     return await this.#readyExtended("full");
   }
 
-  async #readyExtended(level: "verify" | "full"): Promise<QualityRun> {
+  async #readyExtended(level: "verify" | "full", receipt?: QualityRun): Promise<QualityRun> {
     const prepare = level === "verify" ? this.#options.profile.prepareVerify : this.#options.profile.prepareFull;
     const assertEvidence =
       level === "verify" ? this.#options.profile.assertVerifyEvidence : this.#options.profile.assertFullEvidence;
@@ -863,7 +915,7 @@ export class QualityService {
       run: QualityRun,
     ) => void | Promise<void>;
     const context = this.#options.activeContext();
-    const latest = this.#options.repository.latest(this.#options.project.id, level);
+    const latest = receipt ?? this.#options.repository.latest(this.#options.project.id, level);
     if (latest === undefined) {
       throw new WorkflowError(`NO_${level.toUpperCase()}_RECEIPT`, `Run /gate ${level} first`);
     }

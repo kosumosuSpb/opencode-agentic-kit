@@ -29,6 +29,26 @@ export class SqliteReviewRepository implements ReviewRepository {
     this.#ownerAlive = isOwnerAlive;
   }
 
+  #pending(taskId: string, level: ReviewLevel) {
+    return this.#database
+      .query<ReviewRow, [string, ReviewLevel]>(`${SELECT} WHERE task_id = ? AND level = ? AND status = 'pending'`)
+      .get(taskId, level);
+  }
+
+  #assertOwnerInactive(pending: ReviewRow): void {
+    if (this.#ownerAlive(pending.ownerPid, pending.ownerId)) {
+      throw new WorkflowError(
+        "REVIEW_ALREADY_PENDING",
+        "This task and level have an active or unverified Review owner; finish that Review or restore process-identity access before retrying",
+      );
+    }
+  }
+
+  assertAvailable(taskId: string, level: ReviewLevel): void {
+    const pending = this.#pending(taskId, level);
+    if (pending !== null) this.#assertOwnerInactive(pending);
+  }
+
   reserve(record: ReviewRecord, assertCurrent: () => void): void {
     this.#database.transaction(() => {
       environmentRevision(this.#database);
@@ -42,16 +62,9 @@ export class SqliteReviewRepository implements ReviewRepository {
         invalid("Expected a new pending reservation");
       this.#assertBinding(record);
       assertCurrent();
-      const pending = this.#database
-        .query<ReviewRow, [string, ReviewLevel]>(`${SELECT} WHERE task_id = ? AND level = ? AND status = 'pending'`)
-        .get(record.taskId, record.level);
+      const pending = this.#pending(record.taskId, record.level);
       if (pending !== null) {
-        if (this.#ownerAlive(pending.ownerPid, pending.ownerId)) {
-          throw new WorkflowError(
-            "REVIEW_ALREADY_PENDING",
-            "This task and level have an active or unverified Review owner; finish that Review or restore process-identity access before retrying",
-          );
-        }
+        this.#assertOwnerInactive(pending);
         this.#database.execute(
           `UPDATE review_runs SET status = 'aborted', completed_at = ?, failure = ?
           WHERE id = ? AND status = 'pending'`,

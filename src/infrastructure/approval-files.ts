@@ -16,7 +16,7 @@ import {
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 import type { ApprovalRevision } from "../core/approval.ts";
-import { WorkflowError } from "../core/errors.ts";
+import { hasErrorCode, WorkflowError } from "../core/errors.ts";
 import type { ActiveTaskContext } from "../core/tasks.ts";
 
 export interface ApprovalFileHooks {
@@ -48,6 +48,16 @@ export class ApprovalFiles {
 
   readDrafts(target: ActiveTaskContext): [Buffer, Buffer] {
     return [this.#readRegular(target.draftSpec, "DRAFT_MISSING"), this.#readRegular(target.draftPlan, "DRAFT_MISSING")];
+  }
+
+  readOptionalDraft(path: string): Buffer | undefined {
+    try {
+      return this.#readRegular(path, "DRAFT_MISSING");
+    } catch (error) {
+      if (error instanceof WorkflowError && error.code === "DRAFT_MISSING" && hasErrorCode(error.cause, "ENOENT"))
+        return undefined;
+      throw error;
+    }
   }
 
   assertVacant(target: ActiveTaskContext): void {

@@ -224,3 +224,71 @@ Finalization or Acceptance on behalf of the human.
 See [the native Developer contracts](native-roles.md#starting-and-continuing-implementation)
 for exact tools, permissions, environment preparation, restart behavior and the
 boundary between deterministic Core guarantees and Developer methodology.
+
+
+## Native command feedback and Review evidence (v0.9)
+
+OpenCode 2.4.1 runs native slash handlers to completion. A command response
+does not stream intermediate text. The legacy companion listened for
+`session.inbox.enqueued` and showed result toasts. Its Review model also ran
+in the active session after the gate. Native v0.9 keeps the Reviewer and
+Design Validator independent and publishes deterministic progress from the
+actual execution steps.
+
+The bundled TUI entry (`./tui`) displays command output in a scrollable region
+above the original session's composer. It reads Kit notices from OpenCode's
+session inbox and message history. A notice is visible while its operation is
+still running and remains available after promotion to session history. Scroll
+within the region to revisit earlier output. The Kit uses the native session's
+storage and does not use progress toasts.
+
+OpenCode 2.4.1 exposes no plugin API for appending a display-only history row.
+The Kit uses synthetic notices with `resume: false`; the notices do not wake an
+idle session directly. For intermediate output, the notice description carries
+the display text and the model-facing text is empty. Kit filters these notices
+from SDK model request hooks. OpenCode may still promote the empty entries and
+schedule a provider step when the session is already running. Final reports
+retain the existing synthetic result behavior. Conversation history, agent
+selection, and the transcript of the independent Reviewer and Design Validator
+remain owned by OpenCode.
+
+The OpenCode 2.4.1 command invocation exposes no cancellation signal. Kit
+observes the host's session-interrupted event. In an idle session with FAST
+blocked on a local FIFO, `session.interrupt` returned
+`{"interrupted":false}` and the command stayed active until the subprocess was
+released. An interrupt during an active host execution still cancels the Kit
+subprocess. In-process duplicate Review commands are rejected during gate
+preparation, and SQLite reservations still guard Reviewer ownership.
+
+Approval, replacement, acceptance, and environment preparation require an
+OpenCode permission reply. Approval binds the reply to the active task, both
+prepared drafts, and the previous revision. Environment preparation shows the
+plan before asking. Kit does not persist an always-allow rule for these actions.
+The SDK command payload is the same for TUI and API callers. OpenCode's
+`--auto` and TUI `autoaccept` mode can answer permission requests without human
+input. Keep the client in prompt mode when running workflow actions that require
+human confirmation. A trusted client with session permission access can also
+reply via OpenCode's API.
+
+The approved machine plan requires FAST, VERIFY and FULL in order. The
+existing Review entry points require passing current VERIFY or FULL,
+historical TDD, and current approved test proofs before session creation.
+They did not validate or expose preceding Gate outcomes. A Reviewer could
+therefore see FULL evidence without knowing whether FAST or VERIFY ran.
+Review now includes the latest relevant earlier receipt per level for the
+task. The receipt repository validates its stored integrity, and the live
+Quality profile revalidates current passes. A same-revision pass at another
+fingerprint is historical, with its original fingerprint and completion time.
+Missing, stale, pending, aborted and failed evidence remains visible. The Reviewer assesses whether
+that evidence satisfies the approved Plan and reports actual missing
+mandatory stages as blocking process findings. An independent Review is
+still responsible for the Spec, Plan, criteria, code, and tests.
+
+The Review binding now includes earlier receipts and becomes stale if any
+changes during Review or before Acceptance. A Review recorded before this
+binding change requires a fresh Review before Acceptance. Protected
+Developer actions require an original-skill load in the live process-local
+binding. Native environment preparation requires permission from the human
+before any environment mutation. Neither guard produces an independent
+historical authorization receipt. Review cannot reconstruct past skill loads
+or human replies from the current environment or Gate outcomes.

@@ -753,6 +753,7 @@ export default Plugin.define({
                 criteria: context.criteria,
                 tddStages: context.tdd.completed.map((operation) => operation.stage),
                 qualityRunId: context.quality.id,
+                previousQuality: context.previousQuality,
               };
             }),
           ),

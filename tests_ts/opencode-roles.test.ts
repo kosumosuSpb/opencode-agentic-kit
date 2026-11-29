@@ -152,7 +152,7 @@ test("role hook rejects session overrides, checks drafts, and distinguishes appr
     assert.equal(await effect("read", ".env.example"), "allow");
     assert.equal(await effect("read", "."), "deny");
     assert.equal(await effect("agentic.approve", "one"), "deny");
-    assert.equal(await effect("agentic.approve", "one", { source: undefined }), "deny");
+    assert.equal(await effect("agentic.approve", "one", { source: undefined }), "ask");
     assert.equal(await effect("agentic.accept", "one", { source: undefined }), "ask");
     active = "two";
     assert.equal(await effect("edit", ".agentic/tasks/one/drafts/spec.md"), "deny");

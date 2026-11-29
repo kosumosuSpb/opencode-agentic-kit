@@ -1,12 +1,32 @@
+import type { ApprovalRevision } from "../core/approval.ts";
+import { draftMatchesApproval } from "../core/design-contract.ts";
 import { designBinding, designSnapshot } from "../core/design-validation.ts";
-import { describeError, WorkflowError } from "../core/errors.ts";
+import { describeError, hasErrorCode, WorkflowError } from "../core/errors.ts";
 import type { ProjectIdentity } from "../core/project.ts";
-import { type TaskRecord, TaskService } from "../core/tasks.ts";
+import { type ActiveTaskContext, type TaskRecord, TaskService } from "../core/tasks.ts";
 import { ApprovalFiles } from "./approval-files.ts";
 import { ImplementationState } from "./implementation-state.ts";
 import { designNextHint, designRevision, type OpenCodeDesign } from "./opencode-design.ts";
 import type { SqliteStore } from "./sqlite-store.ts";
 import type { WorkflowSessions } from "./workflow-sessions.ts";
+
+function draftBinding(task: ActiveTaskContext, approval: ApprovalRevision | undefined) {
+  const files = new ApprovalFiles(task.projectRoot);
+  try {
+    return designBinding(task, approval?.id ?? null, designSnapshot(files, task));
+  } catch (error) {
+    if (!approval || !hasErrorCode(error, "DRAFT_MISSING")) throw error;
+    const spec = files.readOptionalDraft(task.draftSpec);
+    const plan = files.readOptionalDraft(task.draftPlan);
+    if (
+      (spec && !draftMatchesApproval(spec, approval.specContent, files.relative(task.draftSpec))) ||
+      (plan && !draftMatchesApproval(plan, approval.planContent, files.relative(task.draftPlan)))
+    )
+      throw error;
+    if (spec && plan) throw error;
+    return undefined;
+  }
+}
 
 export async function currentDesignHint(project: ProjectIdentity, store: SqliteStore): Promise<string> {
   const active = store.tasks.active();
@@ -15,10 +35,13 @@ export async function currentDesignHint(project: ProjectIdentity, store: SqliteS
   try {
     const revision = designRevision(project, store, tasks);
     const task = tasks.getActiveContext();
+    const approval = store.approvals.currentApproval(task.taskId);
+    if ((approval?.id ?? null) !== revision || task.taskId !== active.id)
+      throw new WorkflowError("DESIGN_TASK_CHANGED", "Task or Approval changed while checking status");
     const hint = designNextHint(
-      () => designBinding(task, revision, designSnapshot(new ApprovalFiles(project.root), task)),
+      () => draftBinding(task, approval),
       (taskId) => store.designValidations.latest(taskId),
-      store.approvals.currentApproval(active.id),
+      approval,
     );
     if (revision === null) return hint ?? "NEXT: /design";
     const implementation = await new ImplementationState(project, store).evidence();
@@ -32,14 +55,15 @@ export async function currentDesignHint(project: ProjectIdentity, store: SqliteS
 
 function taskLine(store: SqliteStore, task: TaskRecord, isActive: boolean, hint?: string): string {
   const label = `- ${task.id}${isActive ? " (active)" : ""}`;
-  if (task.completedAt !== null) return `${label} — completed`;
+  if (task.completedAt !== null)
+    return `${label} — COMPLETED · created ${task.createdAt} · completed ${task.completedAt}`;
   const approval = store.approvals.pendingApproval(task.id)
     ? "approval pending"
     : store.approvals.currentApproval(task.id)
       ? "approval recorded"
       : "unapproved";
-  const next = isActive ? (hint ?? "/task status") : `/task use ${task.id}`;
-  return `${label} — open, ${approval}; next: ${next}`;
+  const next = isActive ? (hint ? `\n  ${hint.replaceAll("\n", "\n  ")}` : "") : ` · use /task use ${task.id}`;
+  return `${label} — OPEN · ${approval} · created ${task.createdAt}${next}`;
 }
 
 async function listTasks(project: ProjectIdentity, store: SqliteStore, all: boolean): Promise<string> {
@@ -48,7 +72,8 @@ async function listTasks(project: ProjectIdentity, store: SqliteStore, all: bool
   const rows = tasks
     .filter((task) => all || task.completedAt === null)
     .map((task) => taskLine(store, task, task.id === active?.id, hint));
-  return rows.length ? ["TASKS", ...rows].join("\n") : all ? "NO TASKS" : "NO OPEN TASKS";
+  if (rows.length) return ["TASKS", ...rows].join("\n");
+  return [all ? "NO TASKS" : "NO OPEN TASKS", "Next: /task new <id> or /design to start a task"].join("\n");
 }
 
 async function useTask(
@@ -63,7 +88,15 @@ async function useTask(
   const result = tasks.use(taskId);
   sessions.taskSelected(project.id, taskId);
   sessions.revoke(sessionID);
-  if (tasks.getActive().completedAt !== null) return `${result}\nCompleted task is available for inspection.`;
+  const completedAt = tasks.getActive().completedAt;
+  if (completedAt !== null) {
+    return [
+      result,
+      `State: COMPLETED · ${completedAt}`,
+      "Completed task is available for inspection.",
+      "Next: /task status or /task new <id>",
+    ].join("\n");
+  }
   try {
     const { target } = await design.resume(sessionID, project, async () => {
       const target = tasks.getActiveContext();
@@ -91,7 +124,7 @@ async function taskStatus(project: ProjectIdentity, store: SqliteStore): Promise
   const status = new TaskService(project, store.tasks).status();
   return [
     status.activeTask === null ? "NO ACTIVE TASK" : `ACTIVE TASK: ${status.activeTask}`,
-    JSON.stringify(status),
+    ...status.tasks.map((task) => taskLine(store, task, task.id === status.activeTask)),
     await currentDesignHint(project, store),
   ].join("\n");
 }

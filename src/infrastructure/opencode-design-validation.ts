@@ -140,6 +140,7 @@ function checkValidator(session: Session, id: string, project: ProjectIdentity, 
 export class OpenCodeDesignValidation {
   readonly #ctx: Plugin.Context;
   readonly #design: OpenCodeDesign;
+  readonly #notify: (sessionID: string, message: string, variant?: "info" | "error") => Promise<void>;
   readonly #configuredModel: ReturnType<typeof configuredValidatorModel>;
   readonly #shutdown = new AbortController();
   readonly #sessions = new IndependentSessions<Snapshot, DesignResult>(
@@ -149,9 +150,14 @@ export class OpenCodeDesignValidation {
   );
   readonly #active = new Map<string, { model: Model; promptId: string }>();
 
-  constructor(ctx: Plugin.Context, design: OpenCodeDesign) {
+  constructor(
+    ctx: Plugin.Context,
+    design: OpenCodeDesign,
+    notify: (sessionID: string, message: string, variant?: "info" | "error") => Promise<void>,
+  ) {
     this.#ctx = ctx;
     this.#design = design;
+    this.#notify = notify;
     this.#configuredModel = configuredValidatorModel(ctx.options[VALIDATOR]);
   }
 
@@ -252,6 +258,7 @@ export class OpenCodeDesignValidation {
               const result = await this.submit(context);
               return { content: JSON.stringify(result) };
             } catch (error) {
+              await this.#notify(context.sessionID, "DESIGN: validation could not complete", "error");
               return { content: JSON.stringify({ verdict: "exception", summary: describeError(error), findings: [] }) };
             }
           },
@@ -340,7 +347,8 @@ export class OpenCodeDesignValidation {
       return pass;
     });
     if (existing) return existing;
-    return await this.#sessions.run(
+    const runtime = this.#runtime(project, attempt.binding.taskId, attempt.model);
+    const result = await this.#sessions.run(
       attempt.validatorSessionId,
       {
         spec: snapshot.spec,
@@ -348,7 +356,14 @@ export class OpenCodeDesignValidation {
         requirements: bound.input?.requirements,
         ...clarificationsSince(messages, bound.input?.startMessageId),
       },
-      this.#runtime(project, attempt.binding.taskId, attempt.model),
+      {
+        ...runtime,
+        create: async (id, context) => {
+          await this.#notify(sessionId, "DESIGN: starting independent Design Validator");
+          signal.throwIfAborted();
+          await runtime.create(id, context);
+        },
+      },
       {
         assign: assertCurrent,
         complete: async (result, assertActive) => {
@@ -367,6 +382,8 @@ export class OpenCodeDesignValidation {
       120_000,
       signal,
     );
+    await this.#notify(sessionId, `DESIGN VALIDATION: ${result.verdict.toUpperCase()}`);
+    return result;
   }
 
   async #resolveModel(directory: string): Promise<Model> {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +22,7 @@ async function waitFor(path: string): Promise<void> {
   assert.fail(`Timed out waiting for ${path}`);
 }
 
-function project(mutatorBody: string) {
+function project(mutatorBody: string, mutatorHelp = "Usage: mutator\n") {
   const root = mkdtempSync(join(tmpdir(), "agentic-full-profile-"));
   execFileSync("git", ["init", "-q", root]);
   mkdirSync(join(root, "tests"));
@@ -58,7 +59,7 @@ function project(mutatorBody: string) {
   );
   writeFileSync(
     mutator,
-    `#!/usr/bin/python3\nimport pathlib,sys,time\nif '--help' in sys.argv:\n print('Usage: mutator')\n raise SystemExit(0)\n${mutatorBody}\n`,
+    `#!/usr/bin/python3\nimport pathlib,sys,time\nif '--help' in sys.argv:\n sys.stdout.write(${JSON.stringify(mutatorHelp)})\n raise SystemExit(0)\n${mutatorBody}\n`,
     { mode: 0o755 },
   );
   return {
@@ -73,6 +74,7 @@ function project(mutatorBody: string) {
 }
 
 test("FULL runs Mutator against its private source and Coverage workspace", async (context) => {
+  const help = `Usage: mutator\n${"long help line\n".repeat(400)}`;
   const fixture = project(
     "assert pathlib.Path('target/coverage/python/lcov.info').is_file()\n" +
       "assert pathlib.Path('tests/test_app.py').is_file()\n" +
@@ -83,6 +85,7 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
       "pathlib.Path('app.py').write_text('private mutation')\n" +
       "print('Function Namespace Killed Survived Uncovered Sites Score')\n" +
       "print('Total sample 2 0 1 3 100.0%')",
+    help,
   );
   context.after(() => rmSync(fixture.root, { recursive: true, force: true }));
   writeFileSync(join(fixture.root, ".gitignore"), "local.dat\nfixture.dat\n");
@@ -153,6 +156,16 @@ test("FULL runs Mutator against its private source and Coverage workspace", asyn
   };
   assert.ok(profile.assertFullEvidence);
   await profile.assertFullEvidence(plan, receipt);
+  const probe = receipt.commands.find(({ kind, tool }) => kind === "tool" && tool === "mutator");
+  assert.ok(probe);
+  assert.match(probe.outputExcerpt, /^Usage: mutator/u);
+  assert.ok(help.startsWith(probe.outputExcerpt));
+  assert.ok(Buffer.byteLength(probe.outputExcerpt) <= 4_000);
+  assert.equal(probe.termination, "exit");
+  assert.equal(probe.exitCode, 0);
+  const stdout = createHash("sha256").update(help).digest();
+  const stderr = createHash("sha256").digest();
+  assert.equal(probe.outputSha256, createHash("sha256").update(stdout).update(stderr).digest("hex"));
   const substituted = structuredClone(receipt);
   const mutationIndex = substituted.commands.findIndex(({ kind, tool }) => kind === "check" && tool === "mutator");
   const substitutedMutation = substituted.commands[mutationIndex];

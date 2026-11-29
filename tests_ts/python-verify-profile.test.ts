@@ -208,9 +208,13 @@ test("VERIFY generates fresh strict LCOV and runs prepared Crapper/Dryer executa
   );
 });
 
-test("VERIFY receipt rejects substituted argv and an unstructured Python probe", async (context) => {
+test("VERIFY receipt accepts a long tool probe and rejects substituted argv or probe output", async (context) => {
   const root = project();
   context.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    join(root, "ruff.py"),
+    "import sys\nif '--version' in sys.argv:\n print('ruff 1.0.0', file=sys.stderr)\n print('details' * 600, file=sys.stderr)\n",
+  );
   const profile = new PythonQualityProfile(root, {
     trustedPythonExecutable: PYTHON,
     ...qualityTools(root),
@@ -230,6 +234,12 @@ test("VERIFY receipt rejects substituted argv and an unstructured Python probe",
   const run = receipt("receipt-integrity", fingerprint, plan, journal, result);
   await profile.assertVerifyEvidence(plan, run);
 
+  const invalidTool = structuredClone(run);
+  const ruff = invalidTool.commands.find(({ kind, tool }) => kind === "tool" && tool === "ruff");
+  assert.ok(ruff);
+  ruff.outputExcerpt = "ruff ready";
+  await assert.rejects(profile.assertVerifyEvidence(plan, invalidTool), /VERIFY tool probe is invalid/u);
+
   const argv = structuredClone(run);
   const step = argv.commands[7];
   assert.ok(step);
@@ -241,6 +251,36 @@ test("VERIFY receipt rejects substituted argv and an unstructured Python probe",
   assert.ok(python);
   python.outputExcerpt = "AGENTIC_PYTHON_PROBE={}";
   await assert.rejects(profile.assertVerifyEvidence(plan, probe), /valid interpreter/u);
+});
+
+test("VERIFY rejects invalid, empty, and nonzero tool probes", async (context) => {
+  const root = project();
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = new PythonQualityProfile(root, { trustedPythonExecutable: PYTHON, ...qualityTools(root) });
+  const plan = await profile.prepareVerify({
+    projectId: "0123456789abcdef0123",
+    taskId: "verify-task",
+    approvalRevisionId: "revision-1",
+    runId: "invalid-tool-probes",
+    fingerprint: "f".repeat(64),
+  });
+  const cases = [
+    { output: "ruff 1invalid", exit: 0, code: "INVALID_QUALITY_TOOL_OUTPUT" },
+    { output: "", exit: 0, code: "INVALID_QUALITY_TOOL_OUTPUT" },
+    { output: "ruff 1.0.0", exit: 3, code: "MISSING_QUALITY_TOOL" },
+  ];
+  for (const { output, exit, code } of cases) {
+    writeFileSync(
+      join(root, "ruff.py"),
+      `import sys\nsys.stdout.write(${JSON.stringify(output)})\nsys.exit(${exit})\n`,
+    );
+    const journal = new CommandJournal(structuredPythonExecutor(new ProcessExecutor()), root, 10_000);
+    await assert.rejects(plan.execute(journal), { code });
+    const probe = journal.snapshot().at(-1);
+    assert.equal(probe?.tool, "ruff");
+    assert.equal(probe?.termination, "exit");
+    assert.equal(probe?.exitCode, exit);
+  }
 });
 
 test("VERIFY receipt rejects missing or changed immutable LCOV", async (context) => {

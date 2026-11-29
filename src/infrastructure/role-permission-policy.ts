@@ -16,7 +16,7 @@ interface Rule {
   effect: Effect;
 }
 
-const HUMAN_ACTIONS = ["agentic.accept", "agentic.environment.prepare"];
+const HUMAN_ACTIONS = ["agentic.approve", "agentic.accept", "agentic.environment.prepare"];
 const READ_ACTIONS = ["read", "glob", "grep", "question"];
 const DRAFT_PATTERNS = [".agentic/tasks/*/drafts/spec.md", ".agentic/tasks/*/drafts/plan.md"];
 

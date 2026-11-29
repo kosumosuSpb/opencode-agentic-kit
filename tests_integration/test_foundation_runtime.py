@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 from contextlib import contextmanager
 import hashlib
@@ -18,6 +19,7 @@ import threading
 import time
 import unittest
 from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +64,18 @@ def sqlite_connection(path: Path):
             yield connection
     finally:
         connection.close()
+
+
+def workflow_progress(event, session_id):
+    payload = event.get("data", {})
+    if event.get("type") != "session.inbox.enqueued" or payload.get("sessionID") != session_id:
+        return None
+    notice = payload["item"]["payload"]
+    if (notice.get("metadata") or {}).get("agenticKitProgress") is not True:
+        return None
+    if notice["text"]:
+        raise AssertionError("Workflow progress must use the display description")
+    return notice["description"]
 
 
 def prepared_quality_tools(root: Path) -> tuple[Path, Path, Path]:
@@ -153,6 +167,7 @@ class ReviewModelServer:
 
     def __init__(self) -> None:
         self.mode = "pass"
+        self.hold_review = False
         self.hold_started = threading.Event()
         self.hold_release = threading.Event()
         self.review_requests: list[dict] = []
@@ -163,6 +178,7 @@ class ReviewModelServer:
         self.architect_submissions = 1
         self.before_submit = lambda _: None
         self.probe_requests: list[dict] = []
+        self.requests: list[dict] = []
         self.probe: tuple[str, dict] = ("read", {})
         self.tool_names = {
             "agentic_review_files", "agentic_review_read", "agentic_review_submit",
@@ -175,6 +191,7 @@ class ReviewModelServer:
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fixture.requests.append(body)
                 if fixture.mode == "hold":
                     fixture.hold_started.set()
                     fixture.hold_release.wait(15)
@@ -190,7 +207,10 @@ class ReviewModelServer:
                 arguments = {}
                 if fixture.tool_names & tools:
                     fixture.review_requests.append(body)
-                    if fixture.mode == "pass":
+                    if fixture.hold_review and not calls:
+                        fixture.hold_started.set()
+                        fixture.hold_release.wait(15)
+                    if fixture.mode in {"pass", "reject"}:
                         if "agentic_review_files" not in calls:
                             name, arguments = "agentic_review_files", {"offset": 0}
                         elif "agentic_review_read" not in calls:
@@ -201,6 +221,18 @@ class ReviewModelServer:
                                 "verdict": "pass", "summary": "Runtime fixture conclusion", "findings": [],
                                 "criteria": [{"id": "AC1", "status": "satisfied", "evidence": ["quality_sample.py and VERIFY"]}],
                             }
+                            if fixture.mode == "reject":
+                                arguments = {
+                                    "verdict": "reject", "summary": "A behavior is missing",
+                                    "findings": [{
+                                        "severity": "major", "criterionId": "AC1",
+                                        "path": "quality_sample.py", "line": 1,
+                                        "description": "Cover empty input before retrying.",
+                                    }],
+                                    "criteria": [{
+                                        "id": "AC1", "status": "violated", "evidence": ["The empty-input case is absent."],
+                                    }],
+                                }
                 call_id = f"call_{name}"
                 if fixture.mode == "design" and "write" in tools and "Active task: task-1." in json.dumps(messages):
                     fixture.design_requests.append(body)
@@ -416,6 +448,36 @@ class OpenCodeServer:
                 f"{result.stderr}\nSERVER LOGS:\n{self._server_output()}",
             )
         return json.loads(result.stdout) if result.stdout else None
+
+    def confirm_approval(self, session_id, text="", *, decision="once", before_reply=None):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            command = pool.submit(
+                self.request, "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "approve", "text": text}), timeout=15,
+            )
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                pending = self.request("session.permission.list", "--param", f"sessionID={session_id}")
+                permission = next((entry for entry in pending.get("data", pending)
+                                   if entry["action"] == "agentic.approve"), None)
+                if permission is not None:
+                    if before_reply is not None:
+                        before_reply()
+                    self.request("session.permission.reply", "--param", f"sessionID={session_id}",
+                                 "--param", f"requestID={permission['id']}",
+                                 "--data", json.dumps({"decision": decision}))
+                    return command.result(timeout=5)
+                if command.done():
+                    command.result()
+                    raise AssertionError("Approval completed without an explicit reply")
+                time.sleep(0.05)
+            raise AssertionError("Approval did not request permission")
+
+    def events(self):
+        registration = json.loads((self.state_home / "opencode/service.json").read_text())
+        auth = base64.b64encode(f'opencode:{registration["password"]}'.encode()).decode()
+        request = Request(f"http://127.0.0.1:{self.port}/api/event", headers={"Authorization": f"Basic {auth}"})
+        return urlopen(request, timeout=3)
 
     def rpc(self, method: str, data: dict[str, object]) -> object:
         result = self.request(
@@ -1795,6 +1857,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                     session_id = created.get("data", created)["id"]
 
                     def command(name, text=""):
+                        if name == "approve":
+                            return production.confirm_approval(session_id, text)
                         return production.request("session.command", "--param", f"sessionID={session_id}",
                                                   "--data", json.dumps({"name": name, "text": text}))
 
@@ -1888,7 +1952,8 @@ class FoundationRuntimeTests(unittest.TestCase):
                     command("task", "status")
                     self.assertIn("DRAFTS AWAIT DESIGN VALIDATION", messages())
                     command("task", "list")
-                    self.assertIn("TASKS\\n- task-1 (active) — open, unapproved; next: DRAFTS AWAIT DESIGN VALIDATION", messages())
+                    self.assertIn("TASKS\\n- task-1 (active) — OPEN · unapproved", messages())
+                    self.assertIn("DRAFTS AWAIT DESIGN VALIDATION", messages())
                     command("task", "new another")
                     self.assertIn("DESIGN INCOMPLETE", messages())
                     command("task", "use task-1")
@@ -1935,6 +2000,10 @@ class FoundationRuntimeTests(unittest.TestCase):
                     model.validation_summary = "Advisory: The visible behavior may need a human decision."
                     speak("Later clarification takes precedence")
                     self.assertTrue(model.validation_requests, production._server_output()[-4000:])
+                    for body in model.requests:
+                        messages_sent = json.dumps(body.get("messages", []))
+                        self.assertNotIn("DESIGN: command accepted", messages_sent)
+                        self.assertNotIn("DESIGN: starting independent Design Validator", messages_sent)
                     for body in model.validation_requests:
                         self.assertEqual(body["model"], "design-fixture")
                         self.assertEqual(body["temperature"], 0.123)
@@ -1994,7 +2063,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                     transcript = production.request("session.context", "--param", f"sessionID={session_id}")
                     assistant = [message for message in transcript.get("data", transcript) if message["type"] == "assistant"]
                     self.assertIn(model.validation_summary, json.dumps(assistant[-2:]))
-                    # The explicit slash command is the human approval, even while Architect is selected.
+                    # A native permission reply is required even while Architect is selected.
                     command("approve")
                     self.assertEqual(session()["agent"], "architect")
                     for directory in ("specs", "plans"):
@@ -2201,6 +2270,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             return production.request(operation, "--param", f"sessionID={target or session_id}", *arguments, timeout=45)
 
         def command(name, text="", target=None):
+            if name == "approve":
+                return production.confirm_approval(target or session_id, text)
             return session("session.command", {"name": name, "text": text}, target)
 
         def submit(text):
@@ -2541,6 +2612,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             return production.request(operation, "--param", f"sessionID={session_id}", *args, timeout=45)
 
         def command(session_id, name, text=""):
+            if name == "approve":
+                return production.confirm_approval(session_id, text)
             return request(session_id, "session.command", {"name": name, "text": text})
 
         def permission(session_id, path=draft):
@@ -2636,7 +2709,9 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertIn("another", listing)
             self.assertNotIn("task-1", listing)
             command(third, "task", "list --all")
-            self.assertIn("task-1 (active) — completed", messages(third))
+            self.assertIn("task-1 (active) — COMPLETED", messages(third))
+            command(third, "task", "status")
+            self.assertIn("completed 2026-11-25T00:00:00.000Z", messages(third))
             command(third, "task", "use task-1")
             self.assertIn("available for inspection", messages(third))
             self.assertIn("error", permission(second))
@@ -2882,6 +2957,49 @@ class FoundationRuntimeTests(unittest.TestCase):
         self.assertFalse((self.project / ".venv").exists())
         self.assertFalse((self.project / ".agentic" / "tools").exists())
 
+    def test_native_task_status_after_approved_drafts_are_removed(self) -> None:
+        production = OpenCodeServer(self.project, plugins=[ROOT], expected_plugin="agentic-kit.workflow.v0.9")
+        self.addCleanup(production.close)
+        created = production.request("session.create", "--data", json.dumps({"location": {"directory": str(self.project)}}))
+        session_id = created.get("data", created)["id"]
+
+        def command(name, text=""):
+            if name == "approve":
+                return production.confirm_approval(session_id, text)
+            return production.request("session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": name, "text": text}))
+
+        def status():
+            command("task", "status")
+            inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+            return inbox.get("data", inbox)[-1]["payload"]["text"]
+
+        command("task", "new restored")
+        self.assertIn("DRAFT_MISSING", status())
+        self.write_drafts("restored", "# Restored Spec", "# Restored Plan")
+        state = production.state_home / "opencode-agentic-kit/v0.9"
+        self.server.rpc("seedDesignPass", self.request(stateRoot=str(state)))
+        command("approve")
+        drafts = self.project / ".agentic/tasks/restored/drafts"
+        spec = drafts / "spec.md"
+        original = spec.read_text(encoding="utf-8")
+        (drafts / "plan.md").unlink()
+        self.assertNotIn("DESIGN INCOMPLETE", status())
+        spec.unlink()
+        self.assertIn("APPROVED.", status())
+        self.assertNotIn("DESIGN INCOMPLETE", status())
+        spec.write_text(original + "\nNew Design requirements.\n", encoding="utf-8")
+        self.assertIn("DESIGN INCOMPLETE", status())
+        self.write_drafts("restored", "# Replacement", "# Replacement Plan")
+        self.assertIn("STALE DESIGN VALIDATION", status())
+        approved = self.project / "specs/tasks/restored/approved.md"
+        approved.write_text("Changed published baseline", encoding="utf-8")
+        current = status()
+        self.assertIn("APPROVAL_BASELINE_CHANGED", current)
+        self.assertNotIn("APPROVED.", current)
+        approved.unlink()
+        self.assertIn("APPROVED_DOCUMENT_MISSING", status())
+
     def test_native_interrupt_cancels_tdd_and_every_quality_level(self) -> None:
         model = ReviewModelServer()
         self.addCleanup(model.close)
@@ -2895,6 +3013,8 @@ class FoundationRuntimeTests(unittest.TestCase):
         session_id = created.get("data", created)["id"]
 
         def command(name, text):
+            if name == "approve":
+                return production.confirm_approval(session_id, text)
             return production.request("session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": name, "text": text}), timeout=15)
 
@@ -2923,18 +3043,42 @@ class FoundationRuntimeTests(unittest.TestCase):
                 model.hold_release.clear()
                 production.request("session.prompt", "--param", f"sessionID={session_id}", "--data", json.dumps({"text": "Wait at the test barrier", "resume": True}))
                 self.assertTrue(model.hold_started.wait(5), "host execution did not start")
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                with (production.events() as events,
+                      concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool):
                     running = pool.submit(command, name, text)
                     deadline = time.monotonic() + 8
                     while not marker.exists() and time.monotonic() < deadline:
                         if running.done(): running.result()
                         time.sleep(0.01)
                     self.assertTrue(marker.exists(), "native subprocess did not reach the controlled barrier")
+                    label = "TDD" if name == "tdd" else text.upper()
+                    seen = []
                     pids = [int(value) for value in marker.read_text().split()]
-                    interrupted = production.request("session.interrupt", "--param", f"sessionID={session_id}")
-                    self.assertTrue(interrupted.get("data", interrupted))
-                    model.hold_release.set()
-                    with self.assertRaises(subprocess.CalledProcessError): running.result(timeout=5)
+                    try:
+                        for line in events:
+                            if not line.startswith(b"data:"):
+                                continue
+                            event = json.loads(line[5:])
+                            notice = workflow_progress(event, session_id)
+                            if notice is not None:
+                                seen.append(notice)
+                                if notice.startswith(f"{label}: running"):
+                                    break
+                        self.assertFalse(running.done(), "progress must arrive before the command ends")
+                    except TimeoutError:
+                        self.fail(f"No live {label} progress before the operation finished")
+                    finally:
+                        interrupted = production.request("session.interrupt", "--param", f"sessionID={session_id}")
+                        self.assertTrue(interrupted.get("data", interrupted))
+                        model.hold_release.set()
+                        with self.assertRaises(subprocess.CalledProcessError): running.result(timeout=5)
+                    self.assertGreaterEqual(len(seen), 2)
+                    self.assertTrue(seen[0].startswith(f"{label}: command accepted"))
+                    inbox = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+                    transcript = production.request("session.context", "--param", f"sessionID={session_id}")
+                    history = json.dumps([inbox, transcript])
+                    self.assertIn(seen[0], history)
+                    self.assertIn(seen[-1], history)
                 with sqlite_connection(database_path(state, self.project)) as database:
                     table = "tdd_operations" if name == "tdd" else "quality_runs"
                     self.assertEqual(database.execute(f"SELECT status FROM {table} ORDER BY sequence DESC LIMIT 1").fetchone()[0],
@@ -3018,7 +3162,8 @@ class FoundationRuntimeTests(unittest.TestCase):
             serialized = json.dumps(messages, ensure_ascii=False)
             self.assertIn("NO ACTIVE TASK", serialized)
             self.assertIn("ACTIVE TASK: alpha", serialized)
-            self.assertIn("activeTask", serialized)
+            self.assertNotIn('"activeTask"', serialized)
+            self.assertIn("alpha (active) — OPEN", serialized)
 
             drafts = self.project / ".agentic" / "tasks" / "alpha" / "drafts"
             drafts.mkdir(parents=True, exist_ok=True)
@@ -3090,20 +3235,32 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertFalse((self.project / "specs/tasks/alpha/approved.md").exists())
             self.assertFalse((self.project / "plans/tasks/alpha/approved.md").exists())
 
-            def approve_command(text: str = "") -> None:
-                production.request(
-                    "session.command", "--param", f"sessionID={session_id}",
-                    "--data", json.dumps({"name": "approve", "text": text}),
-                )
-
             self.server.rpc("seedDesignPass", self.request(stateRoot=str(command_state)))
-            approve_command()
+            published_spec = self.project / "specs/tasks/alpha/approved.md"
+            production.request("session.update", "--param", f"sessionID={session_id}", "--data", json.dumps({
+                "permissions": [{"action": "agentic.approve", "resource": "*", "effect": "allow"}],
+            }))
+            with self.assertRaises(subprocess.CalledProcessError):
+                production.confirm_approval(session_id, decision="reject")
+            self.assertFalse(published_spec.exists())
+            denied = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+            self.assertIn("OpenCode permission was declined.", json.dumps(denied))
+            draft_spec = drafts / "spec.md"
+            snapshot = draft_spec.read_text(encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError) as changed:
+                production.confirm_approval(
+                    session_id, before_reply=lambda: draft_spec.write_text(snapshot + "\nNew behavior.\n", encoding="utf-8"),
+                )
+            self.assertIn("APPROVAL_DRAFT_CHANGED", changed.exception.stderr)
+            self.assertFalse(published_spec.exists())
+            draft_spec.write_text(snapshot, encoding="utf-8")
+            production.confirm_approval(session_id, before_reply=lambda: self.assertFalse(published_spec.exists()))
             (drafts / "spec.md").write_text(design_spec("# Native spec B"), encoding="utf-8")
             (drafts / "plan.md").write_text(design_plan("# Native plan B"), encoding="utf-8")
             with self.assertRaises(subprocess.CalledProcessError):
-                approve_command()
+                production.confirm_approval(session_id)
             self.server.rpc("seedDesignPass", self.request(stateRoot=str(command_state)))
-            approve_command("--replace")
+            production.confirm_approval(session_id, "--replace")
 
             backend = self.project / ".venv" / "bin"
             backend.mkdir(parents=True)
@@ -3340,15 +3497,73 @@ class FoundationRuntimeTests(unittest.TestCase):
             self.assertEqual(completed_review["criteria"], ["AC1"])
             self.assertEqual(completed_review["tddStages"], ["red", "red", "green", "green", "refactor", "refactor"])
             self.assertEqual(review_record["qualityRunId"], completed_review["qualityRunId"])
+            self.assertEqual([(row["level"], row["status"]) for row in completed_review["previousQuality"]],
+                             [("fast", "historical")])
+            self.server.close()
+            self.server = OpenCodeServer(self.project)
             self.assertEqual(
                 self.server.rpc("reviewLifecycle", {**review_request, "action": "ready"}),
                 review_record,
             )
+            def command_with_held_reviewer(name, started):
+                def command(target):
+                    return production.request(
+                        "session.command", "--param", f"sessionID={target}",
+                        "--data", json.dumps({"name": name, "text": ""}), timeout=90,
+                    )
+
+                model.hold_review = True
+                model.hold_started.clear()
+                model.hold_release.clear()
+                with (production.events() as events, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool):
+                    running = pool.submit(command, session_id)
+                    try:
+                        self.assertTrue(model.hold_started.wait(20), "independent Reviewer did not reach its barrier")
+                        messages = []
+                        for line in events:
+                            if not line.startswith(b"data:"):
+                                continue
+                            event = json.loads(line[5:])
+                            notice = workflow_progress(event, session_id)
+                            if notice is not None:
+                                messages.append(notice)
+                                if messages[-1] == started:
+                                    break
+                        self.assertEqual(messages[0], f"{name.upper()}: command accepted")
+                        self.assertEqual(messages[-1], started)
+                        self.assertFalse(running.done(), "Review was complete when progress arrived")
+                        if name == "finalize":
+                            self.assertIn("FINALIZE: FULL running mutator", messages)
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError) as duplicate:
+                                command(second_session)
+                            self.assertIn("already running", duplicate.exception.stderr)
+                    finally:
+                        model.hold_review = False
+                        model.hold_release.set()
+                    running.result()
+
             # Native command: real session, real tool dispatch, real Core publication.
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
-                "--data", json.dumps({"name": "review", "text": ""}), timeout=90,
+                "--data", json.dumps({"name": "gate", "text": "fast"}),
             )
+            model.mode = "reject"
+            production.request(
+                "session.command", "--param", f"sessionID={session_id}",
+                "--data", json.dumps({"name": "review", "text": ""}), timeout=60,
+            )
+            rejected = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
+            output = rejected["data"][-1]["payload"]["description"]
+            self.assertIn("REVIEW VERIFY: REJECT", output)
+            self.assertIn("MAJOR · AC1 · quality_sample.py:1", output)
+            self.assertIn("Cover empty input before retrying.", output)
+            self.assertIn("Previous FAST: CURRENT", output)
+            model.mode = "pass"
+            command_with_held_reviewer("review", "REVIEW: starting independent Reviewer")
+            first_review = " ".join(str(item.get("content", "")) for item in model.review_requests[0]["messages"])
+            self.assertIn('"previousQuality":[{"level":"fast","status":"current"', first_review)
+            self.assertNotIn("command accepted", first_review)
             with sqlite_connection(database_path(command_state, self.project)) as database:
                 native_review = database.execute(
                     "SELECT id, session_id, status, result_json, quality_run_id FROM review_runs "
@@ -3374,7 +3589,7 @@ class FoundationRuntimeTests(unittest.TestCase):
                         "--data", json.dumps({"name": name, "text": text}),
                     )
             messages = production.request("session.inbox.list", "--param", f"sessionID={session_id}")
-            self.assertIn("REVIEW PASSED", json.dumps(messages))
+            self.assertIn("REVIEW VERIFY: PASS", json.dumps(messages))
             production.request(
                 "session.command", "--param", f"sessionID={session_id}",
                 "--data", json.dumps({"name": "gate", "text": "full"}),
@@ -3636,7 +3851,13 @@ class FoundationRuntimeTests(unittest.TestCase):
                 workflow("accept")
             self.assertEqual(completion(), (None, 0))
             model.mode = "pass"
-            workflow("finalize")
+            workflow("gate", "fast")
+            workflow("gate", "verify")
+            start = len(model.review_requests)
+            command_with_held_reviewer("finalize", "FINALIZE: starting independent final Reviewer")
+            final_prompt = " ".join(str(item.get("content", "")) for item in model.review_requests[start]["messages"])
+            self.assertIn('"previousQuality":[{"level":"fast","status":"current"', final_prompt)
+            self.assertIn('{"level":"verify","status":"current"', final_prompt)
             self.assertEqual(completion(), (None, 0))
             with sqlite_connection(database_path(command_state, self.project)) as database:
                 final_review = database.execute(
@@ -3655,7 +3876,6 @@ class FoundationRuntimeTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 workflow("accept", "wrong-review-id")
             # A pending independent VERIFY Review must also block task completion.
-            workflow("gate", "verify")
             pending_request = self.request(stateRoot=str(command_state), taskId="pending-accept")
             self.server.rpc("reviewReservation", {**pending_request, "action": "reserve"})
             accept_with_human_reply("", expect_failure=True, name="accept")
