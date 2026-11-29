@@ -34,3 +34,34 @@ The [staging experiment](worklogs/WF-03C.1-staging.md) and [WF-03C.1 worklog](wo
   restore the custom TUI.
 
 See [native command feedback](workflow.md#native-command-feedback-and-review-evidence-v09).
+
+## Architecture and code quality
+
+- Status: **deferred until after v0.9.0**.
+- The release baseline records measured quality debt without changing
+  the quality targets.
+- CRAP: 60 violations above 10, maximum 60.51.
+- Cognitive complexity: 14 violations above 15, maximum 63.
+- Dependency graph: one circular dependency and three Core-to-Infrastructure
+  dependencies.
+- Coverage: 94.02% lines, 85.96% branches, 99.20% functions.
+- Duplication: 9 clones, 0.72% duplicated lines.
+- Knip: 14 findings requiring confirmation.
+- Mutation testing remains limited to src/core/tasks.ts.
+- Integration tests took 237.70 seconds in the final release measurement.
+
+Post-release priorities:
+
+- Audit responsibility boundaries, SOLID compliance and object-oriented design.
+- Prefer encapsulation, composition and dependency inversion over procedural
+  orchestration where justified.
+- Eliminate circular and Core-to-Infrastructure dependencies.
+- Review large services for Single Responsibility Principle violations.
+- Reduce CRAP and cognitive complexity without weakening behavioral contracts.
+- Improve coverage and expand mutation testing.
+- Optimize integration test execution without reducing verification guarantees.
+- Resolve existing dependency security exceptions before their expiration.
+
+Do not introduce classes solely to wrap stateless functions or refactor
+solely to improve metric scores. Preserve deterministic workflow contracts,
+evidence integrity and independent review guarantees.
